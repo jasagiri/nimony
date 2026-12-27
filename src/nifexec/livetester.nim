@@ -14,7 +14,7 @@ import std / [os, osproc, strutils, syncio, streams, tables, algorithm, monotime
 import ".." / nifasm / core / livestate
 import ".." / lib / [nifcore, nifcoreparse]
 import ".." / nifasm / image / [dwarf, framewalk]
-import moves, unused
+import moves, unused, watch
 
 type
   Live = object
@@ -2083,6 +2083,183 @@ proc tShipped() =
   x.expectBack(0, "v3 3 ", "applied")
   x.stop
 
+proc tSaved() =
+  # Which files count, and when one of them was saved.
+  testName = "saved"
+  let dir = getCurrentDir() / "nimcache" / "live" / "saved"
+  removeDir dir
+  createDir dir / "sub"
+  createDir dir / "cache"
+  let (a, b, data) = (dir / "a.nim", dir / "sub" / "b.nim", dir / "data.txt")
+  proc record(modules: seq[string]; reads = "") =
+    var text = "(.nif27)\n(stmts\n (cmd :nifler \"nifler\" (input)(output))\n (do nimsem (input " &
+      escape(dir / "a.p.nif") & ") (output " & escape(dir / "a.s.nif") & ") (output " & escape(dir / "cache" / "a.s.deps.nif") & "))"
+    for m in modules: text.add "\n (do nifler (input " & escape(m) & ") (output " & escape(m & ".p.nif") & "))"
+    writeFile dir / "cache" / "a.build.nif", text & ")\n"
+    writeFile dir / "cache" / "a.s.deps.nif", "(.nif27)\n(stmts (import \"system.nim\")" &
+      (if reads.len > 0: " (dependency " & escape(reads) & ")" else: "") & ")\n"
+  proc settled(w: var Watch): bool =
+    discard saved(w)
+    result = saved(w)
+  for f in [a, b, data]: writeFile f, "1"
+  sleep 20
+  var w = initWatch(dir / "cache" / "a.build.nif")
+  begin w
+  record(@[a, b], data)
+  finish w, failed = false
+  check w.files == @[a, b, data], "the files: " & $w.files
+  check not settled(w), "nothing was saved"
+  for f in [a, b, data]:
+    writeFile f, "22"
+    check not saved(w), "a file that may be half written: " & f
+    writeFile f, "333"
+    check not saved(w), "a file that is still being written: " & f
+    check saved(w), "a saved file: " & f
+    check saved(w), "a saved file that was not built: " & f
+    begin w
+    finish w, failed = false
+    check not settled(w), "a file that was built: " & f
+  # another file with the same name, size and time
+  let time = getLastModificationTime(a)
+  setLastModificationTime a, time       # which may be less exact
+  begin w
+  writeFile dir / "a.new", "444"
+  setLastModificationTime dir / "a.new", time
+  moveFile dir / "a.new", a
+  check settled(w), "a file that an editor replaced"
+  # what is saved during a build is for the next one
+  begin w
+  writeFile a, "5"
+  finish w, failed = false
+  check settled(w), "a file that was saved during the build"
+  begin w
+  let c = dir / "c.nim"
+  writeFile c, "1"
+  record(@[a, c])
+  finish w, failed = false
+  check w.files == @[a, c], "the files of the second record: " & $w.files
+  check settled(w), "a file that is new since the build began"
+  begin w
+  finish w, failed = false
+  writeFile data, "6"
+  writeFile dir / "d.nim", ""
+  check not settled(w), "files that are not part of the program"
+  # a build that failed has seen a part of it, and may have missed a file
+  begin w
+  record(@[a])
+  removeFile dir / "cache" / "a.s.deps.nif"
+  finish w, failed = true
+  check w.files == @[a, c], "the files after a failure: " & $w.files
+  check not settled(w), "a failed build is not repeated"
+  for f in [".e.nim.swp", "#e.nim#", "e.nim~"]: writeFile dir / f, ""
+  check not settled(w), "a file an editor has for itself"
+  writeFile dir / "e.nim", ""
+  check settled(w), "a file that was missing"
+  begin w
+  finish w, failed = false
+  removeFile c
+  check w.files == @[a] and not settled(w), "a file that is out of use: " & $w.files
+  removeFile a
+  check settled(w), "a file that is gone"
+
+proc tWatch() =
+  # The program follows its sources.
+  proc src(v: string; more = ""): string =
+    program("echo \"" & v & " \", part(), \" \", helper(), \" \", Data, \" \", n" & more, "import helper\ninclude part\nconst Data = slurp(\"data.txt\")\n")
+  let dir = getCurrentDir() / "nimcache" / "live" / "watch"
+  proc told(x: Live): seq[string] = readFile(x.dir / "err.txt").split("nifexec: ")
+  proc hear(x: Live; nth: int; line: string; answers: varargs[string]) =
+    ## Wait for the answer that nobody asked for.
+    let start = getMonoTime()
+    while x.told.len <= nth and (getMonoTime() - start).inSeconds < 60 and x.p.peekExitCode == -1: sleep 5
+    let all = x.told
+    check all.len == nth + 1, "expected " & $nth & " answers, got " & $(all.len - 1) & ":\n" & readFile(x.dir / "err.txt")
+    for a in answers: check a in all[^1], "expected: " & a & "\ngot: " & all[^1]
+    let got = x.nextLine
+    check got.startsWith(line), "expected: " & line & "\ngot: " & got
+  removeDir dir
+  createDir dir
+  let (part, helper, data, slow) = (dir / "part.nim", dir / "helper.nim", dir / "data.txt", dir / "slow")
+  var x = Live(dir: dir, opts: allOpts)
+  writeFile x.source, src("v1")
+  writeFile part, "proc part(): string = \"p1\"\n"
+  writeFile helper, "proc helper*(): string = \"h1\"\n"
+  writeFile data, "d1"
+  let (o, code) = execCmdEx(x.buildCmd)
+  if code != 0: quit "FAILURE watch: cannot build:\n" & o
+  for f in walkFiles(dir / "nimcache" / "n" / "*" / "*.asm.nif"):
+    if f.extractFilename == f.parentDir.extractFilename & ".asm.nif": x.nif = f
+  # what is saved before the start is in it
+  writeFile part, "proc part(): string = \"p2\"\n"
+  proc run(build, opts: string; nif = x.nif): Process =
+    startProcess("/bin/sh", args = ["-c", "exec " & bin("nifexec") & " run --build:" & quoteShell(build) & " --watch" & opts & " " &
+      quoteShell(nif) & " >" & quoteShell(dir / "out.txt") & " 2>" & quoteShell(dir / "err.txt")])
+  # after the files are read, as a build that takes long does
+  x.p = run(x.buildCmd & " && if [ -f " & quoteShell(slow) & " ]; then mv " & quoteShell(slow) & " " &
+            quoteShell(slow & ".now") & "; sleep 1; fi", runOpts)
+  while (not fileExists(dir / "out.txt") or x.output.len == 0) and x.p.peekExitCode == -1: sleep 5
+  let first = x.nextLine
+  check first.startsWith("v1 p2 h1 d1 "), "the first version: " & first
+  writeFile x.source, src("v2")
+  x.hear 1, "v2 p2 h1 d1 ", "applied", "changed: step.0."
+  writeFile part, "proc part(): string = \"p3\"\n"
+  x.hear 2, "v2 p3 h1 d1 ", "applied", "changed: part.0."
+  writeFile helper, "proc helper*(): string = \"h2\"\n"
+  x.hear 3, "v2 p3 h2 d1 ", "applied", "changed: helper."
+  writeFile data, "d2"
+  x.hear 4, "v2 p3 h2 d2 ", "applied"
+  # a build that fails, first for what is in the file and then for one that is not there
+  writeFile x.source, src("v3", ", undeclared")
+  x.hear 5, "v2 p3 h2 d2 ", "the build failed, the program runs on unchanged", "undeclared"
+  writeFile x.source, src("v3").replace("import helper", "import helper, later")
+  x.hear 6, "v2 p3 h2 d2 ", "the build failed", "later"
+  writeFile dir / "later.nim", "let later* = 1\n"
+  x.hear 7, "v3 p3 h2 d2 ", "applied"
+  # one that is refused is not tried again
+  writeFile x.source, src("v4").replace("var n = 0", "var n = \"\"").replace("n += 1", "n.add 'x'")
+  x.hear 8, "v3 p3 h2 d2 ", "refused"
+  # saved while the build runs
+  writeFile slow, ""
+  writeFile x.source, src("v5")
+  while not fileExists(slow & ".now") and x.p.peekExitCode == -1: sleep 5
+  writeFile x.source, src("v6")
+  x.hear 10, "v6 p3 h2 d2 ", "applied"
+  # back, and there it stays until the next file is saved
+  x.expectBack(0, "v5 p3 h2 d2 ", "applied")
+  sleep 500
+  x.hear 10, "v5 p3 h2 d2 "
+  writeFile data, "d3"
+  x.hear 11, "v6 p3 h2 d3 ", "applied"
+  # one that was asked for is not done twice, and its files count, too
+  writeFile dir / "extra.nim", "proc extra*(): string = \"e1\"\n"
+  x.expect(src("v7").replace("import helper", "import helper, extra").replace("Data, ", "Data, extra(), "), 0,
+           "v7 p3 h2 d3e1 ", "applied")
+  sleep 500
+  x.hear 11, "v7 p3 h2 d3e1 "
+  writeFile dir / "extra.nim", "proc extra*(): string = \"e2\"\n"
+  x.hear 12, "v7 p3 h2 d3e2 ", "applied"
+  x.stop
+  # what cannot work is said at once
+  proc refuses(p: Process; answer: string) =
+    let start = getMonoTime()
+    while p.peekExitCode == -1 and (getMonoTime() - start).inSeconds < 60: sleep 5
+    let code = p.peekExitCode
+    if code == -1:
+      p.terminate
+      discard p.waitForExit
+    p.close
+    let got = readFile(dir / "err.txt")
+    check code == 1 and answer in got, "expected: " & answer & "\ngot: " & $code & " " & got
+  let elsewhere = "cd " & quoteShell(dir) & " && " & bin("nimony") & " n --noLinking " & x.opts & " prog.nim"
+  refuses run(elsewhere, ""), " does not build "
+  for f in walkFiles(dir / "nimcache" / "n" / "*" / "*.asm.nif"):
+    if f.extractFilename == f.parentDir.extractFilename & ".asm.nif" and f != x.nif:
+      refuses run(elsewhere, "", f), "--build must not change the directory"
+  refuses run("false", ""), "failed: false"
+  for args in [" run --watch ", " reload --watch --build:true "]:
+    let (o, code) = execCmdEx(bin("nifexec") & args & quoteShell(x.nif))
+    check code == 1 and "--watch is for run, and needs --build" in o, args & ": " & $code & " " & o
+
 proc tOptions() =
   # What the assembler refuses before it looks at the program.
   let x = start("options", program("""echo "v1 ", n"""))
@@ -2266,6 +2443,8 @@ when defined(macosx):
   tReplacedLib()
 tNoLinking()
 tShipped()
+tSaved()
+tWatch()
 tOptions()
 tExit()
 tEndsMeanwhile()

@@ -24,6 +24,15 @@ global whose type got new fields loses them again. `revert` names them. What suc
 owns, such as the text of a string, is not freed. A second `revert` takes the first one back;
 only one earlier version is kept. A reload that changes no code does not count as a version.
 
+`nifexec run --watch --build:CMD` does a reload by itself whenever a source file is saved, and
+prints what happened to its standard error. It runs CMD once before the program starts, too. What
+it watches is what the build has read: the modules of the program, the files they include, and
+those that `slurp` or a plugin reads; the standard library is not. CMD must therefore build this
+program, in the directory `nifexec` is started in. A build that fails or a reload that is refused
+is not tried again before the next file is saved. If a build fails because a file is missing, it is
+enough to create that in a directory that has another file of the program. After a `revert` the
+program stays at the version before until a file is saved. `reload` still works.
+
 ## How it works
 
 The passes up to the `.asm.nif` files know nothing about this. `nifasm

@@ -7,7 +7,7 @@
 
 ## Runs a natively compiled program and replaces its code while it runs.
 ##
-##   nifexec run [--build:CMD] [--room:MB] main.asm.nif [-- program arguments]
+##   nifexec run [--build:CMD [--watch]] [--room:MB] main.asm.nif [-- program arguments]
 ##   nifexec reload main.asm.nif
 ##   nifexec revert main.asm.nif
 ##
@@ -17,7 +17,8 @@
 ## `nifasm --live-patch`, and write the result into the child. `reload` prints
 ## what happened and exits with 0 (applied), 3 (refused: the program runs on,
 ## unchanged) or 1 (the build failed: ditto). `revert` builds nothing: it does the same
-## with the files of the version before, which `run` keeps.
+## with the files of the version before, which `run` keeps. With `--watch`, `run` does a
+## `reload` of its own whenever a source file is saved, see `watch`.
 ##
 ## The program itself is not involved: no agent thread, no table of pointers, no
 ## writable code page. It is stopped while it is written to. All a proc contributes
@@ -29,7 +30,7 @@
 ## nothing leads to any more are taken again, see `unused`.
 
 import std / [tables, os, osproc, posix, strutils, monotimes, times, syncio, dynlib]
-import moves, unused
+import moves, unused, watch
 import "../nifasm/core" / livestate
 import "../nifasm/image" / framewalk
 when defined(linux) and defined(amd64): import child_linux
@@ -534,18 +535,50 @@ proc handle(c: var Child; s: var Session; back: bool): string =
     result.add "note: the file of the library `" & n & "` is another one now, and the program keeps " &
                "the one it loaded; a library with another name is loaded\n"
 
-proc run(s: var Session; args: seq[string]) =
+proc tell(answer: string) =
+  ## A response that nobody asked for.
+  stderr.write "nifexec: " & answer.substr(answer.find('\n') + 1)
+  flushFile stderr
+
+proc build(s: Session; w: var Watch) =
+  ## Before the program starts, so that it is what the sources say and their names are known.
+  begin w
+  if execCmd(s.build) != 0: die "failed: " & s.build
+  finish w, failed = false
+  if not isRecorded(w): die "--watch: " & s.build & " does not build " & s.mainNif
+  for f in w.files:
+    if not fileExists(f):
+      die "--watch: cannot find " & f & "; --build must not change the directory"
+
+proc run(s: var Session; args: seq[string]; watching: bool) =
   removeKept s
+  let main = s.mainNif.extractFilename.changeFileExt("").changeFileExt("")
+  var w = initWatch(s.mainNif.parentDir / ".." / ".." / main & ".build.nif")
+  if watching: build s, w
   let link = quoteShellCommand([nifasm(), "--live-state:" & s.state, "-o:" & s.exe, keep(s, "now")])
   if execCmd(link) != 0: die "failed: " & link
   removeFile s.request
   var c = start(s.exe, args)
   discard replacedLibs(c, s)
+  var nextLook = getMonoTime()
   while not c.ended:
     if serve(c): discard
     elif fileExists(s.request):
-      let answer = handle(c, s, back = readFile(s.request) == Revert)
-      if not c.ended: respond s, answer
+      let back = readFile(s.request) == Revert
+      if watching and not back: begin w
+      let answer = handle(c, s, back)
+      if c.ended: break
+      # The sources stay as they are when the program goes back, until the next one is saved.
+      if watching and not back: finish w, failed = answer.startsWith("1")
+      respond s, answer
+    elif watching and getMonoTime() >= nextLook:
+      if saved(w):
+        begin w
+        let answer = handle(c, s, back = false)
+        if c.ended: break
+        finish w, failed = answer.startsWith("1")
+        tell answer
+      nextLook = getMonoTime() + initDuration(milliseconds = 100)
     else: sleep 2
   ended s, c.exitCode
 
@@ -567,11 +600,12 @@ proc main() =
   var cmd, mainNif, build = ""
   var room = Area.textSize
   var args: seq[string] = @[]
-  var rest = false
+  var rest, watching = false
   for p in commandLineParams():
     if rest: args.add p
     elif p == "--": rest = true
     elif p.startsWith("--build:"): build = p.substr(len("--build:"))
+    elif p == "--watch": watching = true
     elif p.startsWith("--room:"):
       let mb = p.substr(len("--room:"))
       if mb.len notin 1 .. 6 or not mb.allCharsInSet(Digits) or uint64(parseInt(mb)) shl 20 notin 1'u64 .. Area.textSize:
@@ -585,8 +619,9 @@ proc main() =
     else: die "unexpected argument: " & p
   if cmd == "probe" and args.len > 0: probe args[0], args[1 .. ^1]
   if mainNif.len == 0 or cmd notin ["run", "reload", "revert"]:
-    quit "usage: nifexec run [--build:CMD] [--room:MB] main.asm.nif [-- args] | nifexec reload main.asm.nif | nifexec revert main.asm.nif"
+    quit "usage: nifexec run [--build:CMD [--watch]] [--room:MB] main.asm.nif [-- args] | nifexec reload main.asm.nif | nifexec revert main.asm.nif"
+  if watching and (cmd != "run" or build.len == 0): die "--watch is for run, and needs --build"
   var s = session(absolutePath(mainNif), build, room)
-  if cmd == "run": run(s, args) else: ask(s, if cmd == "revert": Revert else: "")
+  if cmd == "run": run(s, args, watching) else: ask(s, if cmd == "revert": Revert else: "")
 
 main()
