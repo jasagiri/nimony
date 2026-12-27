@@ -465,6 +465,8 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
     var note = "global variable `" & m.name & "` has a new layout and keeps its value"
     for i, f in m.added:
       note.add (if i == 0: "; new: " else: ", ") & "`" & f & "`"
+    for i, f in m.dropped:
+      note.add (if i == 0: "; dropped, without freeing what they own: " else: ", ") & "`" & f & "`"
     notes.add note
   versions.add "d\t" & $(old.bssVaddr + uint64(old.dataNext))
   for name in changed: versions.add "c\t" & name

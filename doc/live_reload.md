@@ -7,6 +7,7 @@ globals and the heap stay as they are, the code is replaced.
     nimony n --opt:none --noLinking prog.nim
     nifexec run --build:"nimony n --opt:none --noLinking prog.nim" nimcache/n/MOD/MOD.asm.nif
     nifexec reload nimcache/n/MOD/MOD.asm.nif      # from another terminal
+    nifexec revert nimcache/n/MOD/MOD.asm.nif      # back to the version before
 
 `reload` prints what happened and exits with 0 (applied), 3 (refused) or 1 (the
 build failed). In the last two cases the program runs on, unchanged. It works on
@@ -16,6 +17,12 @@ The machine that runs the program needs neither the source nor a compiler, only 
 and `nifasm`. Build elsewhere, for the same system, and copy the `.asm.nif`, `.c.nif` and
 `.s.nif` files of `nimcache`. There, start the program without `--build`. For a new version
 copy its files over the old ones, and then call `nifexec reload`.
+
+`revert` brings the version before back, without its source and without a build. It is a reload
+like any other, so the state stays and the same changes are refused, with one exception: a
+global whose type got new fields loses them again. `revert` names them. What such a field
+owns, such as the text of a string, is not freed. A second `revert` takes the first one back;
+only one earlier version is kept. A reload that changes no code does not count as a version.
 
 ## How it works
 
@@ -39,7 +46,7 @@ A global keeps its value when its object type, or the type of an object inside o
 gets new fields or another order of fields. It gets a new place that starts with the
 initial value the source gives it; then the fields it had are copied there by name.
 A new field is therefore zeroed, even one of a type that has no nil, unless the
-initial value is a constant. A field that is gone or has another type is refused, and
+initial value is a constant. A field that is gone is refused, except by `revert`; one that has another type is refused, and
 so is another type for the elements of an array.
 
 This is only possible while nobody looks at the old place. `nifasm` records for every

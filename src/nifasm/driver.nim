@@ -641,7 +641,7 @@ proc writeFirmware(ctx: var GenContext; outfile: string; memMap: elf32.MemoryMap
 proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
                listing = ""; debugInfo = true;
                memMap = elf32.defaultMemoryMap(); imageBase = 0'u64;
-               liveState = ""; livePatch = false) =
+               liveState = ""; livePatch = false; liveDrop = false) =
   var buf = parseFromFile(filename, sharedTags = asmTags)
   # The main module's pool is shared with every foreign module (getDecl is passed
   # `ctx.pool`), so a `SymId` from ANY cursor is a valid key in the one scope table.
@@ -754,6 +754,7 @@ proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
       quit "nifasm: --live-state is only supported for a Linux x86-64 or macOS arm64 executable"
     if livePatch:
       ctx.live = load(liveState)
+      ctx.live.dropping = liveDrop
       ctx.target.imageBase = ctx.live.textNext
       ctx.bssOffset = ctx.live.dataNext
       ctx.tlsOffset = ctx.live.tlsUsed
@@ -762,6 +763,7 @@ proc assemble*(filename, outfile: string; symMap = false; emitObj = false;
       ctx.live = LiveState(enabled: true, path: liveState)
   elif livePatch:
     quit "nifasm: --live-patch needs the --live-state of the running program"
+  if liveDrop and not livePatch: quit "nifasm: --live-drop is only for a --live-patch"
 
   # x86-64: a thread-local is read/written as `FS:[sym.offset]` with the
   # displacement baked at the *reference* site (no relocation), so every tvar's

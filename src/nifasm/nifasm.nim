@@ -40,6 +40,9 @@ Options:
                             only read; the updated record goes to FILE.new. Exits
                             with 3 and the reasons when the change cannot be
                             applied to a running program
+  --live-drop               with `--live-patch`: a global may lose fields, as it
+                            does when the program goes back to an earlier version.
+                            What they own is not freed
   --flash:ADDR              Cortex-M only: base of the code/rodata region
                             (default 0x00000000)
   --flash-size:N            its size; the finished image must fit (default 4M)
@@ -78,6 +81,7 @@ proc handleCmdLine() =
   var imageBase = 0'u64
   var liveState = ""
   var livePatch = false
+  var liveDrop = false
 
   proc num(val, flag: string): uint32 {.closure.} =
     ## An address or a size. `0x` for hex, and a K/M/G suffix multiplies — the
@@ -122,6 +126,7 @@ proc handleCmdLine() =
       of "listing": listing = val
       of "live-state", "livestate": liveState = val
       of "live-patch", "livepatch": livePatch = true
+      of "live-drop", "livedrop": liveDrop = true
       of "no-debug-info", "nodebuginfo": debugInfo = false
       of "flash": memMap.flashBase = num(val, "--flash")
       of "flash-size", "flashsize": memMap.flashSize = num(val, "--flash-size")
@@ -156,7 +161,7 @@ proc handleCmdLine() =
 
   assemble(filename, outfile, symMap = symMap, emitObj = emitObj, listing = listing,
            debugInfo = debugInfo, memMap = memMap, imageBase = imageBase,
-           liveState = liveState, livePatch = livePatch)
+           liveState = liveState, livePatch = livePatch, liveDrop = liveDrop)
 
 when isMainModule:
   handleCmdLine()

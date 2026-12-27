@@ -9,13 +9,15 @@
 ##
 ##   nifexec run [--build:CMD] main.asm.nif [-- program arguments]
 ##   nifexec reload main.asm.nif
+##   nifexec revert main.asm.nif
 ##
 ## `run` links the program with nifasm's `--live-state`, starts it as a traced
 ## child and waits. `reload`, from another terminal (or an agent), makes it run
 ## CMD — the `nimony n` that brings the `.asm.nif` files up to date — then
 ## `nifasm --live-patch`, and write the result into the child. `reload` prints
 ## what happened and exits with 0 (applied), 3 (refused: the program runs on,
-## unchanged) or 1 (the build failed: ditto).
+## unchanged) or 1 (the build failed: ditto). `revert` builds nothing: it does the same
+## with the files of the version before, which `run` keeps.
 ##
 ## The program itself is not involved: no agent thread, no table of pointers, no
 ## writable code page. It is stopped while it is written to. All a proc contributes
@@ -28,6 +30,8 @@ import "../nifasm/image" / framewalk
 when defined(linux) and defined(amd64): import child_linux
 elif defined(macosx) and defined(arm64): import child_macos
 else: {.error: "nifexec is implemented for Linux x86-64 and macOS arm64 only".}
+
+const Revert = "revert"       ## what a request says that is not for a reload
 
 type
   Patch = object
@@ -50,6 +54,7 @@ type
     generation: int           ## of the version that `next` belongs to
   Session = object
     mainNif, exe, state, patch, request, response, build: string
+    kept: string                     ## the files of the newest version and the one before
     old: seq[OldCode]
     loops: seq[Loop]
     known: Table[uint64, int]        ## start of an old proc -> index in `old`
@@ -62,9 +67,35 @@ proc session(mainNif, build: string): Session =
   let base = mainNif.changeFileExt("").changeFileExt("")
   Session(mainNif: mainNif, exe: base & ".live", state: base & ".live.state",
           patch: base & ".live.patch", request: base & ".live.request",
-          response: base & ".live.response", build: build)
+          response: base & ".live.response", build: build,
+          kept: base & ".live." & $getCurrentProcessId())
 
 proc nifasm(): string = getAppDir() / "nifasm"
+
+proc keptMain(s: Session; version: string): string =
+  s.kept / version / "n" / "main" / s.mainNif.extractFilename
+
+proc keep(s: Session; version: string): string =
+  ## Copies what nifasm reads, in the layout of `nimcache`: the version that is linked is
+  ## the one that is kept, whatever a build does to the files meanwhile. Its main file.
+  const Asm = ".asm.nif"
+  result = keptMain(s, version)
+  let here = s.mainNif.parentDir
+  removeDir s.kept / version
+  createDir result.parentDir
+  for kind, f in walkDir(here):
+    if kind in {pcFile, pcLinkToFile} and (f.endsWith(Asm) or f.endsWith(".c.nif")):
+      copyFile f, result.parentDir / f.extractFilename
+      if f.endsWith(Asm):
+        let sem = f.extractFilename.substr(0, f.extractFilename.len - Asm.len - 1) & ".s.nif"
+        if fileExists(here / ".." / ".." / sem): copyFile here / ".." / ".." / sem, s.kept / version / sem
+
+proc removeKept(s: Session) =
+  ## Also of the runs that were killed.
+  let prefix = s.exe.extractFilename & "."
+  for kind, d in walkDir(s.exe.parentDir):
+    let name = d.extractFilename
+    if kind == pcDir and name.startsWith(prefix) and name.substr(prefix.len).allCharsInSet(Digits): removeDir d
 
 proc respond(s: Session; answer: string) =
   writeFile s.response & ".tmp", answer
@@ -74,6 +105,7 @@ proc respond(s: Session; answer: string) =
 proc ended(s: Session; code: int) =
   ## Ends with the exit code of the program, which `quit` would not let exceed 127.
   if fileExists(s.request): respond s, "1\nthe program ended\n"
+  removeKept s
   exitnow cint(code)
 
 proc wordsInUse(c: Child; s: Session): seq[uint64] =
@@ -295,16 +327,21 @@ proc replacedLibs(c: Child; s: var Session): seq[string] =
         if not s.files.hasKey(path): s.files[path] = file
         elif s.files[path] != file and names[i] notin result: result.add names[i]
 
-proc handle(c: var Child; s: var Session): string =
-  ## One reload, as the text of its response; the first line is the exit code.
+proc handle(c: var Child; s: var Session; back: bool): string =
+  ## One reload, or the way `back` to the version before, as the text of its response; the
+  ## first line is the exit code.
   let t0 = getMonoTime()
-  if s.build.len > 0:
+  if back and not dirExists(s.kept / "before"):
+    return "3\nrefused: the program has had no other version before this one\n"
+  if not back and s.build.len > 0:
     let (o, code) = exec(c, s.build, s.response & ".log")
     if c.ended: return ""
     if code != 0: return "1\nthe build failed, the program runs on unchanged\n" & o
   let t1 = getMonoTime()
-  let (o, code) = exec(c, quoteShellCommand([nifasm(), "--live-state:" & s.state, "--live-patch",
-                                             "-o:" & s.patch, s.mainNif]), s.response & ".log")
+  var link = @[nifasm(), "--live-state:" & s.state, "--live-patch", "-o:" & s.patch]
+  if back: link.add ["--live-drop", keptMain(s, "before")]
+  else: link.add keep(s, "next")
+  let (o, code) = exec(c, quoteShellCommand(link), s.response & ".log")
   if c.ended: return ""
   if code == 3: return "3\n" & o
   if code != 0: return "1\nnifasm failed, the program runs on unchanged\n" & o
@@ -345,6 +382,13 @@ proc handle(c: var Child; s: var Session): string =
   discard replacedLibs(c, s)                    # the new ones
   resumeAll c
   let t4 = getMonoTime()
+  if back: moveDir s.kept / "before", s.kept / "next"
+  # After a reload that changes nothing the version before is still the one before.
+  if back or r.changed.len > 0:
+    removeDir s.kept / "before"
+    moveDir s.kept / "now", s.kept / "before"
+  else: removeDir s.kept / "now"
+  moveDir s.kept / "next", s.kept / "now"
   paused = paused + (t4 - t3)
   result = "0\napplied in " & ms(t0, t4) & " (build " & ms(t0, t1) &
            ", link " & ms(t1, t2) & ", program stopped " & ms(paused) & ")\n"
@@ -362,7 +406,8 @@ proc handle(c: var Child; s: var Session): string =
                "the one it loaded; a library with another name is loaded\n"
 
 proc run(s: var Session; args: seq[string]) =
-  let link = quoteShellCommand([nifasm(), "--live-state:" & s.state, "-o:" & s.exe, s.mainNif])
+  removeKept s
+  let link = quoteShellCommand([nifasm(), "--live-state:" & s.state, "-o:" & s.exe, keep(s, "now")])
   if execCmd(link) != 0: die "failed: " & link
   removeFile s.request
   var c = start(s.exe, args)
@@ -370,15 +415,16 @@ proc run(s: var Session; args: seq[string]) =
   while not c.ended:
     if serve(c): discard
     elif fileExists(s.request):
-      let answer = handle(c, s)
+      let answer = handle(c, s, back = readFile(s.request) == Revert)
       if not c.ended: respond s, answer
     else: sleep 2
   ended s, c.exitCode
 
-proc reload(s: Session) =
+proc ask(s: Session; request: string) =
   if not fileExists(s.state): die "not running: " & s.mainNif
   removeFile s.response
-  writeFile s.request, ""
+  writeFile s.request & ".tmp", request
+  moveFile s.request & ".tmp", s.request
   let start = getMonoTime()
   while not fileExists(s.response):
     if (getMonoTime() - start).inSeconds > 120: die "no answer; is `nifexec run` still running?"
@@ -403,9 +449,9 @@ proc main() =
     elif mainNif.len == 0: mainNif = p
     else: die "unexpected argument: " & p
   if cmd == "probe" and args.len > 0: probe args[0], args[1 .. ^1]
-  if mainNif.len == 0 or cmd notin ["run", "reload"]:
-    quit "usage: nifexec run [--build:CMD] main.asm.nif [-- args] | nifexec reload main.asm.nif"
+  if mainNif.len == 0 or cmd notin ["run", "reload", "revert"]:
+    quit "usage: nifexec run [--build:CMD] main.asm.nif [-- args] | nifexec reload main.asm.nif | nifexec revert main.asm.nif"
   var s = session(absolutePath(mainNif), build)
-  if cmd == "run": run(s, args) else: reload(s)
+  if cmd == "run": run(s, args) else: ask(s, if cmd == "revert": Revert else: "")
 
 main()

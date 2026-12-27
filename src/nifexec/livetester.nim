@@ -109,13 +109,22 @@ proc reload(x: Live; src: string): (int, string) =
   if code == 0: checkTimes o, (getMonoTime() - start).inMicroseconds.float / 1000
   result = (code, o)
 
-proc expect(x: Live; src: string; code: int; line: string; answers: varargs[string]) =
-  ## Reload to `src`: the answer, and what the program prints from then on.
-  let (gotCode, answer) = x.reload(src)
+proc expect(x: Live; got: (int, string); code: int; line: string; answers: openArray[string]) =
+  ## The answer, and what the program prints from then on.
+  let (gotCode, answer) = got
   check gotCode == code, "exit code " & $gotCode & " instead of " & $code & "\n" & answer
   for a in answers: check a in answer, "expected in the answer: " & a & "\ngot: " & answer
   let got = x.nextLine
   check got.startsWith(line), "expected: " & line & "\ngot: " & got
+
+proc expect(x: Live; src: string; code: int; line: string; answers: varargs[string]) =
+  ## Reload to `src`.
+  x.expect(x.reload(src), code, line, answers)
+
+proc expectBack(x: Live; code: int; line: string; answers: varargs[string]) =
+  ## Go back to the version before.
+  let (answer, got) = execCmdEx(bin("nifexec") & " revert " & quoteShell(x.nif))
+  x.expect((got, answer), code, line, answers)
 
 proc stop(x: Live) =
   check x.p.peekExitCode == -1, "the program ended by itself: " & readFile(x.dir / "err.txt")
@@ -128,6 +137,38 @@ proc stop(x: Live) =
     let n = parseInt(line.substr(line.rfind(' ') + 1))
     check n == last + 1, "the counter went from " & $last & " to " & $n
     last = n
+
+proc tRevert() =
+  # The version before comes back without its source, and the state stays.
+  const decl = "var s = State(a: \"a text that is on the heap\")\n"
+  proc src(v, fields: string; uses = "s.a.len"; decls = decl; more = ""): string =
+    program("echo \"" & v & " \", " & uses & ", \" \", n", decls,
+            "type State = object\n" & fields.indent(2) & "\n" & more)
+  let x = start("revert", src("v1", "a: string"))
+  x.expectBack(3, "v1 26 ", "refused: the program has had no other version before this one")
+  x.expect(src("v2", "a: string"), 0, "v2 26 ")
+  x.expectBack(0, "v1 26 ", "applied", "build 0.0 ms", "changed: step.0.")
+  x.expectBack(0, "v2 26 ", "applied")
+  # what is refused is no version, and neither is one that changes nothing
+  x.expect(program("""echo "v3 ", undeclared"""), 1, "v2 26 ")
+  x.expect(src("v3", "a: int", "s.a", "var s = State(a: 1)\n"), 3, "v2 26 ")
+  x.expect(src("v2", "a: string"), 0, "v2 26 ", "no code changed")
+  x.expectBack(0, "v1 26 ")
+  # a field the version before did not have, with a value that is on the heap
+  x.expect(src("v4", "b: string\na: string", "(s.b.add \"x\"; s.b.len > 0), \" \", s.a.len"), 0, "v4 true 26 ", "new: `b.0`")
+  x.expectBack(0, "v1 26 ", "keeps its value; dropped, without freeing what they own: `b.0`")
+  x.expectBack(0, "v4 true 26 ", "new: `b.0`")
+  # only on the way back
+  x.expect(src("v5", "a: string"), 3, "v4 true 26 ", "is gone")
+  # everything else is refused as ever: here the values of an enum
+  proc withEnum(v, values: string): string =
+    src(v, "b: string\na: string", "ord(e)", decl & "var e = red\n", "type Colour = enum " & values & "\n")
+  x.expect(withEnum("v6", "red"), 0, "v6 0 ")
+  x.expect(withEnum("v7", "red, green"), 0, "v7 0 ")
+  x.expectBack(3, "v7 0 ", "refused: enum `Colour.0.", "no longer has the value `green.0.")
+  x.expect(withEnum("v8", "red, green"), 0, "v8 0 ")
+  x.expectBack(0, "v7 0 ")
+  x.stop
 
 proc tCode() =
   let x = start("code", program("""echo "v1 ", n"""))
@@ -1765,6 +1806,7 @@ proc tShipped() =
   # what `nifasm` reads the `.s.nif` files for
   update program("""echo "v3 ", r, " ", n""", "var r: Small = 3\n", "type Small = range[0..4]"), "v3 3 ", "applied", "Small"
   update program("""echo "v4 ", n"""), "v4 ", "applied"
+  x.expectBack(0, "v3 3 ", "applied")
   x.stop
 
 proc tOptions() =
@@ -1776,6 +1818,7 @@ proc tOptions() =
     check code == 1 and answer in o, args & ": " & $code & " " & o
     check not fileExists(x.dir / "other.state"), args & " writes a record"
   refuses "--live-patch", "--live-patch needs the --live-state of the running program"
+  refuses "--live-drop", "--live-drop is only for a --live-patch"
   refuses "--live-state:" & state & " -c", "--live-state is only supported for "
   let c = x.nif.changeFileExt("").changeFileExt("") & ".c.nif"
   moveFile c, c & ".away"
@@ -1891,6 +1934,7 @@ tMoves()
 tUses()
 tFrames()
 tCode()
+tRevert()
 tBroken()
 tGlobals()
 tTypes()

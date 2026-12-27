@@ -97,9 +97,12 @@ type
     size*: int                ## of the old value
     parts*: seq[(int, int, int)]   ## what to copy: from, to (within the value), bytes
     added*: seq[string]
+    dropped*: seq[string]
   LiveState* = object
     enabled*: bool            ## record the state (and emit the entry nops)
     patching*: bool           ## the tables describe a running program
+    dropping*: bool           ## a global may lose fields: this version is the one before
+                              ## the one that runs
     path*: string
     bssVaddr*: uint64
     tlsBlockOff*: int
@@ -397,7 +400,7 @@ proc fieldsOf*(typ: string): seq[(string, int, string)] =
                 typ.substr(colon + 2, i - 1))
     if i < typ.len and typ[i] == ';': inc i, 2
 
-proc convert(was: string; now: Type; fromOff, toOff: int; m: var LiveMove): bool =
+proc convert(was: string; now: Type; fromOff, toOff: int; drop: bool; m: var LiveMove): bool =
   if rendered(now) == was:
     let size = asmSizeOf(now)
     if m.parts.len > 0 and m.parts[^1][0] + m.parts[^1][2] == fromOff and
@@ -406,26 +409,31 @@ proc convert(was: string; now: Type; fromOff, toOff: int; m: var LiveMove): bool
     elif size > 0: m.parts.add (fromOff, toOff, size)
     return true
   if now.kind != ObjectT or not was.startsWith("object{"): return false
-  var found = 0
+  var found: seq[string] = @[]
   let old = fieldsOf(was)
   for i in 0 ..< now.fields.len:
     let field = $now.fields[i][0]
     var isNew = true
     for (name, off, typ) in old:
       if name == field:
-        if not convert(typ, now.fields[i][1], fromOff + off, toOff + now.fields[i][2], m):
+        if not convert(typ, now.fields[i][1], fromOff + off, toOff + now.fields[i][2], drop, m):
           return false
         isNew = false
-        inc found
+        found.add name
     if isNew: m.added.add field
   # A field that is gone may own memory, and there is no code to free it.
-  result = found == old.len
+  result = true
+  for (name, _, _) in old:
+    if name notin found:
+      if drop: m.dropped.add name
+      else: result = false
 
-proc moveOf*(name: string; was: LiveVar; now: Type; res: var LiveMove): bool =
+proc moveOf*(name: string; was: LiveVar; now: Type; drop: bool; res: var LiveMove): bool =
   ## Whether a value of type `was.typ` can become one of type `now` by copying its
   ## fields to where they are now. New ones keep what the initializer put there.
+  ## With `drop` it may have had more fields.
   res = LiveMove(name: name, old: was.off)
-  if not convert(was.typ, now, 0, 0, res): return false
+  if not convert(was.typ, now, 0, 0, drop, res): return false
   for (first, _, size) in res.parts: res.size = max(res.size, first + size)
   result = res.parts.len > 0
 
