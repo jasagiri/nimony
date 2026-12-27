@@ -33,7 +33,9 @@ const
   VmProtCopy = 0x10.cint
   VmRegionBasicInfo64 = 9.cint
   VmRegionExtendedInfo = 13.cint
+  ThreadIdentifierInfo = 4.cint
   PagePresent = 1.cint
+  PageDirty = 8.cint
   PagePagedOut = 0x10.cint
   ExcMaskSoftware = 1'u32 shl 5
   ExceptionDefault = 1.cint
@@ -110,6 +112,8 @@ proc mach_vm_region(task: Port; address, size: var uint64; flavor: cint; info: p
 proc mach_vm_page_range_query(task: Port; address, size: uint64; dispositions: ptr cint;
                               count: var uint64): Kern {.importc.}
 proc ptrace(req: cint; pid: Pid; address: int; data: cint): cint {.importc.}
+proc thread_info(thread: Port; flavor: cint; info: ptr uint64; count: var cuint): Kern {.
+  importc, header: MachH.}
 proc proc_pidinfo(pid, flavor: cint; arg: uint64; buffer: pointer; size: cint): cint {.
   importc, header: "<libproc.h>".}
 proc nsGetEnviron(): ptr cstringArray {.importc: "_NSGetEnviron", header: "<crt_externs.h>".}
@@ -153,11 +157,14 @@ proc writeRaw(c: Child; vaddr: uint64; data: openArray[byte]) =
           "cannot write to the program at 0x" & toHex(vaddr)
 
 proc writeMem*(c: Child; vaddr: uint64; data: openArray[byte]) =
-  ## New code or data. A new generation's code has pages of its own.
+  ## New code or data. A new generation's code has pages of its own. An older one can
+  ## have been there.
+  let first = vaddr and not (PageSize - 1)
+  let last = (vaddr + uint64(data.len) + PageSize - 1) and not (PageSize - 1)
+  let isCode = vaddr >= MacLiveArea.textBase and vaddr < MacLiveArea.dataBase
+  if isCode: protect c, first, last, VmProtRead or VmProtWrite or VmProtCopy
   writeRaw c, vaddr, data
-  if vaddr >= MacLiveArea.textBase and vaddr < MacLiveArea.dataBase:
-    makeExecutable c, vaddr and not (PageSize - 1),
-                   (vaddr + uint64(data.len) + PageSize - 1) and not (PageSize - 1)
+  if isCode: makeExecutable c, first, last
 
 proc readMem*(c: Child; vaddr: uint64; data: var openArray[byte]) =
   var got = 0'u64
@@ -282,6 +289,7 @@ proc stacks*(c: Child): seq[StoppedStack] =
     proc reg(i: int): uint64 = uint64(state[2*i]) or (uint64(state[2*i + 1]) shl 32)
     var s = StoppedStack(pc: reg(32), link: reg(30))
     let sp = reg(31)
+    s.sp = sp
     var first = sp
     var size = 0'u64
     var info {.noinit.}: array[16, cint]
@@ -323,20 +331,22 @@ proc stackPointers(c: Child): seq[uint64] =
     result.add uint64(state[62]) or (uint64(state[63]) shl 32)
     check mach_port_deallocate(machTaskSelf(), threads[t]), "mach_port_deallocate"
 
-proc touched(c: Child; at: uint64; pages: int): seq[bool] =
+proc touched(c: Child; at: uint64; pages: int; written = false): seq[bool] =
   ## Which of the pages of an anonymous mapping were ever used; the others are zero.
+  ## `written`: only the ones that were written to.
   result = newSeq[bool](pages)
   var states = newSeq[cint](pages)
   var got = uint64(pages)
+  let wanted = PagePagedOut or (if written: PageDirty else: PagePresent)
   let r = mach_vm_page_range_query(c.task, at, uint64(pages) * PageSize, addr states[0], got)
   for i in 0 ..< pages:
     # Without an answer a page counts as used.
-    result[i] = r != 0 or uint64(i) >= got or (states[i] and (PagePresent or PagePagedOut)) != 0
+    result[i] = r != 0 or uint64(i) >= got or (states[i] and wanted) != 0
 
-iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] =
+iterator writableMemory*(c: Child; dataEnd: uint64; readOnly = false): tuple[at: uint64, words: seq[uint64]] =
   ## All the program can write to, without what is reserved for later (from `dataEnd`
-  ## on), what is below the end of a stack and what was never used. Nothing at all
-  ## stands for a part that cannot be read.
+  ## on), what is below the end of a stack and what was never used. No words at all
+  ## stand for a part that cannot be read. `readOnly`: also what it wrote to when it could.
   let stacks = stackPointers(c)
   var at = 0'u64
   while true:
@@ -351,7 +361,8 @@ iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] =
     if at >= MacLiveArea.dataBase and at < MacLiveArea.dataBase + MacLiveArea.dataSize:
       last = min(last, dataEnd)
     let isCode = at >= MacLiveArea.textBase and at < MacLiveArea.textBase + MacLiveArea.textSize
-    if (info[0] and VmProtWrite) != 0 and not isCode:
+    let writable = (info[0] and VmProtWrite) != 0
+    if not isCode and (writable or (readOnly and anonymous)):
       for sp in stacks:
         if sp >= at and sp < last: at = sp and not 7'u64
       while at < last:
@@ -359,7 +370,7 @@ iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] =
         let stop = min(last, (at and not (PageSize - 1)) + 0x400_0000'u64)
         let firstPage = at div PageSize
         let pages = int((stop + PageSize - 1) div PageSize - firstPage)
-        let used = if anonymous: touched(c, firstPage * PageSize, pages) else: newSeq[bool](0)
+        let used = if anonymous: touched(c, firstPage * PageSize, pages, written = not writable) else: newSeq[bool](0)
         while at < stop:
           var till = at
           while till < stop and till - at < 0x10_0000'u64 and
@@ -371,12 +382,88 @@ iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] =
             var got = 0'u64
             if mach_vm_read_overwrite(c.task, at, uint64(words.len * 8), addr words[0], got) != 0:
               words.setLen 0
-            yield words
+            yield (at, words)
             at = till
     at = regionEnd
 
 proc instr(x: uint32): array[4, byte] =
   for i in 0 ..< 4: result[i] = byte((x shr (8 * i)) and 0xFF)
+
+type JmpBuf {.importc: "jmp_buf", header: "<setjmp.h>".} = object
+
+proc setjmp(buf: JmpBuf): cint {.importc: "_setjmp", header: "<setjmp.h>".}
+proc machThreadSelf(): Port {.importc: "mach_thread_self", header: MachH.}
+
+proc guardOf(task, thread: Port; guard: var uint64): bool =
+  ## The number that hides addresses is in the same place of the block of every thread.
+  var info = default(array[3, uint64])             # thread_identifier_info: id, handle, queue
+  var words = cuint(6)
+  var got = 0'u64
+  result = thread_info(thread, ThreadIdentifierInfo, addr info[0], words) == 0 and info[1] != 0 and
+           mach_vm_read_overwrite(task, info[1] + 7 * 8, 8, addr guard, got) == 0
+
+proc hiding*(c: Child; ways: var seq[(int, uint64)]): bool =
+  ## How the system library hides an address it keeps, as in `child_linux`. `false`: not known.
+  ways = @[]
+  var guard = 0'u64
+  if not guardOf(machTaskSelf(), machThreadSelf(), guard): return false
+  var buf = default(JmpBuf)
+  discard setjmp(buf)
+  let here = cast[uint64](hiding)                  # cast: an address to compare
+  # cast: a `jmp_buf` is a number of words, among them where this proc goes on
+  let words = cast[ptr UncheckedArray[uint64]](addr buf)
+  var works = false
+  for i in 0 ..< sizeof(buf) div 8:
+    let w = words[i] xor guard
+    if w >= here and w - here < 0x10000: works = true
+  if not works: return false
+  var threads: ptr UncheckedArray[Port] = nil
+  var count: cuint = 0
+  check task_threads(c.task, threads, count), "task_threads"
+  for t in 0 ..< int(count):
+    if ways.len == 0 and guardOf(c.task, threads[t], guard): ways.add (0, guard)
+    check mach_port_deallocate(machTaskSelf(), threads[t]), "mach_port_deallocate"
+  result = ways.len > 0
+
+type
+  KinfoProc {.importc: "struct kinfo_proc", header: "<sys/sysctl.h>".} = object
+    kp_proc: ExternProc
+  ExternProc {.importc: "struct extern_proc", header: "<sys/proc.h>".} = object
+    p_sigcatch: cuint
+
+var
+  CTL_KERN {.importc, header: "<sys/sysctl.h>".}: cint
+  KERN_PROC {.importc, header: "<sys/sysctl.h>".}: cint
+  KERN_PROC_PID {.importc, header: "<sys/sysctl.h>".}: cint
+
+proc sysctl(name: ptr cint; count: cuint; old: pointer; oldLen: var csize_t; new: pointer;
+            newLen: csize_t): cint {.importc, header: "<sys/sysctl.h>".}
+
+proc heldBySystem*(c: Child; words: var seq[uint64]): bool =
+  ## Adds what the kernel keeps for the program, and what a thread has right below its stack
+  ## pointer. `false` if there can be more: the address of a signal handler is not to be had.
+  var name = [CTL_KERN, KERN_PROC, KERN_PROC_PID, cint(c.pid)]
+  var info = default(KinfoProc)
+  var size = csize_t(sizeof(info))
+  if sysctl(addr name[0], 4, addr info, size, nil, 0) != 0 or size == 0 or info.kp_proc.p_sigcatch != 0: return false
+  type ListPointers = proc (pid: cint; buffer: ptr uint64; size: uint32): cint {.cdecl, gcsafe, raises: [].}
+  # Of the kernel's queues. It is in no header.
+  # cast: that is the only way to call what `symAddr` finds
+  let list = cast[ListPointers](symAddr(loadLib(), "proc_list_uptrs"))
+  if list == nil: return false
+  let count = list(cint(c.pid), nil, 0)
+  if count > 0:
+    var found = newSeq[uint64](int(count) + 64)
+    let got = list(cint(c.pid), addr found[0], uint32(found.len * 8))
+    if got < 0 or int(got) > found.len: return false
+    for i in 0 ..< int(got): words.add found[i]
+  elif count < 0: return false
+  for sp in stackPointers(c):
+    var zone = default(array[16, uint64])
+    var got = 0'u64
+    if mach_vm_read_overwrite(c.task, sp - uint64(sizeof(zone)), uint64(sizeof(zone)), addr zone[0], got) == 0:
+      for w in zone: words.add w
+  result = true
 
 proc redirect*(c: Child; jumps: openArray[(uint64, uint64)]) =
   ## Turn the nop at each old entry into a jump to the new one, through the room

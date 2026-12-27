@@ -274,6 +274,7 @@ proc recordLive*(a: var GenContext; labelPos: Table[int, int]; codeVaddr, bssVad
   var s = collectLive(a, labelPos, codeVaddr)
   let area = liveArea(a)
   s.textNext = area.textBase
+  s.textEnd = area.textBase + area.textSize
   s.dataNext = int(area.dataBase - bssVaddr)
   s.externs = a.live.externs
   save(s, a.live.path)
@@ -391,7 +392,8 @@ proc passiveOf(name: string): string =
 proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, int];
                      codeVaddr: uint64; writes: seq[LiveBytes];
                      imports: seq[(uint64, string)] = @[]) {.canRaise.} =
-  ## Exits with 3 when the change cannot be applied to a running program. Nothing
+  ## Exits with 3 when the change cannot be applied to a running program, and with 4
+  ## when only the place for the code is too small. Nothing
   ## is written then, so the program and its record stay as they were.
   let old = move a.live
   a.live = LiveState(enabled: true, path: old.path, bssVaddr: old.bssVaddr,
@@ -506,14 +508,15 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
     if w.vaddr >= codeVaddr and w.vaddr < area.textBase + area.textSize:
       textEnd = max(textEnd, w.vaddr + uint64(w.data.len))
   new.textNext = (textEnd + area.page - 1) and not (area.page - 1)
+  new.textEnd = old.textEnd
   new.dataNext = (a.bssOffset + 15) and not 15
-  if new.textNext > area.textBase + area.textSize or
-     old.bssVaddr + uint64(new.dataNext) > area.dataBase + area.dataSize:
-    problems.add "the memory reserved for new code and globals is used up; restart the program"
+  if old.bssVaddr + uint64(new.dataNext) > area.dataBase + area.dataSize:
+    problems.add "the memory reserved for new globals is used up; restart the program"
 
   if problems.len > 0:
     for p in problems: stderr.writeLine "refused: " & p
     quit 3
+  if new.textNext > old.textEnd: quit 4
 
   # What this generation no longer mentions is still there: the variable at its
   # address, the old proc for whoever is executing it.
@@ -560,6 +563,9 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
     if v.binds.len > 0 and new.libs.hasKey(v.binds) and
         (not old.gvars.hasKey(name) or old.gvars.getOrQuit(name).binds != v.binds):
       f.writeLine "l\t" & new.libs.getOrQuit(v.binds).join("\t")
+  f.writeLine "t\t" & $old.textNext & "\t" & $new.textNext
+  for (at, size) in old.consts:
+    f.writeLine "k\t" & $(old.bssVaddr + uint64(at)) & "\t" & $size
   for j in jumps: f.writeLine "j\t" & $j[0] & "\t" & $j[1] & "\t" & j[2]
   for v in versions: f.writeLine v
   for n in notes: f.writeLine "n\t" & n

@@ -7,7 +7,7 @@
 
 ## Runs a natively compiled program and replaces its code while it runs.
 ##
-##   nifexec run [--build:CMD] main.asm.nif [-- program arguments]
+##   nifexec run [--build:CMD] [--room:MB] main.asm.nif [-- program arguments]
 ##   nifexec reload main.asm.nif
 ##   nifexec revert main.asm.nif
 ##
@@ -23,9 +23,14 @@
 ## writable code page. It is stopped while it is written to. All a proc contributes
 ## is the nop it starts with. How to do that is up to `child_linux` and
 ## `child_macos`.
+##
+## Every version has a place of its own in the address space that is reserved for them.
+## Once half of that (or of the MB given with `--room`) is in use, the places of versions that
+## nothing leads to any more are taken again, see `unused`.
 
 import std / [tables, os, osproc, posix, strutils, monotimes, times, syncio, dynlib]
-import moves
+import moves, unused
+import "../nifasm/core" / livestate
 import "../nifasm/image" / framewalk
 when defined(linux) and defined(amd64): import child_linux
 elif defined(macosx) and defined(arm64): import child_macos
@@ -47,11 +52,7 @@ type
     notes: seq[string]
     imports: seq[(uint64, string, uint64)]
     libs: seq[seq[string]]    ## the names of a library to try, then a proc in it
-  Loop = object
-    ## Who comes to the start of this one goes on with the one that is entered at `next`.
-    ## `enter`: where this one is entered.
-    enter, start, stop, next: uint64
-    generation: int           ## of the version that `next` belongs to
+    version: Version
   Session = object
     mainNif, exe, state, patch, request, response, build: string
     kept: string                     ## the files of the newest version and the one before
@@ -62,13 +63,20 @@ type
     generation: int
     frames: FrameTable               ## all the procs the program has had
     files: Table[string, string]     ## a library -> what tells its file from another one
+    versions: seq[Version]           ## that have a place, without the one it started with
+    free: Room
+    room: uint64                     ## all of the places
+    searchAt: uint64                 ## so much of it in use: look for unused versions
 
-proc session(mainNif, build: string): Session =
+const Area = when defined(linux): LinuxLiveArea else: MacLiveArea
+
+proc session(mainNif, build: string; room: uint64): Session =
   let base = mainNif.changeFileExt("").changeFileExt("")
   Session(mainNif: mainNif, exe: base & ".live", state: base & ".live.state",
           patch: base & ".live.patch", request: base & ".live.request",
           response: base & ".live.response", build: build,
-          kept: base & ".live." & $getCurrentProcessId())
+          kept: base & ".live." & $getCurrentProcessId(),
+          free: @[(Area.textBase, Area.textBase + room)], room: room, searchAt: room div 2)
 
 proc nifasm(): string = getAppDir() / "nifasm"
 
@@ -176,6 +184,12 @@ proc readPatch(s: Session): Patch =
     of "x":
       result.imports.add (uint64(parseBiggestUInt(f[1])), f[2], uint64(parseBiggestUInt(f[3])))
     of "l": result.libs.add f[1 .. ^1]
+    of "t":
+      result.version.first = uint64(parseBiggestUInt(f[1]))
+      result.version.last = uint64(parseBiggestUInt(f[2]))
+    of "k":
+      let first = uint64(parseBiggestUInt(f[1]))
+      result.version.consts.add (first, first + uint64(parseBiggestUInt(f[2])))
     of "n": result.notes.add f[1]
     else: die s.patch & ": malformed patch: " & line
   var index = initTable[uint64, int]()
@@ -187,7 +201,7 @@ proc obstacle(c: Child; s: Session; k: var Checker; dataEnd: uint64): tuple[why:
   ## `lasting`: it is not a proc that will have returned a moment later.
   result = (onStack(k, registers(c) & wordsInUse(c, s)), false)
   if result.why.len == 0:
-    for words in writableMemory(c, dataEnd):
+    for (_, words) in writableMemory(c, dataEnd):
       result.why = if words.len > 0: inMemory(k, words) else: "not all of its memory can be read"
       if result.why.len > 0:
         result.lasting = true
@@ -259,7 +273,93 @@ proc apply(c: Child; s: var Session; p: Patch): tuple[changed, waiting, soon: se
   for l in p.loops: jumps.add (l.start, l.next)
   redirect c, jumps
   s.loops.add p.loops
+  s.versions.add p.version
+  s.free.take p.version.first, p.version.last
   (result.waiting, result.soon) = stillRunning(c, s)
+
+proc rewriteState(s: Session; keep: proc (line: seq[string]): seq[string]) =
+  ## `keep` gets the fields of each line and returns those to write, or none.
+  var text = ""
+  for line in lines(s.state):
+    let f = keep(line.split('\t'))
+    if f.len > 0: text.add f.join("\t") & "\n"
+  writeFile s.state & ".tmp", text
+  moveFile s.state & ".tmp", s.state
+
+proc setPlace(s: Session; first, last: uint64) =
+  ## Where nifasm puts the next version.
+  rewriteState s, proc (f: seq[string]): seq[string] =
+    if f[0] == "next" and f.len == 4: @["next", $first, $last, f[3]] else: f
+
+proc search(c: Child; s: Session; u: var Usage; dataEnd: uint64): bool =
+  ## Look at every word the stopped program has. `false`: not all can be seen.
+  var words: seq[uint64] = @[]
+  if not heldBySystem(c, words): return false
+  var hidden: seq[(int, uint64)] = @[]
+  if not hiding(c, hidden): return false
+  let threads = stacks(c)
+  words.add registers(c)
+  for t in threads: words.add wordsInUse(s.frames, t)
+  u.found words, 0, hidden
+  for (at, words) in writableMemory(c, dataEnd, readOnly = true):
+    if words.len == 0: return false
+    let stop = at + uint64(words.len) * 8
+    var i = 0
+    while i < words.len:
+      let here = at + uint64(i) * 8
+      var after = 0'u64
+      for t in threads:
+        # The part of a stack that is in use was dealt with.
+        let top = (t.sp and not 7'u64) + uint64(t.words.len) * 8
+        if here >= (t.sp and not 7'u64) and here < top: after = min(top, stop)
+      if after != 0: i = int((after - at) div 8)
+      else:
+        # So far the next stack is.
+        var till = stop
+        for t in threads:
+          if t.sp > here: till = min(till, t.sp and not 7'u64)
+        if till <= here: till = here + 8
+        let next = min(words.len, int((till - at + 7) div 8))
+        u.found words.toOpenArray(i, next - 1), here, hidden
+        i = next
+  result = true
+
+proc giveBack(c: Child; s: var Session): int =
+  ## Free the places of the versions nothing leads to any more. The child is stopped. How
+  ## many there were.
+  result = 0
+  var dataEnd = 0'u64
+  var bss = 0'u64
+  for line in lines(s.state):
+    let f = line.split('\t')
+    case f[0]
+    of "bss": bss = uint64(parseBiggestUInt(f[1]))
+    of "next": dataEnd = bss + uint64(parseBiggestUInt(f[3]))
+    of "p": s.frames.add uint64(parseBiggestUInt(f[2])), parseInt(f[3]), f[7]
+    else: discard
+  s.frames.finish
+  var usage = initUsage(s.versions)
+  if not search(c, s, usage, dataEnd): return
+  redirect c, keepEnds(usage, s.old, s.loops)
+  s.known.clear
+  for i, o in s.old: s.known[o.start] = i
+  var kept: seq[Version] = @[]
+  for i, v in s.versions:
+    if usage.used[i]: kept.add v
+    else:
+      inc result
+      s.free.give v.first, v.last
+      s.frames.remove v.first, v.last
+      # They would look like pointers into the version that comes there.
+      for (first, last) in v.consts: writeMem c, first, newSeq[byte](int(last - first))
+  s.versions = kept
+  if result == 0: return
+  var gone = initTable[string, bool]()
+  for line in lines(s.state):
+    let f = line.split('\t')
+    if f[0] == "p" and isUnused(usage, uint64(parseBiggestUInt(f[2]))): gone[f[1]] = true
+  rewriteState s, proc (f: seq[string]): seq[string] =
+    if f[0] in ["p", "o"] and gone.hasKey(f[1]): @[] else: f
 
 proc ms(d: Duration): string = formatFloat(d.inMicroseconds.float / 1000, ffDecimal, 1) & " ms"
 
@@ -341,8 +441,36 @@ proc handle(c: var Child; s: var Session; back: bool): string =
   var link = @[nifasm(), "--live-state:" & s.state, "--live-patch", "-o:" & s.patch]
   if back: link.add ["--live-drop", keptMain(s, "before")]
   else: link.add keep(s, "next")
-  let (o, code) = exec(c, quoteShellCommand(link), s.response & ".log")
-  if c.ended: return ""
+  var paused = initDuration()
+  var searched = false
+  var freed = 0
+  var tooSmall = 0'u64
+  # Most versions are about as large as the one before.
+  var wanted = if s.versions.len > 0: s.versions[^1].last - s.versions[^1].first else: 1'u64
+  var o = ""
+  var code = 4
+  while code == 4:
+    let inUse = s.room - s.free.size
+    var i = place(s.free, wanted, tooSmall)
+    if not searched and s.versions.len > 1 and
+        (inUse >= s.searchAt or i < 0 or s.free[i][1] - s.free[i][0] < wanted):
+      searched = true
+      let stopped = getMonoTime()
+      stopAll c
+      if c.ended: return ""
+      freed = giveBack(c, s)
+      resumeAll c
+      paused = paused + (getMonoTime() - stopped)
+      # What is still in use is likely to stay so for a while.
+      s.searchAt = max(s.room div 2, s.room - s.free.size + s.room div 16)
+      i = place(s.free, wanted, tooSmall)
+    if i < 0:
+      return "3\nrefused: the memory reserved for new code is used up; restart the program\n"
+    setPlace s, s.free[i][0], s.free[i][1]
+    tooSmall = s.free[i][1] - s.free[i][0]
+    wanted = tooSmall + 1
+    (o, code) = exec(c, quoteShellCommand(link), s.response & ".log")
+    if c.ended: return ""
   if code == 3: return "3\n" & o
   if code != 0: return "1\nnifasm failed, the program runs on unchanged\n" & o
   let patch = readPatch(s)
@@ -358,7 +486,7 @@ proc handle(c: var Child; s: var Session; back: bool): string =
   for o in patch.old: s.frames.add o.start, int(o.stop - o.start), o.frame
   s.frames.finish
   let t2 = getMonoTime()
-  var paused = initDuration()
+  let searching = paused
   if patch.moves.len > 0 or patch.types.len > 0:
     let why = stopForMoves(c, s, patch, paused)
     if c.ended: return ""
@@ -391,7 +519,7 @@ proc handle(c: var Child; s: var Session; back: bool): string =
   moveDir s.kept / "next", s.kept / "now"
   paused = paused + (t4 - t3)
   result = "0\napplied in " & ms(t0, t4) & " (build " & ms(t0, t1) &
-           ", link " & ms(t1, t2) & ", program stopped " & ms(paused) & ")\n"
+           ", link " & ms(t2 - t1 - searching) & ", program stopped " & ms(paused) & ")\n"
   if r.changed.len == 0: result.add "no code changed\n"
   for n in r.changed: result.add "changed: " & n & "\n"
   for n in r.waiting:
@@ -401,6 +529,7 @@ proc handle(c: var Child; s: var Session; back: bool): string =
     if n notin r.waiting:
       result.add "soon in effect: `" & n & "` goes on in its new version with the next round of its loop\n"
   for n in patch.notes: result.add "note: " & n & "\n"
+  if freed > 0: result.add "note: the memory of " & $freed & " unused versions of the code is free again\n"
   for n in replaced:
     result.add "note: the file of the library `" & n & "` is another one now, and the program keeps " &
                "the one it loaded; a library with another name is loaded\n"
@@ -436,12 +565,18 @@ proc ask(s: Session; request: string) =
 
 proc main() =
   var cmd, mainNif, build = ""
+  var room = Area.textSize
   var args: seq[string] = @[]
   var rest = false
   for p in commandLineParams():
     if rest: args.add p
     elif p == "--": rest = true
     elif p.startsWith("--build:"): build = p.substr(len("--build:"))
+    elif p.startsWith("--room:"):
+      let mb = p.substr(len("--room:"))
+      if mb.len notin 1 .. 6 or not mb.allCharsInSet(Digits) or uint64(parseInt(mb)) shl 20 notin 1'u64 .. Area.textSize:
+        die "--room: expects a number of MB from 1 to " & $(Area.textSize shr 20)
+      room = uint64(parseInt(mb)) shl 20
     elif p.startsWith("-"): die "unknown option: " & p
     elif cmd.len == 0:
       cmd = p
@@ -450,8 +585,8 @@ proc main() =
     else: die "unexpected argument: " & p
   if cmd == "probe" and args.len > 0: probe args[0], args[1 .. ^1]
   if mainNif.len == 0 or cmd notin ["run", "reload", "revert"]:
-    quit "usage: nifexec run [--build:CMD] main.asm.nif [-- args] | nifexec reload main.asm.nif | nifexec revert main.asm.nif"
-  var s = session(absolutePath(mainNif), build)
+    quit "usage: nifexec run [--build:CMD] [--room:MB] main.asm.nif [-- args] | nifexec reload main.asm.nif | nifexec revert main.asm.nif"
+  var s = session(absolutePath(mainNif), build, room)
   if cmd == "run": run(s, args) else: ask(s, if cmd == "revert": Revert else: "")
 
 main()

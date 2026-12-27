@@ -25,8 +25,9 @@ import sem
 type
   LiveArea* = object
     ## The address space the runner reserves in the program. A page costs memory
-    ## once a generation is written to it. Nothing is ever given back, as a closure
-    ## or a waiting frame may still hold an address in any generation.
+    ## once a generation is written to it. A closure or a waiting frame may hold an
+    ## address in any generation, so the runner gives a place to another one only after
+    ## a search of the whole program (`nifexec/unused`).
     textBase*, textSize*: uint64   ## for the code of later generations
     dataBase*, dataSize*: uint64   ## for the globals they add
     page*: uint64
@@ -108,7 +109,8 @@ type
     tlsBlockOff*: int
     tlsUsed*, tlsEnd*: int    ## the thread-local block: taken so far, and its size;
                               ## macOS: the next spare descriptor, and their end
-    textNext*: uint64         ## where the next generation's code goes
+    textNext*, textEnd*: uint64   ## where the next generation's code goes, and what it
+                              ## must not reach; that is up to the runner
     dataNext*: int            ## next free offset for a new global
     gvars*, tvars*: OrderedTable[string, LiveVar]
     procs*: OrderedTable[string, LiveProc]
@@ -137,6 +139,8 @@ type
     libs*: OrderedTable[string, seq[string]]
                               ## a `bindingOf` -> the names of the library to try, then the
                               ## name of the proc in it
+    consts*: seq[(int, int)]  ## not in the record: offset and size of what belongs to the
+                              ## code of this generation but is with the globals
     gone*: OrderedTable[string, bool]
                               ## procs that the newest version of the program does not
                               ## have; a value in memory can still lead to one
@@ -551,10 +555,10 @@ proc mixUsed*(procs: OrderedTable[string, LiveProc]; names: string; h: var Hash;
 proc save*(s: LiveState; path: string) =
   var f = open(path, fmWrite)
   defer: f.close()
-  f.writeLine "live\t5"
+  f.writeLine "live\t6"
   f.writeLine "bss\t" & $s.bssVaddr
   f.writeLine "tls\t" & $s.tlsBlockOff & "\t" & $s.tlsUsed & "\t" & $s.tlsEnd
-  f.writeLine "next\t" & $s.textNext & "\t" & $s.dataNext
+  f.writeLine "next\t" & $s.textNext & "\t" & $s.textEnd & "\t" & $s.dataNext
   for k, v in s.gvars: f.writeLine "g\t" & k & "\t" & $v.off & "\t" & v.typ & "\t" & v.binds
   for k, v in s.tvars: f.writeLine "t\t" & k & "\t" & $v.off & "\t" & v.typ
   for k, v in s.procs:
@@ -582,7 +586,7 @@ proc load*(path: string): LiveState =
     let c = line.split('\t')
     case c[0]
     of "live":
-      if c[1] != "5": quit "nifasm: " & path & ": unknown live-state version " & c[1]
+      if c[1] != "6": quit "nifasm: " & path & ": unknown live-state version " & c[1]
       versionSeen = true
     of "bss": result.bssVaddr = uint64(number(c[1]))
     of "tls":
@@ -591,7 +595,8 @@ proc load*(path: string): LiveState =
       result.tlsEnd = number(c[3])
     of "next":
       result.textNext = uint64(number(c[1]))
-      result.dataNext = number(c[2])
+      result.textEnd = uint64(number(c[2]))
+      result.dataNext = number(c[3])
     of "g": result.gvars[c[1]] = LiveVar(off: number(c[2]), typ: c[3], binds: c[4])
     of "t": result.tvars[c[1]] = LiveVar(off: number(c[2]), typ: c[3])
     of "p":

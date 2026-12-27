@@ -29,6 +29,7 @@ type
     ## That of a stopped thread.
     pc*: uint64
     link*: uint64             ## the link register, 0 on a machine without one
+    sp*: uint64
     words*: seq[uint64]       ## from the stack pointer on
   FrameProc = object
     start, stop: uint64
@@ -53,6 +54,14 @@ proc add*(t: var FrameTable; start: uint64; size: int; rows: string) =
   ## A proc of the program, with its `encode`d rows. `finish` has to follow.
   if not t.known.hasKeyOrPut(start, true):
     t.procs.add FrameProc(start: start, stop: start + uint64(size), rows: decode(rows))
+
+proc remove*(t: var FrameTable; first, last: uint64) =
+  ## The procs from `first` to `last`: other ones can come to their place.
+  var kept: seq[FrameProc] = @[]
+  for p in t.procs:
+    if p.start < first or p.start >= last: kept.add p
+    else: t.known.del p.start
+  t.procs = kept
 
 proc finish*(t: var FrameTable) =
   t.procs.sort(proc (a, b: FrameProc): int = cmp(a.start, b.start))

@@ -197,6 +197,7 @@ proc stacks*(c: Child): seq[StoppedStack] =
     check ptraceRegs(PTRACE_GETREGS, t, 0, regs), "PTRACE_GETREGS"
     var s = StoppedStack(pc: uint64(regs.rip))
     let sp = uint64(regs.rsp)
+    s.sp = sp
     for (first, last) in maps:
       if first <= sp and sp < last:
         # The kernel merges neighbouring stacks into one mapping. A thread's own
@@ -219,8 +220,9 @@ proc registers*(c: Child): seq[uint64] =
     for x in [r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.r8, r.r9, r.r10, r.r11, r.r12,
               r.r13, r.r14, r.r15]: result.add uint64(x)
 
-proc touched(c: Child; at: uint64; pages: int): seq[bool] =
+proc touched(c: Child; at: uint64; pages: int; own = false): seq[bool] =
   ## Which of the pages of an anonymous mapping were ever used; the others are zero.
+  ## `own`: only the ones that are not (any more) those of a file.
   result = newSeq[bool](pages)
   var entries = newSeq[uint64](pages)
   let f = open(cstring(procFile(c, "pagemap")), O_RDONLY)
@@ -231,29 +233,34 @@ proc touched(c: Child; at: uint64; pages: int): seq[bool] =
   for i in 0 ..< pages:
     # Bit 63: present, bit 62: swapped out. Without an answer a page counts as used.
     result[i] = got < (i + 1) * 8 or (entries[i] shr 62) != 0
+    # Bit 61: of a file.
+    if own and got >= (i + 1) * 8 and (entries[i] shr 61) == 0b101: result[i] = false
 
-iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] =
+iterator writableMemory*(c: Child; dataEnd: uint64; readOnly = false): tuple[at: uint64, words: seq[uint64]] =
   ## All the program can write to, without what is reserved for later (from `dataEnd`
-  ## on), what is below the end of the first stack and what was never used. Nothing
-  ## at all stands for a part that cannot be read.
+  ## on), what is below the end of the first stack and what was never used. No words
+  ## at all stand for a part that cannot be read. `readOnly`: also what it wrote to
+  ## when it could.
   var regs = default(UserRegs)                     # all 0 when the first thread has ended
   if c.threads.getOrDefault(c.pid).stopped: check ptraceRegs(PTRACE_GETREGS, c.pid, 0, regs), "PTRACE_GETREGS"
   for line in lines(procFile(c, "maps")):
     let f = line.splitWhitespace
-    if f[1].startsWith("rw"):
-      let r = f[0].split('-')
-      var at = uint64(parseHexInt(r[0]))
-      var last = uint64(parseHexInt(r[1]))
+    let writable = f[1].startsWith("rw")
+    let r = f[0].split('-')
+    var at = uint64(parseHexInt(r[0]))
+    var last = uint64(parseHexInt(r[1]))
+    let isCode = at >= LinuxLiveArea.textBase and at < LinuxLiveArea.textBase + LinuxLiveArea.textSize
+    if writable or (readOnly and not isCode and not (f.len > 5 and f[5].startsWith("[v"))):
       if at >= LinuxLiveArea.dataBase and at < LinuxLiveArea.dataBase + LinuxLiveArea.dataSize:
         last = min(last, dataEnd)
       if uint64(regs.rsp) >= at and uint64(regs.rsp) < last: at = uint64(regs.rsp) and not 7'u64
-      let anonymous = f[4] == "0"
+      let anonymous = f[4] == "0" or not writable
       while at < last:
         # As much as one call can tell about, then the used runs in it.
         let stop = min(last, (at and not 4095'u64) + 0x400_0000'u64)
         let firstPage = at div 4096
         let pages = int((stop + 4095) div 4096 - firstPage)
-        let used = if anonymous: touched(c, firstPage * 4096, pages) else: newSeq[bool](0)
+        let used = if anonymous: touched(c, firstPage * 4096, pages, own = not writable) else: newSeq[bool](0)
         while at < stop:
           var till = at
           while till < stop and till - at < 0x10_0000'u64 and
@@ -263,7 +270,7 @@ iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] =
           else:
             var words = newSeq[uint64](int(till - at) div 8)
             if pread(c.mem, addr words[0], words.len * 8, Off(at)) != words.len * 8: words.setLen 0
-            yield words
+            yield (at, words)
             at = till
 
 proc redirect*(c: Child; jumps: openArray[(uint64, uint64)]) =
@@ -294,6 +301,85 @@ proc libraryAt(maps: string; address: uint64): (string, uint64) =
       if f[5] != result[0]: result = (f[5], first)
       if first <= address and address < uint64(parseHexInt(r[1])): return
   result = ("", 0'u64)
+
+type JmpBuf {.importc: "jmp_buf", header: "<setjmp.h>".} = object
+
+proc setjmp(buf: JmpBuf): cint {.importc: "_setjmp", header: "<setjmp.h>".}
+proc pthreadSelf(): uint64 {.importc: "pthread_self", header: "<pthread.h>".}
+
+proc hiding*(c: Child; ways: var seq[(int, uint64)]): bool =
+  ## How the C library of the program hides an address it keeps: rotated right by the number,
+  ## then `xor` the other one, it is there again. `false`: not known. The runner has the same
+  ## library, so it looks where the number is that hides its own addresses: that differs from one
+  ## version to the next.
+  ways = @[]
+  let own = libraryAt("/proc/self/maps", cast[uint64](setjmp))    # cast: an address to compare
+  var there = 0'u64
+  var libraries = false
+  let maps = procFile(c, "maps")
+  for line in lines(maps):
+    let f = line.splitWhitespace(5)
+    if f.len == 6 and f[5].startsWith("/") and f[5].find(".so") >= 0: libraries = true
+    if there == 0 and f.len == 6 and f[5] == own[0]: there = uint64(parseHexInt(f[0].split('-')[0]))
+  if not libraries: return true                    # a static program without a C library
+  if there == 0: return false
+  var buf = default(JmpBuf)
+  discard setjmp(buf)
+  let here = cast[uint64](hiding)                  # cast: an address to compare
+  # cast: a `jmp_buf` is a number of words, among them where this proc goes on
+  let words = cast[ptr UncheckedArray[uint64]](addr buf)
+  proc works(bits: int; guard: uint64): bool =
+    result = false
+    for i in 0 ..< sizeof(buf) div 8:
+      let w = ((words[i] shr bits) or (words[i] shl ((64 - bits) and 63))) xor guard
+      if w >= here and w - here < 0x10000: result = true
+  if works(0, 0): return true                      # it does not hide them
+  # cast: both are places in this process
+  let inBlock = cast[ptr uint64](pthreadSelf() + 0x30)
+  let variable = cast[ptr uint64](symAddr(loadLib(), "__pointer_chk_guard"))
+  var guard = 0'u64
+  if works(17, inBlock[]):
+    for t in stoppedThreads(c):
+      var regs = default(UserRegs)
+      check ptraceRegs(PTRACE_GETREGS, t, 0, regs), "PTRACE_GETREGS"
+      if regs.fs_base != 0 and pread(c.mem, addr guard, 8, Off(regs.fs_base) + 0x30) == 8:
+        ways.add (17, guard)
+        return true
+  elif variable != nil and works(17, variable[]):
+    let at = cast[uint64](variable)                # cast: an address to compare
+    let (path, base) = libraryAt("/proc/self/maps", at)
+    for line in lines(maps):
+      let f = line.splitWhitespace(5)
+      if f.len == 6 and f[5] == path:
+        let first = uint64(parseHexInt(f[0].split('-')[0]))
+        if pread(c.mem, addr guard, 8, Off(first + (at - base))) == 8:
+          ways.add (17, guard)
+          return true
+        break
+  result = false
+
+proc heldBySystem*(c: Child; words: var seq[uint64]): bool =
+  ## Adds what the kernel keeps for the program, and what a thread has right below its stack
+  ## pointer. `false` if there can be more: the address of a signal handler is not to be had.
+  for line in lines(procFile(c, "status")):
+    if line.startsWith("SigCgt:") and not line.substr(7).strip.allCharsInSet({'0'}): return false
+  let fds = procFile(c, "fd")
+  for _, link in walkDir(fds):
+    var buf = newString(256)
+    let n = readlink(cstring(link), cstring(buf), buf.len)
+    let kind = if n > 0: buf.substr(0, n - 1) else: ""
+    if kind == "anon_inode:[io_uring]": return false
+    if kind == "anon_inode:[eventpoll]":
+      for line in lines(procFile(c, "fdinfo") / link.extractFilename):
+        let at = line.find("data:")
+        if at >= 0: words.add fromHex[uint64](line.substr(at + 5).splitWhitespace[0])
+  for t in stoppedThreads(c):
+    var regs = default(UserRegs)
+    check ptraceRegs(PTRACE_GETREGS, t, 0, regs), "PTRACE_GETREGS"
+    var zone = default(array[16, uint64])
+    if pread(c.mem, addr zone[0], sizeof(zone), Off(regs.rsp) - sizeof(zone)) == sizeof(zone):
+      for w in zone: words.add w
+  result = true
 
 proc bindImport*(c: Child; slot: uint64; name: string; known: uint64): bool =
   ## Fill the slot of an extern. The program has the address already if it was linked

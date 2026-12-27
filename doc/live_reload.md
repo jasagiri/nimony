@@ -121,4 +121,34 @@ The program is stopped while its memory is read, which takes longer the more it 
 - Variables with the same name in a module, such as the `{.global.}` ones of two procs, are
   numbered, too. A reload that would give one the value of another is refused: put a new
   one behind the others, or give it a name of its own.
-- Superseded code stays in memory, as closures and waiting calls may refer to it.
+- Superseded code stays in memory until its place is needed, see below.
+
+## The memory of superseded code
+
+Closures, waiting calls and calls in progress may refer to code of any version, so all
+versions stay at first. The program has 1 GB of address space for them on Linux and 640 MB on
+macOS; `nifexec run --room:MB` sets a smaller limit. Once half of it is in use, a reload first
+looks for the versions nothing leads to any more, and the next ones are put in their places:
+
+- The program is stopped while `nifexec` searches its registers, its stacks, all memory it has
+  written to and what the kernel keeps for it (the data of `epoll` and `kqueue`) for addresses of
+  the code and the constants of each version. Again every word counts as an address, so this
+  can keep a version without need. Addresses the C library hides are found, too: `nifexec`
+  tries on itself how that is done.
+- A version is also kept when an old proc of another one still ends up in it. That is
+  where a proc went away or got another signature.
+- The version the program was started with always stays: it is part of the executable.
+
+`reload` says how many versions made place. One that a proc never leaves, or a constant of
+which is still in use, such as the text a global was assigned, stays for good. If there
+is no place left the reload is refused, and the program runs on.
+
+Nothing is taken back while the program catches a signal or uses `io_uring`, as there is no way to
+ask the kernel for the addresses it keeps for those. The same holds when its C library is not the
+one `nifexec` uses, or hides addresses in a way `nifexec` does not know. An address that the program
+itself hides, as described above for the globals, is not found; a program that does this to
+addresses of procs or constants and takes that many reloads would crash.
+
+Globals that no version uses any more keep their places. So do the addresses of external procs
+and, on macOS, the constants with addresses in them: about 100 bytes for each version of a small
+program. There are 256 MB for these.

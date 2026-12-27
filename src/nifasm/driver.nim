@@ -81,6 +81,7 @@ proc generateSymbol(ctx: var GenContext; sym: Symbol) =
             if ch != '\0':                    # zero bytes are already zero in the image
               ctx.bssInits.add (off: int64(sym.size + i), val: int64(ch), size: 1)
           ctx.bssOffset += s.len
+          if ctx.live.patching: ctx.live.consts.add (sym.size, s.len)
           while rc.hasMore:
             var relc = rc
             into relc:

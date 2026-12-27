@@ -14,7 +14,7 @@ import std / [os, osproc, strutils, syncio, streams, tables, algorithm, monotime
 import ".." / nifasm / core / livestate
 import ".." / lib / [nifcore, nifcoreparse]
 import ".." / nifasm / image / [dwarf, framewalk]
-import moves
+import moves, unused
 
 type
   Live = object
@@ -25,6 +25,7 @@ var
   failures = 0
   testName = ""
   allOpts = ""              ## for every program that is started
+  runOpts = ""              ## the same for `nifexec run`
 
 proc check(cond: bool; msg: string) =
   if not cond:
@@ -71,7 +72,7 @@ proc nextLine(x: Live): string =
 proc launch(x: var Live; args = ""; build = true) =
   ## `args`: what the program gets. `build`: a reload compiles the source first.
   let how = if build: " --build:" & quoteShell(x.buildCmd) else: ""
-  x.p = startProcess("/bin/sh", args = ["-c", "exec " & bin("nifexec") & " run" & how & " " &
+  x.p = startProcess("/bin/sh", args = ["-c", "exec " & bin("nifexec") & " run" & how & runOpts & " " &
     quoteShell(x.nif) & args & " >" &
     quoteShell(x.dir / "out.txt") & " 2>" & quoteShell(x.dir / "err.txt")])
   while not fileExists(x.dir / "out.txt") or x.output.len == 0:
@@ -188,7 +189,7 @@ proc tBroken() =
   # nifasm fails: here because it cannot read the record
   let state = x.base & ".live.state"
   let good = readFile(state)
-  writeFile state, good.replace("live\t5\n", "live\t9\n")
+  writeFile state, good.replace("live\t6\n", "live\t9\n")
   x.expect(program("""echo "v4 ", n"""), 1, "v3 ", "nifasm failed, the program runs on unchanged",
            "unknown live-state version 9")
   writeFile state, good
@@ -349,7 +350,7 @@ proc tRecord() =
     not sameKind("a", "ab"), "signatures of the same kind"
 
   # what is written is read
-  var s = LiveState(enabled: true, bssVaddr: 4096'u64, tlsBlockOff: 1, tlsUsed: 2, tlsEnd: 3, textNext: 8192'u64, dataNext: 5)
+  var s = LiveState(enabled: true, bssVaddr: 4096'u64, tlsBlockOff: 1, tlsUsed: 2, tlsEnd: 3, textNext: 8192'u64, textEnd: 12288'u64, dataNext: 5)
   s.gvars["g"] = LiveVar(off: 6, typ: "i64", binds: "1xk")
   s.tvars["t"] = LiveVar(off: 7, typ: "f64")
   s.procs["p"] = LiveProc(vaddr: 9'u64, size: 10, body: "b", sig: "s", uses: "u", frame: "0:8")
@@ -366,7 +367,8 @@ proc tRecord() =
   save s, path
   let r = load(path)
   check r.enabled and r.patching and r.path == path, "what a loaded record is for"
-  check (r.bssVaddr, r.tlsBlockOff, r.tlsUsed, r.tlsEnd, r.textNext, r.dataNext) == (4096'u64, 1, 2, 3, 8192'u64, 5),
+  check (r.bssVaddr, r.tlsBlockOff, r.tlsUsed, r.tlsEnd, r.textNext, r.textEnd, r.dataNext) ==
+    (4096'u64, 1, 2, 3, 8192'u64, 12288'u64, 5),
     "the numbers of the record"
   check r.gvars == s.gvars and r.tvars == s.tvars and r.procs == s.procs and r.casts == s.casts and
     r.types == s.types and r.enums == s.enums and r.externs == s.externs and
@@ -1335,9 +1337,308 @@ proc tOutOfUse() =
 proc tNoRoom() =
   let x = start("noroom", program("""echo "v1 ", n"""))
   x.expect(program("""echo "v2 ", big[1], " ", n""", "var big: array[100_000_000, int]\n"), 3, "v1 ",
-           "refused: the memory reserved for new code and globals is used up")
+           "refused: the memory reserved for new globals is used up")
   x.expect(program("""echo "v3 ", n"""), 0, "v3 ")
   x.stop
+
+proc tUnused() =
+  # Which versions are out of use, without a program. Each has 100 bytes, from 100 on, and
+  # what is below is the one the program started with.
+  testName = "unused"
+  proc unused(words: openArray[(uint64, uint64)]; old: var seq[OldCode]; loops: var seq[Loop]): (string, string) =
+    ## `words`: value and address. The versions, and the jumps that change.
+    var u = initUsage(@[Version(first: 100, last: 200, consts: @[(1000'u64, 1010'u64)]), Version(first: 200, last: 300),
+                        Version(first: 300, last: 400), Version(first: 400, last: 500)])
+    for (w, at) in words: u.found [w], at, []
+    let jumps = keepEnds(u, old, loops)
+    var free = ""
+    for i in 0 ..< 4:
+      if not u.used[i]: free.add $(i + 1)
+    result = (free, $jumps)
+  proc chain(places: varargs[int]): seq[OldCode] =
+    result = @[]
+    for i, p in places:
+      result.add OldCode(start: uint64(p), stop: uint64(p) + 10, next: if i + 1 < places.len: uint64(places[i+1]) else: 0)
+  proc check(words: openArray[(uint64, uint64)]; old: seq[OldCode]; loops: seq[Loop]; free, jumps, why: string;
+             left = -1) =
+    var (o, l) = (old, loops)
+    let got = unused(words, o, l)
+    check got == (free, jumps), why & ": " & $got
+    if left >= 0: check o.len + l.len == left, why & ": left are " & $o.len & " procs and " & $l.len & " loops"
+  # the newest one is not in the table of old ones, but a jump leads to it
+  let all = chain(10, 110, 210, 310, 410)[0 .. 3]
+  check [], all, @[], "123", "@[(10, 410)]", "nothing leads to any", 1
+  check [(150'u64, 0'u64)], all, @[], "23", "@[(110, 410)]", "a register", 2
+  check [(250'u64, 0'u64)], all, @[], "13", "@[(10, 410), (210, 410)]", "in the middle", 2
+  check [(100'u64, 7'u64), (199'u64, 7'u64)], all, @[], "23", "@[(110, 410)]", "the first and the last byte"
+  check [(99'u64, 7'u64), (500'u64, 7'u64)], all, @[], "123", "@[(10, 410)]", "next to them"
+  check [(1005'u64, 7'u64)], all, @[], "23", "@[(110, 410)]", "a pointer to a constant"
+  check [(150'u64, 1000'u64)], all, @[], "123", "@[(10, 410)]", "its own constant"
+  check [(250'u64, 1000'u64)], all, @[], "13", "@[(10, 410), (210, 410)]", "a constant of another one"
+  # the proc is gone, or has another signature, since the second one
+  check [], chain(10, 110, 210), @[], "13", "@[(10, 210)]", "a jump ends in it", 2
+  check [(310'u64, 0'u64)], chain(10, 110, 210) & chain(320), @[], "1", "@[(10, 210)]", "both"
+  # one that is only kept by a jump keeps others in turn
+  check [], chain(10, 110) & chain(120, 220), @[], "3", "@[]", "in turn", 4
+  proc loop(at, next: int; generation = 0): Loop =
+    Loop(enter: uint64(at), start: uint64(at + 2), stop: uint64(at + 9), next: uint64(next), generation: generation)
+  let loops = @[loop(20, 120, 1), loop(120, 220, 2), loop(220, 320, 3), loop(320, 420, 4)]
+  check [], @[], loops, "123", "@[(22, 420)]", "a loop", 1
+  check [], @[], loops[0 .. 1], "13", "@[(22, 220)]", "a loop ends in it", 1
+  check [(125'u64, 0'u64)], @[], loops, "23", "@[(122, 420)]", "in a loop", 2
+  var (none, l) = (newSeq[OldCode](), loops)
+  discard unused([], none, l)
+  check l[0].generation == 4 and l[0].next == 420, "the generation of the loop: " & $l[0].generation
+
+  # an address that is hidden, one with a signature, and one in the middle of many
+  proc finds(words: openArray[uint64]; hidden: openArray[(int, uint64)]; at = 0'u64): bool =
+    var u = initUsage(@[Version(first: 0x2000'u64, last: 0x3000'u64, consts: @[(0x5010'u64, 0x5018'u64)]),
+                        Version(first: 0x3000'u64, last: 0x4000'u64)])
+    u.found words, at, hidden
+    result = u.used[0]
+  let guard = 0x1234_5678_9ABC_DEF0'u64
+  let mixed = 0x2468'u64 xor guard
+  let hid = (mixed shl 17) or (mixed shr 47)
+  check finds([hid], [(17, guard)]) and not finds([hid], []) and not finds([hid], [(17, guard + 0x10000)]), "a hidden address"
+  check finds([mixed], [(0, guard)]), "one that is not rotated"
+  check finds([0xFF80_0000_0000_2468'u64], []), "one with a signature"
+  check finds([1'u64, 2, 0x2468, 3], [], 0x5008) and not finds([1'u64, 0x2468, 3], [], 0x5008), "which of them is the constant"
+
+  # the places
+  var r: Room = @[(100'u64, 1000'u64)]
+  r.take 100, 300
+  r.take 300, 400
+  check r == @[(400'u64, 1000'u64)] and r.size == 600, "taken: " & $r
+  r.give 100, 200
+  check r == @[(100'u64, 200'u64), (400'u64, 1000'u64)], "given: " & $r
+  check place(r, 100, 0) == 0 and place(r, 101, 0) == 1 and place(r, 600, 0) == 1, "the smallest one"
+  check place(r, 601, 0) == 1 and place(r, 601, 600) == -1 and place(@[], 1, 0) == -1, "too small"
+  r.give 200, 400
+  check r == @[(100'u64, 1000'u64)], "merged: " & $r
+  r.take 100, 1000
+  check r.len == 0, "all: " & $r
+
+const KernelSignals = """
+type SigInfo = array[32, int32]     # number, error, code, _, pid, uid, value
+var info {.noinit.}: SigInfo
+type KernelAction = object
+  handler: proc (sig: cint; info: ptr SigInfo; context: pointer) {.nimcall.}
+  flags: uint
+  restorer: proc () {.nimcall.}
+  mask: uint64
+proc syscallInstr() {.instruction: "syscall".}
+proc sigaction(sig {.register: "rdi".}: int; action {.register: "rsi".}: nil pointer;
+               old {.register: "rdx".}: nil pointer; size {.register: "rcx".}: int): int {.
+               assembler, naked.} =
+  var nr {.register: "rax".}: int
+  var arg4 {.register: "r10".}: int
+  arg4 = size
+  nr = 13
+  syscallInstr()
+  result = nr
+proc sigqueue(pid {.register: "rdi".}: int; sig {.register: "rsi".}: int;
+              info {.register: "rdx".}: nil pointer): int {.assembler, naked.} =
+  var nr {.register: "rax".}: int
+  nr = 129
+  syscallInstr()
+  result = nr
+proc restore() {.assembler, naked.} =
+  var nr {.register: "rax".}: int
+  nr = 15
+  syscallInstr()
+proc getpid(): Pid {.importc: "getpid", sideEffect.}
+"""
+  ## Signals without the C library, on Linux.
+
+const PlaceAgain = "unused versions of the code is free again"
+proc many(x: Live; src: proc (i: int): string; line: string; expected = 0): int =
+  ## Reloads to versions 3 .. 42. How often there was place again.
+  result = 0
+  for i in 3 .. 42:
+    let (code, answer) = x.reload(src(i))
+    if PlaceAgain in answer: inc result
+    if code != expected and code != 0:
+      check false, "version " & $i & ": " & $code & " " & answer
+      return
+    if code == 3:
+      check "refused: the memory reserved for new code is used up" in answer, answer
+      check i > 3, "used up at once"
+      check x.nextLine.startsWith("v" & $(i - 1) & line), "after a refusal: " & x.nextLine
+      return -1
+    let got = x.nextLine
+    check got.startsWith("v" & $i & line), "version " & $i & ": " & got
+
+proc tReclaim() =
+  # In little room: the versions nothing leads to make place.
+  runOpts = " --room:1"
+  block:
+    proc src(i: int): string = program("echo \"v" & $i & " \", n")
+    let x = start("reclaim", src(1))
+    x.expect(src(2), 0, "v2 ")
+    check x.many(src, " ") > 1, "no place was used again"
+    x.expectBack(0, "v41 ")
+    checkPlaces x
+    x.stop
+
+  block:
+    # What was made by the second version is still in use: a text, a closure, a proc that
+    # is gone, and an object with methods.
+    proc src(i: int): string =
+      program("""
+if n > 1 and kept.len == 0:
+  kept = "a constant text of version """ & $i & """, too long to be stored in place"
+  call = """ & (if i <= 2: "early" else: "late") & """
+
+  let k = n
+  closure = proc (): int {.closure.} = k * 0 + 5
+  thing = """ & (if i <= 2: "Thing(Derived())" else: "Thing()") & """
+
+echo "v""" & $i & """ ", kept, " ", call(), " ", closure(), " ", shown(thing), " ", n""",
+        "var kept = \"\"\n" &
+        (if i <= 2: "proc early(): int {.nimcall, noinline.} = 77\n" else: "proc late(): int {.nimcall, noinline.} = 88\n") &
+        "proc none(): int {.nimcall.} = 0\nvar call: proc (): int {.nimcall.} = none\n" &
+        "var closure: nil proc (): int {.closure.}\nvar thing: nil Thing\n",
+        "type\n  Thing = ref object of RootObj\n  Derived = ref object of Thing\n" &
+        "method name(t: Thing): string {.base.} = \"thing\"\nmethod name(t: Derived): string = \"derived\"\n" &
+        "proc shown(t: nil Thing): string {.noinline.} =\n  if t != nil: result = t.name\n  else: result = \"\"\n")
+    let first = program("echo \"v1 \", n; n = n")
+    let x = start("reclaimheld", first)
+    x.expect(src(2), 0, "v2 a constant text of version 2, too long to be stored in place 77 5 derived ")
+    check x.many(src, " a constant text of version 2, too long to be stored in place 77 5 derived ") > 1,
+      "no place was used again"
+    x.stop
+
+  block:
+    # A thread stays in the second version, and another one in a loop that goes on.
+    proc src(i: int): string =
+      threaded(program("echo \"v" & $i & " \", ticks > 0, \" \", theirs, \" \", n",
+                       "var ticks = 0\nvar theirs = 0\nproc own(): int {.noinline.} = " & $i & "\n" &
+                       "proc stay(first: bool) {.noinline.} =\n  {.cast(assumeSync).}:\n    var x = " & (if i == 2: "own()" else: "0") & "\n" &
+                       "    if " & (if i == 2: "true" else: "false") & ":\n      while true:\n        theirs = x\n        x = 2\n        sleep 1\n"),
+               "var seen = 0\nwhile true:\n  ticks += 1\n  if seen == 0 and " & $i & " == 2: stay(true)\n  sleep 1")
+    let x = start("reclaimthread", src(1))
+    discard x.reload(src(2))
+    discard x.nextLine
+    check x.many(src, " true 2 ") > 1, "no place was used again"
+    x.stop
+
+  block:
+    # Every version is needed.
+    proc src(i: int): string =
+      program("if kept[" & $i & "].len == 0: kept[" & $i & "] = \"the text of version " & $i & " that stays where it is\"\n" &
+              "echo \"v" & $i & " \", kept[2], \" \", n", "var kept: array[50, string]\n")
+    let x = start("reclaimnone", program("echo \"v1 \", n"))
+    x.expect(src(2), 0, "v2 the text of version 2 that stays where it is ")
+    check x.many(src, " the text of version 2 that stays where it is ", expected = 3) == -1, "the room is not used up"
+    x.stop
+
+  block:
+    # The second version catches a signal. Where its handler is only the kernel knows.
+    proc src(i: int): string =
+      program("if not caught: caught = catch()\nsend()\necho \"v" & $i & " \", got > 0, \" \", n",
+              "var got = 0\nvar caught = false\n" & (when defined(linux): KernelSignals & """
+proc arrived(sig: cint; info: ptr SigInfo; context: pointer) {.nimcall.} =
+  {.cast(assumeSync).}: got += 1
+var action {.noinit.}: KernelAction
+proc catch(): bool =
+  {.cast(assumeSync).}:
+    action = KernelAction(handler: arrived, flags: 0x14000004'u, restorer: restore, mask: 0'u64)
+    result = sigaction(40, addr action, nil, 8) == 0
+proc send() =
+  {.cast(assumeSync).}:
+    for i in 0 ..< 32: info[i] = 0'i32
+    info[0] = 40'i32
+    info[2] = -1'i32
+    discard sigqueue(int(getpid()), 40, addr info)
+""" else: """
+type Handler = proc (sig: cint) {.cdecl.}
+proc signal(sig: cint; handler: Handler): nil pointer {.importc: "signal", sideEffect.}
+proc raiseSignal(sig: cint): cint {.importc: "raise", sideEffect.}
+proc arrived(sig: cint) {.cdecl.} =
+  {.cast(assumeSync).}: got += 1
+proc catch(): bool =
+  discard signal(30, arrived)
+  result = true
+proc send() = discard raiseSignal(30)
+""")).replace("import std / [syncio, os]", "import std / [syncio, os, posix/posix]")
+    let x = start("reclaimsignal", program("echo \"v1 \", n"))
+    x.expect(src(2), 0, "v2 true ")
+    check x.many(src, " true ", expected = 3) == -1, "the place of a signal handler can be used again"
+    x.stop
+  runOpts = ""
+
+proc tReclaimHidden(name, decl, register, ending: string) =
+  # An address that only the C library has, which hides it, or only the kernel. `register` gives
+  # it `hook`, `ending` has it called. Only the second version has that proc.
+  runOpts = " --room:1"
+  let marker = getCurrentDir() / "nimcache" / "live" / name & ".end"
+  removeFile marker
+  proc src(i: int): string =
+    # The third one registers it, as the C library can keep an address of who called it, too.
+    program((if i == 2: "hook = bye\n"
+             elif i == 3: "if not told:\n  told = register(hook)\n  hook = nothing\n" else: "") &
+            "echo \"v" & $i & " \", n > 0, \" \", n\nif fileExists(\"" & marker & "\"): ending()",
+            "type Hook = proc (p: pointer) {.cdecl.}\nproc nothing(p: pointer) {.cdecl.} = discard\n" &
+            "var hook: Hook = nothing\nvar told = false\n" & decl & """
+proc leave(code: cint) {.importc: "exit", sideEffect.}
+proc leaveNow(code: cint) {.importc: "_exit", sideEffect.}
+proc register(h: Hook): bool {.noinline.} =
+  {.cast(assumeSync).}:
+""" & register.indent(4) & "\nproc ending() {.noinline.} =\n  {.cast(assumeSync).}:\n" & ending.indent(4) & "\n" &
+            (if i == 2: "proc bye(p: pointer) {.cdecl.} = leaveNow(42)\n" else: ""))
+  let x = start(name, src(1))
+  x.expect(src(2), 0, "v2 true ")
+  check x.many(src, " true ") > 1, "no place was used again"
+  writeFile marker, ""
+  let code = x.p.waitForExit
+  check code == 42, "the proc was not called: " & $code & " " & readFile(x.dir / "err.txt")
+  x.p.close
+  runOpts = ""
+
+proc tReclaimAtExit() =
+  tReclaimHidden "reclaimhidden",
+    "proc atExit(f: Hook; arg, dso: nil pointer): cint {.importc: \"__cxa_atexit\", sideEffect.}\n",
+    "result = atExit(h, nil, nil) == 0", "leave(if told: 3'i32 else: 4'i32)"
+
+proc tReclaimInKernel() =
+  # A pipe that has something to read, and the address as what the kernel is to tell then.
+  const Pipe = """
+var queue = 0'i32
+proc pipe(ends: pointer): cint {.importc: "pipe", sideEffect.}
+proc put(fd: cint; at: pointer; size: int): int {.importc: "write", sideEffect.}
+proc filled(): cint =
+  var ends = [0'i32, 0'i32]
+  var c = 'x'
+  result = -1'i32
+  if pipe(addr ends) == 0'i32 and put(ends[1], addr c, 1) == 1: result = ends[0]
+"""
+  when defined(linux):
+    tReclaimHidden "reclaimkernel", Pipe & """
+proc create(flags: cint): cint {.importc: "epoll_create1", sideEffect.}
+proc control(queue, op, fd: cint; event: pointer): cint {.importc: "epoll_ctl", sideEffect.}
+proc wait(queue: cint; events: pointer; count, timeout: cint): cint {.importc: "epoll_wait", sideEffect.}
+""", """
+queue = create(0'i32)
+let a = cast[uint64](h)
+var e = [1'u32, uint32(a and 0xFFFF_FFFF'u64), uint32(a shr 32)]
+result = control(queue, 1'i32, filled(), addr e) == 0'i32""", """
+var e = [0'u32, 0'u32, 0'u32]
+if wait(queue, addr e, 1'i32, 0'i32) != 1'i32: leaveNow(3)
+let h = cast[Hook](uint64(e[1]) or (uint64(e[2]) shl 32))
+h(addr e)"""
+  else:
+    tReclaimHidden "reclaimkernel", Pipe & """
+proc create(): cint {.importc: "kqueue", sideEffect.}
+proc kevent(queue: cint; changes: nil pointer; n: cint; events: nil pointer; count: cint;
+            timeout: nil pointer): cint {.importc: "kevent", sideEffect.}
+""", """
+queue = create()
+var e = [uint64(filled()), 0x1FFFF'u64, 0'u64, cast[uint64](h)]     # to add: can be read
+result = kevent(queue, addr e, 1'i32, nil, 0'i32, nil) == 0'i32""", """
+var e = [0'u64, 0'u64, 0'u64, 0'u64]
+if kevent(queue, nil, 0'i32, addr e, 1'i32, nil) != 1'i32: leaveNow(3)
+let h = cast[Hook](e[3])
+h(addr e)"""
 
 proc tInlined() =
   proc src(v: string): string = program("echo \"" & v & " \", n", pragma = "")
@@ -1457,34 +1758,7 @@ var sent = 0
 var twice = 0
 var seen = 0
 var still = 0
-type SigInfo = array[32, int32]     # number, error, code, _, pid, uid, value
-var info {.noinit.}: SigInfo
-type KernelAction = object
-  handler: proc (sig: cint; info: ptr SigInfo; context: pointer) {.nimcall.}
-  flags: uint
-  restorer: proc () {.nimcall.}
-  mask: uint64
-proc syscallInstr() {.instruction: "syscall".}
-proc sigaction(sig {.register: "rdi".}: int; action {.register: "rsi".}: nil pointer;
-               old {.register: "rdx".}: nil pointer; size {.register: "rcx".}: int): int {.
-               assembler, naked.} =
-  var nr {.register: "rax".}: int
-  var arg4 {.register: "r10".}: int
-  arg4 = size
-  nr = 13
-  syscallInstr()
-  result = nr
-proc sigqueue(pid {.register: "rdi".}: int; sig {.register: "rsi".}: int;
-              info {.register: "rdx".}: nil pointer): int {.assembler, naked.} =
-  var nr {.register: "rax".}: int
-  nr = 129
-  syscallInstr()
-  result = nr
-proc restore() {.assembler, naked.} =
-  var nr {.register: "rax".}: int
-  nr = 15
-  syscallInstr()
-proc getpid(): Pid {.importc: "getpid", sideEffect.}
+""" & KernelSignals & """
 proc arrived(sig: cint; info: ptr SigInfo; context: pointer) {.nimcall.} =
   {.cast(assumeSync).}:
     if info[][2] != -1'i32 or info[][6] != 1234'i32: bare += 1
@@ -1973,6 +2247,8 @@ tLoopNeedsMore()
 tSignature()
 tOutOfUse()
 tNoRoom()
+tUnused()
+tReclaim()
 tInlined()
 tThreads()
 tNewborn()
@@ -1982,6 +2258,8 @@ tSuspended()
 tPool()
 tParallelLoop()
 when defined(macosx):
+  tReclaimAtExit()
+  tReclaimInKernel()
   tImports()
   tLibraries()
   tDynlib()
@@ -1997,6 +2275,8 @@ when defined(linux):
   tInRegister()
   # with libc, which owns the threads then
   allOpts = "-d:useLibc"
+  tReclaimAtExit()
+  tReclaimInKernel()
   tImports()
   tLibraries()
   tDynlib()
