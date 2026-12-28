@@ -17,6 +17,32 @@ and `nifasm`. Build elsewhere, for the same system, and copy the `.asm.nif`, `.c
 `.s.nif` files of `nimcache`. There, start the program without `--build`. For a new version
 copy its files over the old ones, and then call `nifexec reload`.
 
+## A REPL
+
+    nifexec repl
+
+reads a declaration, a statement or an expression, runs it and reads the next one. The value of
+an expression is printed. Each input is compiled natively, like any other code, and brought into
+the running program by a reload; the input so far is one ordinary module, which `:source` shows.
+A line that ends with `:` or `=` or leaves a bracket open starts a block, which an empty line ends.
+
+- A routine with the same name and parameters replaces the one before, for its callers, too.
+- `var` and `let` become globals. One that is declared again is a new variable, which may
+  have another type, and its value may use the old one: `let x = x + 1`.
+- A type that is declared again is a new type, and the variables get what their values
+  become in it: fields are copied by name, through `ref`, `seq`, `Table`, `array` and
+  tuples, and what was shared or a cycle stays so. A field that is new is zeroed, one
+  that is gone is dropped, an `int` may become a `float`. Anything else is refused, so is a
+  type with inheritance, and one a routine no longer compiles with. Values that no variable
+  leads to, as those of a thread, keep the old type. The old values are not freed.
+- An enum may get new values at its end.
+- Ctrl-C ends what the program does; the variables are as it left them. A call into the
+  library, as `echo` or `sleep`, is completed first. What is being assigned at that moment
+  can be lost. If there is no safe place to stop within two seconds, as in a generic proc
+  that never returns, another Ctrl-C ends the program.
+- When the program ends, by `quit` or a failed check, the next input starts it again.
+  The declarations are still there, and the variables get the values they were declared with.
+
 ## How it works
 
 The passes up to the `.asm.nif` files know nothing about this. `nifasm
@@ -102,7 +128,7 @@ the new code gets it.
 
 ## What a reload does not do
 
-- A type may only change while all its values are in globals, see above. If a `ref`,
+- Outside of the REPL a type may only change while all its values are in globals, see above. If a `ref`,
   a `seq` or a pointer can lead to one, a changed type is refused: there may be
   values of it anywhere on the heap, and nothing can find and convert them.
   An alias is not a type: `type State = StateV1` may become `StateV2`, as long as
@@ -136,7 +162,10 @@ the new code gets it.
   So keep what comes before a loop that never returns small. `--noLinking` makes a proc with a
   loop save all registers at its start, or a change in the loop that needs one more would
   change the code before it. Files that an earlier build without it left in `nimcache` are not made
-  again, so do the first build with `-f` then. A proc that was inlined
+  again, so do the first build with `-f` then. A loop that does
+  nothing but call a proc for each round gets every change of that proc.
+  To keep an old version on purpose, leave it in the source and give the new one another name.
+  Both can be changed from then on, see `examples/live/03-voices`. A proc that was inlined
   changes together with the code it was inlined into; `--opt:none` prevents inlining.
 - A call of a `.passive` proc that is suspended finishes in the version it was
   started in, with the frame of that version, so locals may come and go. That
@@ -144,6 +173,8 @@ the new code gets it.
   that such a call uses cannot change as long as its address is found in memory, and
   that can be long after it has finished, as memory that is out of use is searched,
   too. Give the changed type a new name instead: then the old calls keep the old type.
+  A loop in such a call stays in the old version, too. It gets the changes if it calls another
+  `.passive` proc for each round.
 - There are 4 KB for new thread-local variables. They start zeroed.
 - A proc that changed its signature is only called by new code.
 - Procs with the same name in a module, and those without a name, are only numbered. The

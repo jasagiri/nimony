@@ -10,7 +10,7 @@
 ## a counter kept in a global; it must never skip or repeat a number, whatever
 ## happened in between.
 
-import std / [os, osproc, strutils, syncio, streams, tables, algorithm, monotimes, times]
+import std / [os, osproc, posix, strutils, syncio, streams, tables, algorithm, monotimes, times]
 import ".." / nifasm / core / livestate
 import ".." / lib / [nifcore, nifcoreparse]
 import ".." / nifasm / image / [dwarf, framewalk]
@@ -144,6 +144,116 @@ proc tCode() =
            0, "v4 is long enough for the heap ", "applied")
   x.expect(program("""echo "v5 ", n"""), 0, "v5 ", "applied")
   x.stop
+
+proc session(name: string; input, output: openArray[string]) =
+  ## What `nifexec repl` prints for `input`: of each line at least the start.
+  testName = name
+  let (o, code) = execCmdEx(bin("nifexec") & " repl", input = input.join("\n") & "\n")
+  check code == 0, "exit code " & $code
+  let got = o.strip.splitLines
+  check got.len == output.len, "expected " & $output.len & " lines, got:\n" & o
+  for i in 0 ..< min(got.len, output.len):
+    check got[i].startsWith(output[i]), "expected: " & output[i] & "\ngot: " & got[i]
+
+proc tRepl() =
+  session "repl state", ["var x = 5", "x + 1", "x += 2", "x", "var s = @[1, 2]", "s.add x", "s", "let t = \"a = b\"", "t",
+                         "var", "  a = 1", "  b, d = 2.5", "  e: string", "", "b + d", "e.len", "(a, 2)"],
+    ["6", "7", "@[1, 2, 7]", "a = b", "5.0", "0", "(1, 2)"]
+  # a proc that is written again, its callers from before, and an overload
+  session "repl routines", ["proc f(i: int): int = i", "proc g(i: int): int = f(i) + 1", "g(1)",
+                            "proc h(i: int): int = i * 10", "proc f(i: int): int =", "  h(i)", "", "g(1)",
+                            "proc f(s: string): string = s & \"!\"", "f(\"a\")", "f(2)",
+                            "for i in 1 .. 2:", "  echo f(i)", "", "import std/strutils", "\"abc\".toUpperAscii"],
+    ["2", "11", "a!", "20", "10", "20", "ABC"]
+  # what goes wrong changes nothing
+  session "repl errors", ["var x = 1", "x + undeclared", "x", "raise ValueError", "x",
+                          "type P = object", "  a: int", "", "P(a: 1)", "let (u, (v, w)) = (1, (2, 3))", "var z"],
+    ["Error: undeclared identifier: undeclared", "1", "unhandled: ValueError", "1",
+     "(a value of a type without", "a tuple in a tuple cannot be unpacked", "a variable needs a type or a value"]
+  session "repl let", ["let y = 2", "y = 3", "y", "var x = 1", "x = y", "x",
+                       "proc two(): (int, string) =", "  echo \"once\"", "  (4, \"four\")", "",
+                       "let big = @[1]", "big.add 4", "big",
+                       "let (a, b) = two()", "b", "a = 1", "var (_, c) = two()", "c.add '!'", "c"],
+    ["Error: invalid reassignment to `let`", "2", "2", "Error: cannot pass", "@[1]", "once", "four", "Error: invalid reassignment to `let`",
+     "once", "four!"]
+  # the name of a variable for one of another type; `f` would not compile with an `int`
+  session "repl variables", ["var x = 5", "var x = \"text\"", "x", "proc f(): int = x.len", "f()", "var x = f()", "x",
+                             "var x = \"other\"", "f()", "let y = 1", "let y = y + 1", "let y = y + 1", "y",
+                             "quit 0", "y"],
+    ["text", "4", "Error: undeclared field: 'len'", "text", "5", "3", "the program ended", "3"]
+  session "repl proc values", ["var f = proc (a: int): int = a + 1", "f(2)", "proc g(): int = f(5)", "g()",
+                               "proc twice(f: proc (a: int): int): int = f(f(1))", "twice(f)",
+                               "var f = proc (a: int): int = a * 10", "g()"],
+    ["3", "6", "3", "50"]
+  # a type whose values are on the heap: in a cycle, shared, and in containers
+  session "repl types", ["import std/tables", "type Node = ref object", "  v: int", "  next: nil Node", "",
+                         "var n = Node(v: 1, next: nil)", "n.next = n", "var s = @[n, Node(v: 7, next: nil)]",
+                         "var t = initTable[string, Node]()", "t[\"a\"] = s[1]",
+                         "proc total(): int =", "  result = 0", "  for k in s: result += k.v", "", "total()",
+                         "type Node = ref object", "  name: string", "  v: int", "  next: nil Node", "",
+                         "total()", "s[1].name = \"seven\"", "t.getOrQuit(\"a\").name", "n.next == n", "s[0] == n",
+                         "type Node = ref object", "  name: string", "", "s[1].name",
+                         "type Node = ref object", "  name: int", "  v: int", "", "s[1].name",
+                         "type Node = ref object", "  name: string", "  v: float", "  next: nil Node", "", "total()"],
+    ["8", "8", "seven", "true", "true", "Error: undeclared field: 'v'", "seven",
+     "`Node` cannot change: a value it has now", "seven", "Error: Type mismatch", "result += k.v",
+     "[2] expected", "[2] expected", "8"]
+  # a type made of the changed one, and an enum, which can only get new values
+  session "repl more types", ["type", "  Color = enum red, green", "  Shape = object", "    c: Color", "    size: int",
+                              "  Group = object", "    parts: seq[Shape]", "",
+                              "var g = Group(parts: @[Shape(c: green, size: 3)])",
+                              "type Shape = object", "  size: float", "  c: Color", "  name: string", "",
+                              "g.parts[0].size", "g.parts[0].c",
+                              "type Color = enum red, green, blue", "", "g.parts[0].c = blue", "g.parts[0].c",
+                              "type Color = enum blue, red, green", "", "g.parts[0].c"],
+    ["3.0", "green", "blue", "refused: enum `Color.0.", "refused: enum", "refused: enum", "blue"]
+  # the program ends: it starts again, with the variables at their first values
+  session "repl end", ["var x = 1", "x = 2", "proc f(): int = x", "quit 3", "f()"],
+    ["the program ended with exit code 3", "1"]
+
+proc tReplInterrupt() =
+  ## Ctrl-C ends a loop, and the variables are as it left them.
+  testName = "repl interrupt"
+  let p = startProcess(bin("nifexec"), args = ["repl"], options = {poStdErrToStdOut})
+  var line = ""
+  proc enter(lines: varargs[string]) =
+    for s in lines: p.inputStream.write s & "\n"
+    p.inputStream.flush
+  proc expectLine(s: string) =
+    ## The next line but for those of the loop.
+    line = "loop"
+    while line == "loop" and p.outputStream.readLine(line): discard
+    check line.startsWith(s), "expected: " & s & "\ngot: " & line
+  enter "import std/[syncio, os]", "var n = 0", "proc ready() =", "  echo \"ready\"", "  flushFile stdout", "",
+        # nothing but own code
+        "proc spin() =", "  ready()", "  while true: n += 1", "", "spin()"
+  expectLine "ready"
+  discard kill(Pid(p.processID), SIGINT)
+  expectLine "interrupted"
+  enter "n > 0"
+  expectLine "true"
+  # nearly always in `echo`
+  enter "proc talk() =", "  ready()", "  while true: echo \"loop\"", "", "talk()"
+  expectLine "ready"
+  for i in 1 .. 1000: discard p.outputStream.readLine(line)
+  discard kill(Pid(p.processID), SIGINT)
+  expectLine "interrupted"
+  # always in the system, and the allocator is at work
+  enter "var s = \"\"", "proc doze() =", "  ready()", "  while true:", "    s = s & \"a\"", "    sleep 20", "", "doze()"
+  expectLine "ready"
+  os.sleep 200
+  discard kill(Pid(p.processID), SIGINT)
+  expectLine "interrupted"
+  enter "s.len > 1"
+  expectLine "true"
+  # nothing runs: nothing happens
+  discard kill(Pid(p.processID), SIGINT)
+  os.sleep 100
+  enter "1 + 1"
+  expectLine "2"
+  enter ":quit"
+  check p.waitForExit == 0, "exit code of the REPL"
+  p.close
 
 proc tBroken() =
   let x = start("broken", program("""echo "v1 ", n"""))
@@ -2304,8 +2414,8 @@ proc tHeaders() =
     same "PTRACE_O_TRACECLONE", PTRACE_O_TRACECLONE
     same "PTRACE_O_EXITKILL", PTRACE_O_EXITKILL
     same "__WALL", WALL
-    same "MAP_FIXED_NOREPLACE", MAP_FIXED_NOREPLACE
-    same "MAP_NORESERVE", MAP_NORESERVE
+    same "MAP_FIXED_NOREPLACE", child_linux.MAP_FIXED_NOREPLACE
+    same "MAP_NORESERVE", child_linux.MAP_NORESERVE
   else:
     src.add "#include <stddef.h>\n#include <mach/mach.h>\n#include <libproc.h>\n#include <spawn.h>\n"
     layout "mach_msg_header_t", MsgHeader
@@ -2444,6 +2554,73 @@ proc hold(s: var State) {.noinline.} =
            "note: the program did not call `maybeHotCodeReload` within 2 s")
   z.stop
 
+proc replExample(dir: string) =
+  ## `nim>` and `...>`: what is entered. `>`: how the next line of the answer starts. `^C`: Ctrl-C.
+  let p = startProcess(bin("nifexec"), args = ["repl"], options = {poStdErrToStdOut})
+  for line in lines(dir / "session.txt"):
+    if line.startsWith("nim>") or line.startsWith("...>"):
+      p.inputStream.write line.substr(5) & "\n"
+      p.inputStream.flush
+    elif line == "^C":
+      discard kill(Pid(p.processID), SIGINT)
+    elif line.startsWith("> "):
+      var got = ""
+      discard p.outputStream.readLine(got)
+      check got.startsWith(line.substr(2)), "expected: " & line.substr(2) & "\ngot: " & got
+  p.inputStream.write ":quit\n"
+  p.inputStream.flush
+  let rest = p.outputStream.readAll
+  check rest.len == 0, "more than was expected: " & rest
+  check p.waitForExit == 0, "exit code of the REPL"
+  p.close
+
+proc reloadExample(dir: string) =
+  ## `step2 1`: a reload with this exit code, 0 if there is none. `>`: how a line starts that the
+  ## program prints from then on. Everything else is in the answer of the reload.
+  var x = Live()
+  var answer = ""
+  var at = 0                    # the first line of the output that was not looked at
+  for line in lines(dir / "session.txt"):
+    if line.startsWith("step"):
+      let words = line.splitWhitespace
+      let src = readFile(dir / words[0] & ".nim")
+      let want = if words.len > 1: parseInt(words[1]) else: 0
+      if x.p == nil:
+        x = start("example-" & dir.extractFilename, src, "--opt:none", 
+                  " -- " & bin("nifexec") & " " & quoteShell(getCurrentDir() / "nimcache" / "live" / "example-" & dir.extractFilename / "prog.nim"))
+      elif x.p.peekExitCode != -1: break
+      else:
+        at = x.output.len
+        let (code, a) = x.reload(src)
+        answer = a
+        check code == want, words[0] & ": exit code " & $code & "\n" & a
+        if want != 0: at = x.output.len
+    elif line.startsWith("> "):
+      var found = false
+      for _ in 0 ..< 1000:
+        let now = x.output
+        while at < now.len and not found:
+          found = now[at].startsWith(line.substr(2))
+          inc at
+        if found or x.p.peekExitCode != -1: break
+        sleep 5
+      check found, "no line that starts with: " & line.substr(2) & "\ngot: " & x.output[^1]
+    elif line.len > 0 and line[0] != '#':
+      check line in answer, "expected in the answer: " & line & "\ngot: " & answer
+  check x.p.peekExitCode == -1, "the program ended by itself: " & readFile(x.dir / "err.txt")
+  x.p.terminate
+  discard x.p.waitForExit
+  x.p.close
+
+proc tExamples() =
+  var found = 0
+  for dir in walkDirs("examples" / "live" / "*"):
+    testName = dir
+    inc found
+    if fileExists(dir / "step1.nim"): reloadExample dir
+    else: replExample dir
+  check found > 0, "no examples"
+
 tHeaders()
 when defined(linux): tFromKernel()
 tRecord()
@@ -2502,6 +2679,9 @@ tThreadsEnd()
 tNewborn()
 tThreadLocals()
 when defined(linux): tSignals()
+tRepl()
+tReplInterrupt()
+tExamples()
 tSuspended()
 tPool()
 tParallelLoop()
