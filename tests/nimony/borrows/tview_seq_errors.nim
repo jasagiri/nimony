@@ -94,3 +94,30 @@ proc throughField =
   discard x.len
 
 throughField()
+
+func parts(a: array[1, int]): Windows =
+  result = @[toOpenArray(a)]
+
+proc mutateArray =
+  var a = [3]
+  let x = parts(a)
+  a = [4]
+  discard x.len
+
+proc saveArray =
+  var x: Windows = @[]
+  block:
+    var a = [3]
+    x = parts(a)
+  discard x.len
+
+proc temporary(): Windows =
+  return parts([3])
+
+proc fromSink(a: sink array[1, int]): Windows =
+  return parts(a)
+
+mutateArray()
+saveArray()
+discard temporary()
+discard fromSink([3])

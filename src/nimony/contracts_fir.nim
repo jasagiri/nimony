@@ -470,6 +470,15 @@ proc isFreshCall(c: var FirContext; n: Cursor): bool =
   result = n.isTagLit and n.exprKind in CallKinds and
     not canCarryBorrow(c, n, includeSequences = false) and not establishesBorrow(c, n)
 
+proc seqViewsBorrowFirst(c: var FirContext; n: Cursor): bool =
+  ## A returned seq owns its buffer, but its elements can refer to the
+  ## caller's storage. Use the same formal parameter as the ABI decision.
+  if not isSeqOfViews(getType(c.typeCache, n)): return false
+  let params = skipProcTypeToParams(getType(c.typeCache, n.childCursor))
+  if not params.isParamsTag: return false
+  var p = sub(params)
+  result = p.hasMore and canBackSeqViews(takeLocal(p, SkipFinalParRi).typ)
+
 # A location is the expression the lowered module writes for it: `(dot (at s
 # i) f)` already says everything a borrow or a write needs — the variable it
 # is rooted at, every field and index on the way, every pointer it goes
@@ -527,7 +536,7 @@ proc locInner(c: var FirContext; n: Cursor; follow: bool): Cursor =
       # other result is a fresh value the caller owns: `for e in
       # g.rules.getOrDefault(k)` iterates a temporary and borrows nothing of
       # `g`.
-      if not isFreshCall(c, n):
+      if not isFreshCall(c, n) or seqViewsBorrowFirst(c, n):
         result = n.childCursor
         skip result # fn
     else:
@@ -1007,6 +1016,8 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         # from arguments, e.g. @arrayOfViews or newSeqOf(n, view).
         var arg = value.childCursor
         skip arg # callee
+        if arg.hasMore and seqViewsBorrowFirst(c, value):
+          dest.add BorrowInfo(loc: value, info: value.info)
         while arg.hasMore:
           if canCarryBorrow(c, arg): borrowsCarriedBy(c, arg, dest)
           skip arg
