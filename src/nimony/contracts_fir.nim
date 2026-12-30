@@ -773,6 +773,26 @@ proc derivesView(c: var FirContext; n: Cursor): bool =
       result = arg.hasMore and toTypeImpl(getType(c.typeCache, arg)).typeKind notin
         {PtrT, RefT, PointerT, CstringT}
 
+proc borrowSlot(n: Cursor): BorrowSlot =
+  var key = n.childCursor
+  skip key # base
+  if n.exprKind == DotX:
+    result = BorrowSlot(field: key.symId)
+  else:
+    result = BorrowSlot(index: key.intVal)
+
+func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
+  ## Selecting a field keeps just that field's borrows. A view holder from
+  ## an opaque call has no slot information: any field could carry its borrow.
+  var keep = first
+  for i in first ..< dest.len:
+    let depth = dest[i].slots.len
+    if depth == 0 or dest[i].slots[^1] == slot:
+      if i != keep: dest[keep] = dest[i]
+      if depth > 0: dest[keep].slots.setLen(depth - 1)
+      inc keep
+  dest.setLen keep
+
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
   ## The borrows `value` carries: the ones already held by the symbol
@@ -804,16 +824,25 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       var n = value.childCursor
       skip n # type
       borrowsCarriedBy(c, n, dest)
+    of DotX, TupatX:
+      borrowsCarriedBy(c, value.childCursor, dest)
+      projectBorrows(dest, first, borrowSlot(value))
     of OconstrX, TupconstrX, AconstrX:
       var n = value.childCursor
       skip n # type
+      var index = 0'i64
       while n.hasMore:
         var v = n
+        var slot = BorrowSlot(index: index)
         if v.substructureKind == KvU:
           v = v.childCursor
+          if value.exprKind == OconstrX: slot = BorrowSlot(field: v.symId)
           skip v # the field
         if canCarryBorrow(c, v):
+          let start = dest.len
           borrowsCarriedBy(c, v, dest)
+          for i in start ..< dest.len: dest[i].slots.add slot
+        inc index
         skip n
     else:
       discard
