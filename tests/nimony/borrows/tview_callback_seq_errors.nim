@@ -60,3 +60,15 @@ proc append() =
   discard view.len
 
 append()
+
+proc takeLast() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks: seq[Task] = @[nop, grow]
+  let view = toOpenArray(data)
+  let saved = tasks.pop()
+  saved()
+  discard view.len
+
+takeLast()

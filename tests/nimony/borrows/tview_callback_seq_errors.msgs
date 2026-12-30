@@ -4,3 +4,4 @@ tests/nimony/borrows/tview_callback_seq_errors.nim(31, 3) Error: 'data' is borro
 tests/nimony/borrows/tview_callback_seq_errors.nim(32, 10) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_callback_seq_errors.nim(44, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_callback_seq_errors.nim(59, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_callback_seq_errors.nim(71, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]

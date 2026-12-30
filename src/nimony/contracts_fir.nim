@@ -191,6 +191,7 @@ type
     closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
     closureDecls: Table[SymId, Cursor]  # lowered declarations of the corresponding nested routines
     initialSeqLengths: Table[SymId, int64]  # lengths before the first write to a callback sequence
+    poppedCallbacks: Table[int, seq[BorrowInfo]]  # results at their call sites, before pop mutates the sequence
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
     cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
@@ -5508,6 +5509,9 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
   if typ.typeKind notin {ProctypeT, ItertypeT, TupleT, ArrayT, ObjectT, DistinctT} and
       not typ.isSymbol: return
   let decl = getType(c.typeCache, fn)
+  if toUniqueId(fn) in c.p.poppedCallbacks:
+    for b in c.p.poppedCallbacks.getOrQuit(toUniqueId(fn)): dest.add b
+    return
   if systemInstance(decl, "@"):
     closureBindings(c, arg, dest)
     return
@@ -5617,7 +5621,7 @@ proc forwardsSwap(decl: Cursor): bool
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool
 proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
-proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[Cursor]): bool
+proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArray[Cursor]): bool
 
 func containsInvocation(n: Cursor): bool =
   if not n.isTagLit or isRoutine(n.symKind): return false
@@ -5838,7 +5842,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   if not exchanged and trackCalls:
     var effects: seq[BorrowInfo] = @[]
     closureWritesOf(c, callCursor, effects)
-    if not seqCallbackCall(c, knownDecl, args, mutatedArgs) and
+    if not seqCallbackCall(c, callCursor, knownDecl, args, mutatedArgs) and
         not (args.hasMore and invokesArgument(c, knownDecl, args, effects)):
       let direct = effects.len
       var arg = args
@@ -6438,7 +6442,7 @@ proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool) 
     inc keep
   paths.setLen keep
 
-proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[Cursor]): bool =
+proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArray[Cursor]): bool =
   ## Constructing or indexing a sequence preserves the callbacks without
   ## executing them. Other mutations can change the positions of elements.
   if not args.hasMore: return false
@@ -6474,6 +6478,18 @@ proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[C
     var slots: seq[BorrowSlot] = @[]
     let holder = borrowHolder(c, x, slots)
     if holder == NoSymId: continue
+    if op == "pop" and mutated.len == 1:
+      let count = initialSeqLength(c, x)
+      let last = if count > 0: count - 1 else: -1'i64
+      # The call's result is used after its arguments have been analysed.
+      # With unknown length any element may have been the last one.
+      var taken = paths
+      projectBorrows(taken, 0, BorrowSlot(index: last))
+      c.p.poppedCallbacks[toUniqueId(fn)] = move taken
+      if last >= 0:
+        removeSeqCallbacks(paths, last, true)
+        bindClosure(c, holder, paths, slots)
+      return true
     if op in ["shrink", "setLen", "delete"] and mutated.len == 1:
       var key = args
       skip key
