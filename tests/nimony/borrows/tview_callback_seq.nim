@@ -49,3 +49,15 @@ proc remove() =
   assert view.len == 1
 
 remove()
+
+proc append() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop]
+  let view = toOpenArray(data)
+  tasks.add grow
+  tasks[0]()
+  assert view.len == 1
+
+append()

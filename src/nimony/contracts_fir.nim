@@ -190,6 +190,7 @@ type
     capturedCalls: seq[BorrowInfo]  # calls through enclosing mutable variables
     closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
     closureDecls: Table[SymId, Cursor]  # lowered declarations of the corresponding nested routines
+    initialSeqLengths: Table[SymId, int64]  # lengths before the first write to a callback sequence
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
     cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
@@ -6394,6 +6395,30 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
 
+proc noteInitialSeqLength(c: var FirContext; name: SymId; init: Cursor) =
+  if init.exprKind notin CallKinds or name in c.p.aliased: return
+  var arg = init.childCursor
+  let op = systemInstanceName(getType(c.typeCache, arg))
+  skip arg
+  if not arg.hasMore: return
+  if op == "@" and arg.exprKind == AconstrX:
+    var count = 0'i64
+    for item, slot in constructorItems(arg): inc count
+    c.p.initialSeqLengths[name] = count
+  elif op == "newSeqUninit" and arg.kind == IntLit and arg.intVal == 0:
+    c.p.initialSeqLengths[name] = 0
+
+proc initialSeqLength(c: var FirContext; x: Cursor): int64 =
+  ## A previous write, even on a different branch, rules out using the
+  ## initializer. In a loop the same append can run more than once.
+  if not x.isSymbol or c.loopDepth > 0 or x.symId notin c.p.initialSeqLengths:
+    return -1
+  for i in 0 ..< c.p.writes.len:
+    let w = c.p.writes[i]
+    if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == x.symId:
+      return -1
+  result = c.p.initialSeqLengths.getOrQuit(x.symId)
+
 proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool) =
   ## delete moves the following elements down one slot. Shrinking keeps
   ## the prefix in place. Preserve unknown slots unless the result is empty.
@@ -6430,12 +6455,15 @@ proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[C
       if op == "[]=":
         slot = seqCallbackSlot(c, value)
         skip value
+      if not value.hasMore: return false
+      var paths: seq[BorrowInfo] = @[]
+      closureBindings(c, value, paths)
+      if op == "add":
+        if paths.len == 0: return true
+        slot.index = initialSeqLength(c, x)
       var slots = @[slot]
       let holder = borrowHolder(c, x, slots)
-      if holder != NoSymId and value.hasMore:
-        var paths: seq[BorrowInfo] = @[]
-        closureBindings(c, value, paths)
-        bindClosure(c, holder, paths, slots)
+      if holder != NoSymId: bindClosure(c, holder, paths, slots)
       return true
   for arg in mutated:
     let x = if arg.exprKind == HaddrX: arg.childCursor else: arg
@@ -8497,6 +8525,8 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     checkRangeAssign c, localType, n
   traverseExpr c, n, call
   if kind in {VarY, LetY} and (c.p.nested or c.p.closureWrites.len > 0):
+    if kind == VarY and isSeqContainer(localType):
+      noteInitialSeqLength(c, name, initStart)
     var paths: seq[BorrowInfo] = @[]
     closureBindings(c, initStart, paths)
     if kind == LetY:
