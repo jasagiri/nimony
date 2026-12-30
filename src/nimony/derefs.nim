@@ -390,6 +390,9 @@ proc pointsToWritable(c: var Context; n: Cursor): bool =
   result = getType(c.typeCache, n, {SkipAliases}).typeKind in {PtrT, RefT, PointerT} or
     isMutOpenArray(skipModifier(getType(c.typeCache, n)))
 
+proc isLentCall(c: var Context; n: Cursor): bool =
+  n.exprKind in CallKinds and getType(c.typeCache, n, {SkipAliases}).typeKind == LentT
+
 proc skipToRoot(c: var Context; n: Cursor): Cursor =
   ## The location a path is rooted in. A call that returns a temporary is the
   ## root itself: what is written through it is lost (#3161).
@@ -419,8 +422,7 @@ proc skipToRoot(c: var Context; n: Cursor): Cursor =
       # #3483): the call is the root then.
       # A lent result is read-only even if the object it comes from is a
       # var. A projection must stop here before reaching that object.
-      if getType(c.typeCache, n, {SkipAliases}).typeKind == LentT or
-          pointsToWritable(c, arg):
+      if isLentCall(c, n) or pointsToWritable(c, arg):
         break
       n = arg
     else:
@@ -527,8 +529,7 @@ proc borrowsFromReadonly(c: var Context; n: Cursor; allowLet = false): bool =
   elif n.hasMore and (n.kind in {StrLit, IntLit, UIntLit, FloatLit, CharLit} or
        n.exprKind in {SufX, OconstrX, NewobjX, AconstrX} + ValueExprs or
        (n.exprKind in CallKinds and
-        (not callReturnsLocation(c, n) or
-         getType(c.typeCache, n, {SkipAliases}).typeKind == LentT))):
+        (not callReturnsLocation(c, n) or isLentCall(c, n)))):
     result = true
   else:
     result = false
@@ -1428,7 +1429,12 @@ proc trLocation(c: var Context; n: var Cursor; e: Expects) =
       else:
         trSonsLocation c, n, WantT
   elif e.wantMutable:
-    if e == WantVarTResult:
+    if e == WantVarTResult and wantWritable(c, e) and isLentCall(c, skipToRoot(c, n)):
+      # Taking the address of a field of a lent result must not turn
+      # that read-only location into a writable result.
+      cannotPassToVar c.dest, n.info, n
+      skip n
+    elif e == WantVarTResult:
       c.dest.addParLe(HaddrX, n.info)
       if n.isSymbol:
         takeTree c, n

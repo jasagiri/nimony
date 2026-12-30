@@ -16,3 +16,6 @@ proc main() =
   v[0].data[0] = 4
 
 main()
+
+func field(a: var array[1, Item]): var int {.used.} = first(a).count
+func fromView(a: openArray[Item]): var int {.used.} = a[0].count

@@ -21,3 +21,13 @@ proc main() =
   assert first(a).data[1] == 3
 
 main()
+
+func fromView(a: openArray[Item]): lent int = a[0].count
+func writable(a: var array[1, Item]): var int = a[0].count
+
+proc results() =
+  var a = [Item(count: 1, data: @[])]
+  writable(a) = 4
+  assert fromView(a) == 4
+
+results()
