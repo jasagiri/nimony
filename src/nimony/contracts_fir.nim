@@ -6518,6 +6518,30 @@ proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[Borr
   c.p.writes.add (storage, ElementStore)
   result = true
 
+proc storeIndexedField(c: var FirContext; n: Cursor; carried: openArray[BorrowInfo]): bool =
+  ## `v[i].field` first obtains a var result, often in a hidden temp.
+  ## Preserve the path below that element, but only for the system indexer.
+  var d = n
+  var slots: seq[BorrowSlot] = @[]
+  while true:
+    if d.exprKind in {DotX, TupatX, ArratX}:
+      slots.add borrowSlot(c, d)
+      d = d.childCursor
+    elif d.exprKind == HderefX:
+      d = d.childCursor
+    elif d.isSymbol and d.symId in c.p.inlineVars:
+      d = c.p.inlineVars.getOrQuit(d.symId)
+    else: break
+  if d.exprKind notin CallKinds or getType(c.typeCache, d).typeKind != MutT: return false
+  var arg = d.childCursor
+  if not systemInstance(getType(c.typeCache, arg), "[]"): return false
+  skip arg
+  if not arg.hasMore: return false
+  let view = arg
+  skip arg
+  if not arg.hasMore: return false
+  result = storeArrayElement(c, view, arg, slots, carried)
+
 proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[BorrowInfo]) =
   ## A var result does not tell us which field it designates. Add the
   ## new possible borrows to the caller's storage and retain the old ones.
@@ -6594,6 +6618,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
 
   let arg = varResultArgument(c, n)
   if not cursorIsNil(arg):
+    if storeIndexedField(c, n, carried): return
     let typ = skipModifier(getType(c.typeCache, arg))
     if isMutOpenArray(typ):
       storeThroughElements(c, arg, value, carried)

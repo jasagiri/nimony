@@ -21,3 +21,15 @@ proc overwrite() =
 
 sibling()
 overwrite()
+
+proc fields() =
+  var a = @[1]
+  var items = [Window(data: []), Window(data: [])]
+  block:
+    let v = toMutOpenArray(items)
+    v[1].data = toOpenArray(a)
+    v[0].data = []
+  a.add 2
+  discard items
+
+fields()

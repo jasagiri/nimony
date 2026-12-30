@@ -26,3 +26,17 @@ proc alias() =
 
 last()
 alias()
+
+proc fields() =
+  var a = @[1]
+  var items = [Window(data: []), Window(data: [])]
+  block:
+    let v = toMutOpenArray(items)
+    v[1].data = toOpenArray(a)
+    assert v[1].data[0] == 1
+  let first = items[0].data
+  items[1].data = []
+  a.add 2
+  assert first.len == 0
+
+fields()
