@@ -898,6 +898,17 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       var n = value.childCursor
       skip n # type
       borrowsCarriedBy(c, n, dest)
+    of BaseobjX:
+      # A base object copy keeps inherited fields, not the fields added by
+      # the derived object. Keep opaque borrows when no field is known.
+      var source: seq[BorrowInfo] = @[]
+      borrowsCarriedBy(c, locInner(c, value, true), source)
+      var base = default(Cursor)
+      let known = typeBody(c, value.childCursor, base) and base.typeKind == ObjectT
+      for b in source:
+        if not known or b.slots.len == 0 or b.slots[^1].field == NoSymId or
+            not cursorIsNil(lookupField(c.typeCache, base, b.slots[^1].field)):
+          dest.add b
     of DotX, TupatX, ArratX:
       borrowsCarriedBy(c, value.childCursor, dest)
       projectBorrows(dest, first, borrowSlot(c, value))
