@@ -838,7 +838,9 @@ func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
 
 const MaxViewSlots = 64
 
-proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[BorrowSlot]): bool =
+type ViewField = tuple[slot: BorrowSlot, typ: Cursor]
+
+proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool =
   ## Collect possible view fields, including those of a base object. If a
   ## layout is unknown, the caller must ignore even the fields found so far.
   if varIsTheView(typ): return false
@@ -851,8 +853,9 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[BorrowSlot]): boo
     var err = false
     let count = asSigned(getArrayLen(t), err)
     if err or count < 0 or count > MaxViewSlots: return false
-    if isViewType(t.childCursor):
-      for i in 0'i64 ..< count: slots.add BorrowSlot(index: i)
+    let elem = t.childCursor
+    if isViewType(elem):
+      for i in 0'i64 ..< count: slots.add (BorrowSlot(index: i), elem)
     return true
   if t.typeKind notin {ObjectT, TupleT}: return false
   var f = sub(t)
@@ -862,10 +865,11 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[BorrowSlot]): boo
   var index = 0'i64
   while f.hasMore:
     if t.typeKind == TupleT:
-      if isViewType(getTupleFieldType(f)): slots.add BorrowSlot(index: index)
+      let elem = getTupleFieldType(f)
+      if isViewType(elem): slots.add (BorrowSlot(index: index), elem)
     elif isLocal(f.symKind):
       let field = asLocal(f)
-      if isViewType(field.typ): slots.add BorrowSlot(field: field.name.symId)
+      if isViewType(field.typ): slots.add (BorrowSlot(field: field.name.symId), field.typ)
     else:
       return false # case or conditional fields
     skip f
@@ -878,16 +882,16 @@ proc markResultSlots(c: var FirContext; value: Cursor;
   ## holder any of its view fields may carry the borrow. Replacing all of
   ## them releases it. Keep explicit borrows and unknown layouts opaque.
   if establishesBorrow(c, value): return
-  var slots: seq[BorrowSlot] = @[]
+  var slots: seq[ViewField] = @[]
   if not viewFields(c, callValueType(c, value), slots): return
   if slots.len > 0:
     let stop = dest.len
     for i in first ..< stop:
       for j in 1 ..< slots.len:
         var extra = dest[i]
-        extra.slots.add slots[j]
+        extra.slots.add slots[j].slot
         dest.add extra
-      dest[i].slots.add slots[0]
+      dest[i].slots.add slots[0].slot
 
 proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
   ## When a call forgets its argument's shape, the same borrow from
@@ -5817,14 +5821,14 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor) =
   for b in c.p.flow.borrows:
     if b.borrower == holder and insideHolder(b.slots, path): affected.add b
   if affected.len == 0: return
-  var fields: seq[BorrowSlot] = @[]
+  var fields: seq[ViewField] = @[]
   if not viewFields(c, getType(c.typeCache, n), fields): fields.setLen 0
   for b in affected:
     let start = b.slots.len - path.len
     for i in 0 ..< max(1, fields.len):
       var extra = b
       extra.slots.setLen 0
-      if fields.len > 0: extra.slots.add fields[i]
+      if fields.len > 0: extra.slots.add fields[i].slot
       for j in start ..< b.slots.len: extra.slots.add b.slots[j]
       c.p.flow.borrows.incl extra
 
@@ -5872,10 +5876,10 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       while target.exprKind == DconvX: target = locInner(c, target, true)
       if target.exprKind == BaseobjX:
         # `Base(x) = value` leaves the derived part of x intact.
-        var fields: seq[BorrowSlot] = @[]
+        var fields: seq[ViewField] = @[]
         if viewFields(c, target.childCursor, fields):
           for field in fields:
-            var path = @[field]
+            var path = @[field.slot]
             for slot in slots: path.add slot
             c.p.flow.borrows.endBorrowsOf(holder, path)
       else:
