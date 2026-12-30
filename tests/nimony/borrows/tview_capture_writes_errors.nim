@@ -25,3 +25,20 @@ proc sinkArg =
 direct()
 indirect()
 sinkArg()
+
+proc aliasArg =
+  var a = @[1]
+  proc read(x: openArray[int]) {.closure.} =
+    a.add 2
+    discard x.len
+  read(a)
+
+proc aliasVar =
+  var a = @[1]
+  proc grow(x: var seq[int]) {.closure.} =
+    a.add 2
+    x.add 3
+  grow(a)
+
+aliasArg()
+aliasVar()

@@ -1,3 +1,5 @@
 tests/nimony/borrows/tview_capture_writes_errors.nim(5, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_capture_writes_errors.nim(13, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_capture_writes_errors.nim(22, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_capture_writes_errors.nim(34, 3) Error: closure writes to 'a' which aliases an immutable argument [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_capture_writes_errors.nim(41, 3) Error: closure writes to 'a' which aliases a mutable argument [pass --verbose for the Final IR]

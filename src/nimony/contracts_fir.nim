@@ -5175,7 +5175,8 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor) =
         buildErr c, w.info, "'" & asNimCode(locRootSym(c, w)) &
           "' is borrowed and cannot be mutated"
 
-proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode]) =
+proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
+                        captured: openArray[Cursor]; info: NifLineInfo) =
   ## `modes[i]` is how argument `i` is passed. A forwarded `var` parameter is
   ## already a location and so carries no `(haddr …)`: it is just as mutable
   ## as one that does. An argument past the formals counts as by pointer.
@@ -5209,6 +5210,19 @@ proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode]) =
 
     skip n
     inc i
+  # A closure can also reach a mutable location through its environment.
+  # Several writes through one environment need not be disjoint.
+  for path in captured:
+    for arg in imms:
+      if overlaps(c, path, true, arg.loc, arg.follow):
+        buildErr c, info, "closure writes to '" & asNimCode(locRootSym(c, path)) &
+          "' which aliases an immutable argument"
+        return
+    for arg in muts:
+      if overlaps(c, path, true, arg, true):
+        buildErr c, info, "closure writes to '" & asNimCode(locRootSym(c, path)) &
+          "' which aliases a mutable argument"
+        return
   # Check aliasing: a mutable argument must not overlap with any other argument:
   for i in 0 ..< muts.len:
     for arg in imms:
@@ -5546,13 +5560,16 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     traverseExpr c, n, call
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
+  var captured: seq[Cursor] = @[]
+  if callCursor.isSymbol and callCursor.symId in c.p.closureWrites:
+    captured = c.p.closureWrites.getOrQuit(callCursor.symId)
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
-    if needsBorrowCheck: borrowCheckForCall c, args, modes
-  if callCursor.isSymbol and callCursor.symId in c.p.closureWrites:
-    let paths = c.p.closureWrites.getOrQuit(callCursor.symId)
+    if needsBorrowCheck or (captured.len > 0 and args.hasMore):
+      borrowCheckForCall c, args, modes, captured, callCursor.info
+  if captured.len > 0:
     let temps = c.p.lentTemps
-    for path in paths:
+    for path in captured:
       checkBorrowConflict(c, path, callCursor.info, lentTemps = temps)
       written.add path
   # A callee can copy a view within a mutable argument before raising.

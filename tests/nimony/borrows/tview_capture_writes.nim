@@ -21,3 +21,12 @@ proc siblings =
 
 withinScope()
 siblings()
+
+proc separate =
+  var a = @[1]
+  let b = @[2]
+  proc append(x: openArray[int]) {.closure.} = a.add x[0]
+  append(b)
+  assert a[1] == 2
+
+separate()
