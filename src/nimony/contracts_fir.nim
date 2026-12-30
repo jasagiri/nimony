@@ -5413,6 +5413,16 @@ proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
   dest.add b
 
 proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+  if c.p.nested and (fn.isSymbol or fn.exprKind in {DotX, TupatX, ArratX}):
+    # Capture the selected location, not the current callback. A later
+    # assignment to the field must be visible when the closure runs.
+    let root = if fn.isSymbol: fn.symId else: locRootSym(c, fn, false)
+    if root != NoSymId and pool.symIsLocal(root):
+      let local = getLocalInfo(c.typeCache, root)
+      if local.crossedProc > 0 and local.kind == VarY:
+        let typ = if fn.isSymbol: local.typ else: getType(c.typeCache, fn, {SkipAliases})
+        if skipProcTypeToParams(typ).isParamsTag:
+          dest.add BorrowInfo(loc: fn, onCall: CallsOnCall)
   if fn.isTagLit:
     case fn.exprKind
     of OconstrX, TupconstrX, AconstrX:
@@ -5428,11 +5438,6 @@ proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
       closureBindings(c, locInner(c, fn, true), dest)
     else: discard
   if not fn.isSymbol: return
-  if c.p.nested and pool.symIsLocal(fn.symId):
-    let local = getLocalInfo(c.typeCache, fn.symId)
-    if local.crossedProc > 0 and local.kind == VarY and
-        skipProcTypeToParams(local.typ).isParamsTag:
-      dest.add BorrowInfo(loc: fn, onCall: CallsOnCall)
   if fn.symId in c.p.closureWrites:
     for b in c.p.closureWrites.getOrQuit(fn.symId): dest.add b
   for b in c.p.flow.borrows:
@@ -5448,20 +5453,20 @@ proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
     b.slots.setLen 0
     addClosureWrite(dest, b)
 
-proc saveCapturedCalls(active: Borrows; b: BorrowInfo; dying: openArray[SymId];
+proc saveCapturedCalls(c: var FirContext; b: BorrowInfo; dying: openArray[SymId];
                           dest: var seq[BorrowInfo]) =
   ## A closure can retain a mutable callback after the callback variable
   ## leaves scope. Before its binding disappears, follow it to the writes
   ## and to any callbacks whose variables are still in scope.
-  var queue = @[b.loc.symId]
+  var queue = @[b]
   var i = 0
   while i < queue.len:
-    let fn = queue[i]
+    var effects: seq[BorrowInfo] = @[]
+    closureWritesOf(c, queue[i].loc, effects)
     inc i
-    for other in active:
-      if other.onCall == NoCallEffect or other.borrower != fn: continue
-      if other.onCall == CallsOnCall and other.loc.symId in dying:
-        if other.loc.symId notin queue: queue.add other.loc.symId
+    for other in effects:
+      if other.onCall == CallsOnCall and locRootSym(c, other.loc) in dying:
+        addClosureWrite(queue, other)
       else:
         var saved = other
         saved.borrower = b.borrower
@@ -5651,7 +5656,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       let b = effects[i]
       inc i
       if b.onCall == CallsOnCall:
-        if getLocalInfo(c.typeCache, b.loc.symId).crossedProc > 0:
+        if getLocalInfo(c.typeCache, locRootSym(c, b.loc)).crossedProc > 0:
           addClosureWrite(c.p.capturedCalls, b)
         else:
           closureWritesOf(c, b.loc, effects)
@@ -5776,7 +5781,7 @@ proc recordRaiseBorrow(c: var FirContext; b: BorrowInfo) =
     var dying: seq[SymId] = @[]
     for sym in c.p.tries[^1].locals: dying.add sym
     var saved: seq[BorrowInfo] = @[]
-    saveCapturedCalls(c.p.flow.borrows, b, dying, saved)
+    saveCapturedCalls(c, b, dying, saved)
     for effect in saved: c.p.tries[^1].raised.incl effect
   elif b.onCall == NoCallEffect:
     buildErr c, b.info, "borrow of " & borrowedName(c, root) &
@@ -8271,8 +8276,8 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
       var escaping, closed, saved: seq[BorrowInfo] = @[]
       for b in c.p.flow.borrows:
         if b.borrower in dying: continue
-        if b.onCall == CallsOnCall and b.loc.symId in dying:
-          saveCapturedCalls(c.p.flow.borrows, b, dying, saved)
+        if b.onCall == CallsOnCall and locRootSym(c, b.loc) in dying:
+          saveCapturedCalls(c, b, dying, saved)
           closed.add b
         elif b.onCall == NoCallEffect and locRootSym(c, b.loc) in dying:
           escaping.add b

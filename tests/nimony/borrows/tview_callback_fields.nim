@@ -32,3 +32,18 @@ proc replace =
   assert v.len == 1
 
 replace()
+
+proc afterScope =
+  var a = @[1]
+  proc grow() {.closure.} = a.add 2
+  var f: Task = noop
+  block:
+    var hooks = Hooks(left: grow, right: grow)
+    proc invoke() {.closure.} = hooks.left()
+    f = invoke
+    hooks.left = noop
+  let v = toOpenArray(a)
+  f()
+  assert v.len == 1
+
+afterScope()

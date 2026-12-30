@@ -28,3 +28,18 @@ proc replace =
   discard v.len
 
 replace()
+
+proc afterScope =
+  var a = @[1]
+  proc grow() {.closure.} = a.add 2
+  var f: Task = noop
+  block:
+    var hooks = Hooks(left: noop, right: noop)
+    proc invoke() {.closure.} = hooks.right()
+    f = invoke
+    hooks.right = grow
+  let v = toOpenArray(a)
+  f()
+  discard v.len
+
+afterScope()
