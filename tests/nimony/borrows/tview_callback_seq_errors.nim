@@ -142,3 +142,17 @@ proc throughArgument() =
   discard view.len
 
 throughArgument()
+
+proc selectTask() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  proc first(tasks: seq[Task]): Task = tasks[0]
+  let nop: Task = idle
+  var tasks = @[grow, nop]
+  let view = toOpenArray(data)
+  let saved = first(tasks)
+  tasks[0] = idle
+  saved()
+  discard view.len
+
+selectTask()

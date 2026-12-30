@@ -143,3 +143,17 @@ proc throughArgument() =
   assert view.len == 1
 
 throughArgument()
+
+proc selectTask() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  proc first(tasks: seq[Task]): Task = tasks[0]
+  let nop: Task = idle
+  var tasks = @[nop, grow]
+  let view = toOpenArray(data)
+  let saved = first(tasks)
+  tasks[0] = grow
+  saved()
+  assert view.len == 1
+
+selectTask()

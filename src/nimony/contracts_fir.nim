@@ -5690,6 +5690,43 @@ proc indexedArgument(c: var FirContext; access, params, args: Cursor;
     skip arg
   result = false
 
+proc returnsElement(c: var FirContext; fn, decl, args: Cursor): bool =
+  ## A getter returns the selected callback without invoking it. Accept
+  ## only the index operation and the assignment to the routine result.
+  let body = callbackBody(decl)
+  if cursorIsNil(body): return false
+  var op = body.childCursor
+  if not op.hasMore or op.symKind != ResultY: return false
+  let target = takeLocal(op, SkipFinalParRi).name.symId
+  var temp = NoSymId
+  var access = default(Cursor)
+  if op.hasMore and op.symKind in {VarY, LetY}:
+    let local = takeLocal(op, SkipFinalParRi)
+    if not hasPragma(local.pragmas, InlineP): return false
+    temp = local.name.symId
+    access = local.val
+  if not op.hasMore or op.stmtKind != AsgnS: return false
+  var value = op.childCursor
+  if not value.isSymbol or value.symId != target: return false
+  skip value
+  if value.exprKind == HderefX: value = value.childCursor
+  if temp == NoSymId:
+    access = value
+  elif not value.isSymbol or value.symId != temp:
+    return false
+  skip op
+  if op.hasMore and op.stmtKind == RetS:
+    let ret = op.childCursor
+    if not ret.isSymbol or ret.symId != target: return false
+    skip op
+  if op.hasMore and op.finalIrKind == KillV: skip op
+  if op.hasMore: return false
+  var paths: seq[BorrowInfo] = @[]
+  if not indexedArgument(c, access, asRoutine(decl, SkipInclBody).params, args, paths):
+    return false
+  c.p.takenCallbacks[toUniqueId(fn)] = move paths
+  result = true
+
 proc invokesArgument(c: var FirContext; decl, args: Cursor; effects: var seq[BorrowInfo]): bool =
   ## For a direct invocation, check the selected callback, including when
   ## its containing object is passed by reference.
@@ -5903,7 +5940,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     var effects: seq[BorrowInfo] = @[]
     closureWritesOf(c, callCursor, effects)
     if not seqCallbackCall(c, callCursor, knownDecl, args, mutatedArgs) and
-        not (args.hasMore and invokesArgument(c, knownDecl, args, effects)):
+        not (args.hasMore and (invokesArgument(c, knownDecl, args, effects) or
+          returnsElement(c, callCursor, knownDecl, args))):
       let direct = effects.len
       var arg = args
       while arg.hasMore:
