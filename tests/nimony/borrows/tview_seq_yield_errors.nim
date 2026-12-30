@@ -22,3 +22,22 @@ proc save =
 
 escape()
 save()
+
+proc copyItems =
+  var a = @[1]
+  var x: Windows = @[toOpenArray(a)]
+  var saved: openArray[int] = []
+  for i, v in x.mpairs: saved = v
+  x = @[]
+  a.add 2
+  discard saved.len
+
+proc duringLoop =
+  var a = @[2]
+  var x: Windows = @[toOpenArray(a)]
+  for v in x:
+    x = @[]
+    discard v.len
+
+copyItems()
+duringLoop()

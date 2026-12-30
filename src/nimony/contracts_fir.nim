@@ -7145,10 +7145,20 @@ proc borrowIteration(c: var FirContext; name: SymId; argument: Cursor;
     borrowsCarriedBy(c, arg, sources)
     # The iterator may reread the descriptor, but a copy of the yielded
     # view depends only on the storage the descriptor points to.
-    if sources.len > 1:
+    if not loopOnly and sources.len > 1:
       let item = skipModifier(getLocalInfo(c.typeCache, name).typ)
-      sources[0].loopOnly = isArrayView(typ) or
-        (isSeqOfViews(typ) and isSeqOfViews(item) and not canBackSeqViews(typ, item))
+      sources[0].loopOnly = isArrayView(typ) or copiesSeqDescriptor(typ, item)
+      if isArrayView(typ) and carriesViews(item):
+        # items and mitems take a slice of the seq. Keep its buffer live
+        # throughout the loop, and follow the copied elements past it.
+        let stop = sources.len
+        for i in 1 ..< stop:
+          let storage = nextSelector(c, sources[i].loc, true)
+          if (storage.isSymbol or isSelector(storage)) and
+              copiesSeqDescriptor(skipModifier(getType(c.typeCache, storage)), item):
+            let start = sources.len
+            borrowsCarriedBy(c, storage, sources)
+            if sources.len > start: sources[i].loopOnly = true
   for b in sources:
     let mode = borrowMode(c, b.loc)
     if mode != HasAddr and throughPointer(c, b.loc, {RefT}):

@@ -1,3 +1,5 @@
 tests/nimony/borrows/tview_seq_yield_errors.nim(5, 9) Error: borrow of 'tmp' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_yield_errors.nim(7, 56) Error: borrow of 'b' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_yield_errors.nim(20, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_yield_errors.nim(32, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_yield_errors.nim(39, 7) Error: 'x' is borrowed and cannot be mutated [pass --verbose for the Final IR]

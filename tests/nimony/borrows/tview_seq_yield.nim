@@ -33,3 +33,16 @@ proc arrayAddress =
   assert addr(saved[0][0]) == addr(x.data[0])
 
 arrayAddress()
+
+proc copyItems =
+  var a = @[4]
+  var saved: openArray[int] = []
+  block:
+    var x: Windows = @[toOpenArray(a)]
+    for v in x: saved = v
+    x = @[]
+  assert addr(saved[0]) == addr(a[0])
+  saved = []
+  a.add 5
+
+copyItems()
