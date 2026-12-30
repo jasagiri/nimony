@@ -101,3 +101,17 @@ proc select(flag: bool) =
   assert view.len == 1
 
 select(true)
+
+proc callTask(f: var Task) = f()
+proc callBefore(hooks: var Hooks) = hooks.before()
+
+proc invokeMutable() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var hooks = Hooks(before: idle, after: grow)
+  let view = toOpenArray(data)
+  callTask(hooks.before)
+  callBefore(hooks)
+  assert view.len == 1
+
+invokeMutable()

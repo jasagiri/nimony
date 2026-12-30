@@ -100,3 +100,17 @@ proc select(flag: bool) =
   discard view.len
 
 select(true)
+
+proc callTask(f: var Task) = f()
+proc callBefore(hooks: var Hooks) = hooks.before()
+
+proc invokeMutable() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var hooks = Hooks(before: grow, after: idle)
+  let view = toOpenArray(data)
+  callTask(hooks.before)
+  callBefore(hooks)
+  discard view.len
+
+invokeMutable()

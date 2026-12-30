@@ -5538,15 +5538,18 @@ proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
   for b in c.p.flow.borrows:
     if b.onCall != NoCallEffect and b.borrower == fn.symId: dest.add b
 
-proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+proc addInvocations(dest: var seq[BorrowInfo]; paths: openArray[BorrowInfo]) =
   # Once the value reaches the call, any of its remaining callbacks
   # may run. Several fields can hold the same one.
-  var paths: seq[BorrowInfo] = @[]
-  closureBindings(c, fn, paths)
   for path in paths:
     var b = path
     b.slots.setLen 0
     addClosureWrite(dest, b)
+
+proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+  var paths: seq[BorrowInfo] = @[]
+  closureBindings(c, fn, paths)
+  addInvocations(dest, paths)
 
 proc saveCapturedCalls(c: var FirContext; b: BorrowInfo; dying: openArray[SymId];
                           dest: var seq[BorrowInfo]) =
@@ -5577,6 +5580,7 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
     for slot in slots: b.slots.add slot
     c.p.flow.borrows.incl b
 
+proc singleOperation(body: Cursor): Cursor
 proc forwardsSwap(decl: Cursor): bool
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool
@@ -5605,6 +5609,21 @@ proc canInvokeCallback(decl: Cursor): bool =
   ## Constructing a closure does not run the body of the nested routine.
   let body = callbackBody(decl)
   result = cursorIsNil(body) or containsInvocation(body)
+
+proc invokesArgument(c: var FirContext; decl, args: Cursor; effects: var seq[BorrowInfo]): bool =
+  ## For a direct invocation, check the selected callback, including when
+  ## its containing object is passed by reference.
+  let op = singleOperation(callbackBody(decl))
+  if cursorIsNil(op) or op.exprKind notin CallKinds: return false
+  var arg = op.childCursor
+  let fn = arg
+  skip arg
+  if arg.hasMore: return false
+  let params = asRoutine(decl, SkipInclBody).params
+  var paths: seq[BorrowInfo] = @[]
+  if not forwardedCallbacks(c, fn, params, args, paths): return false
+  addInvocations(effects, paths)
+  result = true
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
@@ -5781,14 +5800,15 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   if not exchanged and trackCalls:
     var effects: seq[BorrowInfo] = @[]
     closureWritesOf(c, callCursor, effects)
-    let direct = effects.len
-    var arg = args
-    while arg.hasMore:
-      closureWritesOf(c, arg, effects)
-      skip arg
-    let stored = mutatedArgs.len > 0 and storeCallbackArg(c, tt, args, paramMap)
-    if effects.len > direct and (mutatedArgs.len == 0 or stored) and not canInvokeCallback(tt):
-      effects.setLen direct
+    if args.hasMore and not invokesArgument(c, tt, args, effects):
+      let direct = effects.len
+      var arg = args
+      while arg.hasMore:
+        closureWritesOf(c, arg, effects)
+        skip arg
+      let stored = mutatedArgs.len > 0 and storeCallbackArg(c, tt, args, paramMap)
+      if effects.len > direct and (mutatedArgs.len == 0 or stored) and not canInvokeCallback(tt):
+        effects.setLen direct
     # A captured variable is looked up when the closure runs. A local
     # alias can point back to the same closure, so add each effect once.
     var i = 0
