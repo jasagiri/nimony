@@ -40,3 +40,14 @@ proc localName =
   assert v[1] == 2
 
 localName()
+
+proc run(f: proc() {.closure.}) = f()
+
+proc callback =
+  var a = @[1]
+  proc grow() {.closure.} = a.add 2
+  run(grow)
+  let v = toOpenArray(a)
+  assert v.len == 2
+
+callback()

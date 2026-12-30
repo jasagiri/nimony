@@ -52,3 +52,21 @@ proc localName =
   discard v.len
 
 localName()
+
+type Task = proc() {.closure.}
+
+proc run(f: Task) = f()
+proc runWith(x: openArray[int]; f: Task) =
+  f()
+  discard x.len
+
+proc callback =
+  var a = @[1]
+  proc grow() {.closure.} = a.add 2
+  runWith(a, grow)
+  let v = toOpenArray(a)
+  let f = grow
+  run(f)
+  discard v.len
+
+callback()

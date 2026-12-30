@@ -5401,6 +5401,11 @@ proc recordRaiseBorrows(c: var FirContext)
 proc storeThroughElements(c: var FirContext; view, value: Cursor;
                           carried: openArray[BorrowInfo])
 
+proc addClosureWrite(dest: var seq[Cursor]; path: Cursor) =
+  for old in dest:
+    if sameTrees(old, path): return
+  dest.add path
+
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
   ## `named`: the variables the call writes by name (`isBarrierCall`).
@@ -5561,8 +5566,14 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
   var captured: seq[Cursor] = @[]
-  if callCursor.isSymbol and callCursor.symId in c.p.closureWrites:
-    captured = c.p.closureWrites.getOrQuit(callCursor.symId)
+  if c.p.closureWrites.len > 0:
+    # The callee can invoke any callback argument before it returns.
+    var fn = callCursor
+    while fn.hasMore:
+      if fn.isSymbol and fn.symId in c.p.closureWrites:
+        for path in c.p.closureWrites.getOrQuit(fn.symId):
+          addClosureWrite(captured, path)
+      skip fn
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
     if needsBorrowCheck or (captured.len > 0 and args.hasMore):
@@ -7941,12 +7952,7 @@ proc capturedWrites(c: var FirContext): seq[Cursor] =
     var base = path
     while isSelector(base): base = base.childCursor
     if not base.isSymbol or base.symId != root.symId: path = root
-    var seen = false
-    for old in result:
-      if sameTrees(old, path):
-        seen = true
-        break
-    if not seen: result.add path
+    addClosureWrite(result, path)
 
 proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   var call = freshCall()
