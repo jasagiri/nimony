@@ -145,3 +145,21 @@ proc inBranch(flag: bool) =
   assert view.len == 1
 
 inBranch(true)
+
+proc rotate(a, b, c: var Task) =
+  let saved = a
+  a = b
+  b = c
+  c = saved
+
+proc rotation() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var tasks: array[3, Task] = [grow, idle, idle]
+  let view = toOpenArray(data)
+  rotate(tasks[0], tasks[1], tasks[2])
+  tasks[0]()
+  tasks[1]()
+  assert view.len == 1
+
+rotation()

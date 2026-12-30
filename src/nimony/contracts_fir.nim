@@ -6468,9 +6468,59 @@ proc storeCallbackAssignment(c: var FirContext; stmt, other, decl, args: Cursor;
   bindClosure(c, root, paths, slots, replace)
   result = true
 
+proc callbackCopies(c: var FirContext; body: Cursor; actuals: Table[SymId, Cursor]): bool =
+  ## Interpret a straight-line sequence of callback copies, including a
+  ## swap via a let. Do not change the caller until every step is known.
+  var values = initTable[SymId, seq[BorrowInfo]]()
+  var targets: seq[SymId] = @[]
+  var stmt = body.childCursor
+  while stmt.hasMore:
+    var source = default(Cursor)
+    var dest = NoSymId
+    if stmt.symKind == LetY:
+      let local = takeLocal(stmt, SkipFinalParRi)
+      dest = local.name.symId
+      source = local.val
+    elif stmt.stmtKind == AsgnS:
+      source = stmt.childCursor
+      if source.exprKind != HderefX or not source.childCursor.isSymbol: return false
+      dest = source.childCursor.symId
+      if dest notin actuals: return false
+      if dest notin targets: targets.add dest
+      skip source
+      skip stmt
+    elif stmt.finalIrKind == KillV:
+      skip stmt
+      continue
+    else:
+      return false
+    if source.exprKind == HderefX:
+      source = source.childCursor
+      if not source.isSymbol or source.symId notin actuals: return false
+      if source.symId notin values:
+        var arg = actuals.getOrQuit(source.symId)
+        if arg.exprKind == HaddrX: arg = arg.childCursor
+        if not skipProcTypeToParams(getType(c.typeCache, arg, {SkipAliases})).isParamsTag:
+          return false
+        var paths: seq[BorrowInfo] = @[]
+        closureBindings(c, arg, paths)
+        values[source.symId] = move paths
+    if not source.isSymbol or source.symId notin values: return false
+    let snapshot = values.getOrQuit(source.symId)
+    values[dest] = snapshot
+  for dest in targets:
+    var arg = actuals.getOrQuit(dest)
+    if arg.exprKind == HaddrX: arg = arg.childCursor
+    var slots: seq[BorrowSlot] = @[]
+    let root = borrowHolder(c, arg, slots)
+    if root != NoSymId: bindClosure(c, root, values.getOrQuit(dest), slots)
+  result = targets.len > 0
+
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool =
-  let stmt = singleOperation(callbackBody(decl))
-  if cursorIsNil(stmt): return false
+  let body = callbackBody(decl)
+  if cursorIsNil(body): return false
+  let stmt = singleOperation(body)
+  if cursorIsNil(stmt): return callbackCopies(c, body, actuals)
   if stmt.finalIrKind != IteV:
     return storeCallbackAssignment(c, stmt, default(Cursor), decl, args, actuals, true)
   var arm = stmt.childCursor
