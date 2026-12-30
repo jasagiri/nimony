@@ -773,13 +773,28 @@ proc derivesView(c: var FirContext; n: Cursor): bool =
       result = arg.hasMore and toTypeImpl(getType(c.typeCache, arg)).typeKind notin
         {PtrT, RefT, PointerT, CstringT}
 
-proc borrowSlot(n: Cursor): BorrowSlot =
+proc arrayBound(c: var FirContext; n: Cursor; res: var xint): bool
+
+proc borrowSlot(c: var FirContext; n: Cursor): BorrowSlot =
   var key = n.childCursor
   skip key # base
   if n.exprKind == DotX:
     result = BorrowSlot(field: key.symId)
-  else:
+  elif n.exprKind == TupatX:
     result = BorrowSlot(index: key.intVal)
+  else:
+    # (arrat base index [hi [lo]]). Constructors count from zero even
+    # for arrays with a different lower bound.
+    result = BorrowSlot(index: -1)
+    var index = zero()
+    if arrayBound(c, key, index):
+      skip key
+      if key.hasMore: skip key # hi
+      var lo = zero()
+      if not key.hasMore or arrayBound(c, key, lo):
+        var err = false
+        let offset = asSigned(index - lo, err)
+        if not err and offset >= 0: result.index = offset
 
 func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
   ## Selecting a field keeps just that field's borrows. A view holder from
@@ -787,7 +802,8 @@ func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
   var keep = first
   for i in first ..< dest.len:
     let depth = dest[i].slots.len
-    if depth == 0 or dest[i].slots[^1] == slot:
+    if depth == 0 or slot.index < 0 or dest[i].slots[^1].index < 0 or
+        dest[i].slots[^1] == slot:
       if i != keep: dest[keep] = dest[i]
       if depth > 0: dest[keep].slots.setLen(depth - 1)
       inc keep
@@ -824,9 +840,9 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       var n = value.childCursor
       skip n # type
       borrowsCarriedBy(c, n, dest)
-    of DotX, TupatX:
+    of DotX, TupatX, ArratX:
       borrowsCarriedBy(c, value.childCursor, dest)
-      projectBorrows(dest, first, borrowSlot(value))
+      projectBorrows(dest, first, borrowSlot(c, value))
     of OconstrX, TupconstrX, AconstrX:
       var n = value.childCursor
       skip n # type
@@ -5618,12 +5634,12 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   # follow, and a `var openArray` parameter cannot be replaced at all.
   var holder = destSymId
   var slots: seq[BorrowSlot] = @[]
-  if holder == NoSymId and n.exprKind in {DotX, TupatX} and canCarryBorrow(c, valueStart):
+  if holder == NoSymId and n.exprKind in {DotX, TupatX, ArratX} and canCarryBorrow(c, valueStart):
     # Only a by-value path into a local is a store to that local. Stop at
     # indirections, e.g. assigning to `p[].view` does not rebind `p`.
     var base = n
-    while base.exprKind in {DotX, TupatX}:
-      slots.add borrowSlot(base)
+    while base.exprKind in {DotX, TupatX, ArratX}:
+      slots.add borrowSlot(c, base)
       base = base.childCursor
     if base.isSymbol: holder = base.symId
   if holder != NoSymId and

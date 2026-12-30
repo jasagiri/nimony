@@ -133,7 +133,7 @@ func snapshot(x: Inits): HashSet[SymId] = x.s   # a plain value copy
 type
   BorrowSlot* = object
     field*: SymId      ## object field, or NoSymId for a positional element
-    index*: int64
+    index*: int64      ## zero-based, -1 for a dynamic array index
 
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
@@ -181,7 +181,8 @@ func overwritten(held, written: openArray[BorrowSlot]): bool =
   let start = held.len - written.len
   if start < 0: return false
   for i in 0 ..< written.len:
-    if held[start + i] != written[i]: return false
+    # Even two dynamic indices need not select the same element.
+    if written[i].index < 0 or held[start + i] != written[i]: return false
   result = true
 
 func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = []) =
