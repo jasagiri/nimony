@@ -7724,6 +7724,12 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
         let yieldType = c.p.yieldType
         if isYield and not cursorIsNil(yieldType):
           checkStoreNilMatch c, value, yieldType
+          # The loop body can save a yielded view. Its binder tracks the
+          # first argument, so check the same contract as a returned view.
+          if isViewType(skipModifier(yieldType)):
+            let carried = borrowsForStore(c, value)
+            checkBorrowOutlivesProc(c, value, carried)
+            checkResultBorrow(c, value, carried)
       # The caller's loop body runs here and may write any shared variable.
       if isYield: forgetShared(c)
     of EmitS, InclS, ExclS:
