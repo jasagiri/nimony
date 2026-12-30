@@ -201,7 +201,8 @@ type
     inData*: bool     ## the site is in `.data` rather than `.text`
     pos*: int         ## byte offset within that section
 
-  PePatchProc* = proc (lay: PeLayout) {.closure.}
+  PePatchProc* = proc (lay: PeLayout; code: var Buffer;
+                       dataImage: var seq[byte]) {.closure.}
 
 proc initDosHeader(peHeaderOffset: uint32): IMAGE_DOS_HEADER =
   result = default(IMAGE_DOS_HEADER)
@@ -649,7 +650,8 @@ proc writePE*(code: var Buffer; dataImage: var seq[byte]; bssSize: int;
   # The layout is settled: let the caller bake its addresses in before anything is
   # written. Everything else nifasm emits is RIP-relative and needed no layout.
   if patch != nil:
-    patch(PeLayout(imageBase: DEFAULT_IMAGE_BASE, textRva: textRva, dataRva: dataRva))
+    patch(PeLayout(imageBase: DEFAULT_IMAGE_BASE, textRva: textRva, dataRva: dataRva),
+          code, dataImage)
 
   # Build the .reloc section. Windows requires a valid one whenever DYNAMIC_BASE is
   # set — and it must genuinely list every ABSOLUTE field the image contains, or a
