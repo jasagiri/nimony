@@ -189,6 +189,7 @@ type
                                        # moved-from memory, so a `notnil` field
                                        # may legitimately be set to `nil` there.
     inlineVars: Table[SymId, Cursor] # var -> to its init expression
+    mutableBinders: Table[SymId, Cursor] # var loop binder -> iterator's first argument
     hasViewTemp: bool                  # a hoisted view may still be read
     writes: seq[tuple[loc: Cursor, kind: WriteKind]]
       ## Writes and possible ownership transfers, in evaluation order.
@@ -5996,20 +5997,24 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor) =
 proc varResultArgument(c: var FirContext; dest: Cursor): Cursor =
   ## In pick(pick(x[i])).field, the first argument of the innermost
   ## var result is the smallest location known to contain the store.
+  ## A mutable iterator binder behaves like the iterator's var result.
   result = default(Cursor)
   var r = dest
   while not cursorIsNil(r):
     if r.exprKind in CallKinds:
       if getType(c.typeCache, r).typeKind != MutT: break
       r = locInner(c, r, false)
-      if cursorIsNil(r) or not r.hasMore: break
-      if r.exprKind == HaddrX: r = r.childCursor
-      result = r
-      if isMutOpenArray(skipModifier(getType(c.typeCache, r))): break
+    elif r.isSymbol and r.symId in c.p.mutableBinders:
+      r = c.p.mutableBinders.getOrQuit(r.symId)
     elif r.isSymbol or r.exprKind in {DotX, TupatX, ArratX, HderefX, BaseobjX, DconvX}:
       r = locInner(c, r, false)
+      continue
     else:
       break
+    if cursorIsNil(r) or not r.hasMore: break
+    if r.exprKind == HaddrX: r = r.childCursor
+    result = r
+    if isMutOpenArray(skipModifier(getType(c.typeCache, r))): break
 
 proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[BorrowInfo]) =
   ## A var result does not tell us which field it designates. Add the
@@ -6025,6 +6030,10 @@ proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[Bo
       extra.slots = path
       affected.add extra
   includeViewFields(c, arg, path.len, affected)
+  if affected.len > 0:
+    # A finally must propagate the change to the underlying storage
+    # even if only a descriptor or iterator binder names it here.
+    c.p.writes.add (arg, ElementStore)
 
 proc storeThroughElements(c: var FirContext; view, value: Cursor;
                           carried: openArray[BorrowInfo]) =
@@ -6043,9 +6052,6 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
     let typ = skipModifier(getType(c.typeCache, storage))
     if isViewType(typ) and not varIsTheView(typ):
       storeThroughVarResult(c, storage, carried)
-      # A finally must propagate this change even when the descriptor
-      # was created before the try and nothing writes it in the finally.
-      c.p.writes.add (storage, ElementStore)
 
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
@@ -6075,6 +6081,10 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       storeThroughElements(c, arg, value, carried)
       return
     elif isViewType(typ) and not varIsTheView(typ):
+      let owner = locRootSym(c, arg)
+      if owner != NoSymId and owner != root and outlivesProc(c, owner):
+        checkBorrowOutlivesProc(c, value, carried, owner)
+        if owner == c.p.resultSym: checkResultBorrow(c, value, carried)
       storeThroughVarResult(c, arg, carried)
       return
 
@@ -7085,6 +7095,7 @@ proc borrowIterArgs(c: var FirContext; firstArg: Cursor; binders: openArray[SymI
   for name in binders:
     let typ = getLocalInfo(c.typeCache, name).typ
     if typ.typeKind in {MutT, LentT} or isViewType(typ):
+      if typ.typeKind == MutT: c.p.mutableBinders[name] = firstArg
       borrowIteration(c, name, firstArg, false)
       bound = true
   # Even an iterator yielding plain values can read any of its view

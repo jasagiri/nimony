@@ -71,3 +71,30 @@ proc resumed =
   for v in head(a, b): b.add v.len
 
 resumed()
+
+proc replaceElement =
+  var a = @[1]
+  var x = [Reader(data: [])]
+  for i, item in x.mpairs:
+    item = wrap(a)
+    break
+  a.add 2
+  discard x[0].data.len
+
+proc saveLocal =
+  var x = [Reader(data: [])]
+  block:
+    var a = @[1]
+    for item in x.mitems:
+      item.data = toOpenArray(a)
+  discard x[0].data.len
+
+iterator single(r: var Reader): var Reader =
+  yield r
+
+proc writeParam(r: var Reader) =
+  var a = @[1]
+  for item in single(r): item.data = toOpenArray(a)
+
+replaceElement()
+saveLocal()

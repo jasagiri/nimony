@@ -69,3 +69,15 @@ proc resumed =
   assert saved[0] == 1
 
 resumed()
+
+proc writeThroughBinder =
+  var a = @[5]
+  var x = [Reader(data: [])]
+  for item in x.mitems:
+    item.data = toOpenArray(a)
+  assert x[0].data.len == 1
+  assert x[0].data[0] == 5
+  x[0].data = []
+  a.add 6
+
+writeThroughBinder()
