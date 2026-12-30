@@ -33,3 +33,18 @@ proc stores() =
   discard view.len
 
 stores()
+
+proc remove() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks: seq[Task] = @[nop, grow]
+  let view = toOpenArray(data)
+  tasks.delete(0)
+  tasks[0]()
+  tasks.shrink(0)
+  tasks.add idle
+  tasks[0]()
+  discard view.len
+
+remove()

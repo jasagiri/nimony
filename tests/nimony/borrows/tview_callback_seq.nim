@@ -34,3 +34,18 @@ proc stores() =
   assert view.len == 1
 
 stores()
+
+proc remove() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks: seq[Task] = @[grow, nop]
+  let view = toOpenArray(data)
+  tasks.delete(0)
+  tasks[0]()
+  tasks.shrink(0)
+  tasks.add idle
+  tasks[0]()
+  assert view.len == 1
+
+remove()

@@ -6394,6 +6394,25 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
 
+proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool) =
+  ## delete moves the following elements down one slot. Shrinking keeps
+  ## the prefix in place. Preserve unknown slots unless the result is empty.
+  var keep = 0
+  for i in 0 ..< paths.len:
+    var b = paths[i]
+    if truncate and pos == 0: break
+    if b.slots.len > 0:
+      let index = b.slots[^1].index
+      if pos < 0:
+        if not truncate: b.slots[^1].index = -1
+      elif index == pos or (truncate and index > pos):
+        continue
+      elif not truncate and index > pos:
+        dec b.slots[^1].index
+    paths[keep] = b
+    inc keep
+  paths.setLen keep
+
 proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[Cursor]): bool =
   ## Constructing or indexing a sequence preserves the callbacks without
   ## executing them. Other mutations can change the positions of elements.
@@ -6427,6 +6446,13 @@ proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[C
     var slots: seq[BorrowSlot] = @[]
     let holder = borrowHolder(c, x, slots)
     if holder == NoSymId: continue
+    if op in ["shrink", "setLen", "delete"] and mutated.len == 1:
+      var key = args
+      skip key
+      if key.hasMore:
+        removeSeqCallbacks(paths, seqCallbackSlot(c, key).index, op != "delete")
+        bindClosure(c, holder, paths, slots)
+        return true
     for i in 0 ..< paths.len:
       if paths[i].slots.len > 0: paths[i].slots[^1] = BorrowSlot(index: -1)
     bindClosure(c, holder, paths, slots)
