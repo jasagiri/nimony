@@ -19,3 +19,12 @@ main()
 
 func field(a: var array[1, Item]): var int {.used.} = first(a).count
 func fromView(a: openArray[Item]): var int {.used.} = a[0].count
+
+func fromCopy(a: var array[1, Item]): lent int {.used.} =
+  let copy = a
+  let v = toOpenArray(copy)
+  v[0].count
+
+func fromSecond(a, b: var array[1, Item]): lent int {.used.} =
+  let v = toOpenArray(b)
+  v[0].count

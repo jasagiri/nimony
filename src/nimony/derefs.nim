@@ -276,6 +276,30 @@ proc firstParamIsCallers(params: Cursor): bool =
   let t = asLocal(p).typ
   result = t.typeKind in {MutT, OutT, LentT} or firstParamPassedByRef(params)
 
+proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
+  ## Follow let-bound descriptors, never a copy of the array. Returning
+  ## an element borrows its storage, not the local descriptor itself.
+  if not receiver.isSymbol or not c.r.resultIsLent or not c.r.firstParamIsCallers:
+    return false
+  if systemInstanceName(getType(c.typeCache, fn)) != "[]": return false
+  var source = receiver
+  while source.isSymbol and source.symId != c.r.firstParam:
+    let local = c.typeCache.getLocalInfo(source.symId)
+    if local.kind != LetY or not isArrayView(local.typ) or cursorIsNil(local.val):
+      return false
+    source = local.val
+    while source.exprKind in CallKinds:
+      var arg = source.childCursor
+      let decl = getType(c.typeCache, arg)
+      if systemInstanceName(decl) notin ["toOpenArray", "toMutOpenArray"] or
+          not hasPragma(asRoutine(decl, SkipInclBody).pragmas, EstablishesBorrowP):
+        return false
+      skip arg
+      source = arg
+      while source.exprKind in {DotX, TupatX, ArratX, ParX, HaddrX, HderefX}:
+        source = source.childCursor
+  result = source.isSymbol and source.symId == c.r.firstParam
+
 proc validBorrowsFrom(c: var Context; n: Cursor): bool =
   # --------------------------------------------------------------------------
   # We need to borrow from a location that is derived from the proc's
@@ -326,6 +350,7 @@ proc validBorrowsFrom(c: var Context; n: Cursor): bool =
       let fn = n
       skip n # skip the `fn`
       if n.hasMore:
+        if indexesCallerView(c, fn, n): return true
         var fnType = skipProcTypeToParams(getType(c.typeCache, fn))
         assert fnType.isParamsTag
         let params = fnType

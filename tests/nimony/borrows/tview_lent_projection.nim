@@ -31,3 +31,14 @@ proc results() =
   assert fromView(a) == 4
 
 results()
+
+func viaView(a: var array[1, Item]): lent int =
+  let v = toOpenArray(a)
+  let w = toOpenArray(v, 0, 0)
+  w[^1].count
+
+proc checkAlias() =
+  var a = [Item(count: 7, data: @[])]
+  assert viaView(a) == 7
+
+checkAlias()
