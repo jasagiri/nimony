@@ -5608,6 +5608,20 @@ proc markTupleDestInit(c: var FirContext; n: Cursor) =
 
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
+  if n.exprKind == TupconstrX:
+    # All the right-hand borrows were captured before the first write.
+    # In particular (v, w) = (w, v) must see the original v and w.
+    var e = n.childCursor
+    skip e # tuple type
+    var index = 0'i64
+    while e.hasMore:
+      if canCarryBorrow(c, e):
+        var part = @carried
+        projectBorrows(part, 0, BorrowSlot(index: index))
+        storeBorrows(c, e, value, part, call)
+      inc index
+      skip e
+    return
   let root = locRootSym(c, n)
   if root != NoSymId and outlivesProc(c, root):
     checkBorrowOutlivesProc(c, value, carried)
