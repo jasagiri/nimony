@@ -2651,6 +2651,12 @@ pass-by-object-size that is used for all value parameters (by value or by
 reference depending on the object's size). The existing view-result
 exemptions for `sink`, `ptr`, `ref` and `varargs` first parameters are kept.
 
+An object, tuple or array that holds a view can also own storage, such as
+an array field. When a routine returns a view, `var T` or `lent T`, an
+ordinary value parameter of such a type in first position is passed by
+reference even if it is small. A view of its storage must refer to the
+caller's copy.
+
 
 ### View types
 
@@ -2822,6 +2828,36 @@ A first argument that is a `ptr`, `ref`, `pointer` or `cstring` is not
 borrowed: the view refers to what it points to, which the pointer variable
 does not own.
 
+Assigning a view to a field or a fixed array element replaces that part's
+borrow. A copy stored elsewhere keeps its own borrow. The `Reader` above
+can switch from one sequence to another.
+
+  ```nim
+  proc replace =
+    var a = @[1]
+    var b = @[2]
+    var r = reader(a)
+    r.data = toOpenArray(b)
+    a.add 3         # OK: r.data now borrows b
+    echo r.data[0]  # 2
+    b.add 4         # Error: b is borrowed
+  ```
+
+Slicing a view again keeps borrowing its underlying storage. When a
+branch can leave either of two views in a field, both sources remain
+protected. The same applies to an unknown array index. A `var` call can
+copy a view between fields of its argument. In that case overwriting
+just the original field may leave another copy alive. When the compiler
+cannot tell which fields carry a borrow, it can require the whole value
+to be replaced before releasing it.
+
+Passing a borrowed location to a `sink` parameter is an error when the
+callee may take ownership of its storage. This includes a call in a
+later argument that could consume the storage
+before the view is read. An ordinary assignment or constructor can
+still copy a value. The owner must keep its storage until the borrow
+ends, even when no later expression names the owner directly.
+
 ### `establishesBorrow` pragma
 
 A routine marked `establishesBorrow`:idx: declares that its result keeps aliasing
@@ -2893,6 +2929,12 @@ dangle:
                                   # from the first parameter
   ```
 
+A view received as a parameter, including one stored inside an object,
+also follows the first parameter rule when returned. A routine cannot
+save such a borrow in a global or another parameter's view field. Return
+the view and let the caller store it. A `sink` parameter owns the value
+it receives, so a view of its own storage cannot be returned.
+
 The same holds for scopes within a proc. Assigning a view rebinds what it
 borrows, so the check is against the scope the *source* lives in:
 
@@ -2920,6 +2962,12 @@ through a borrow copies it, so it leaves freely:
     for x in s: return x   # OK: 'x' is a copy, not a view
     return -1
   ```
+
+A `yield` of a view or a value holding one follows the same lifetime and
+first parameter rules as a return. An iterator can read any of its view
+arguments again when it resumes, even when it yields an integer. Their
+storage stays borrowed for the duration of the loop. A view saved from
+the loop keeps borrowing the storage it came from after the loop ends.
 
 ### Iterating through a `ref`
 
