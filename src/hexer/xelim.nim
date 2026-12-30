@@ -137,7 +137,17 @@ proc declareTemp(c: var Context; dest: var TokenBuf; n: Cursor): SymId =
     dest.addSymDef result, info
     dest.addDotToken() # export, pragmas
     dest.addDotToken()
-    copyTree dest, typ # type
+    if typ.typeKind in {ProcT, FuncT, MethodT, ConverterT}:
+      # A branch can name a routine directly. Its declaration is not
+      # the type of the temporary holding the selected proc value.
+      let r = asRoutine(typ)
+      copyIntoKind dest, ProctypeT, info:
+        dest.addDotToken() # nilability
+        dest.copyTree r.params
+        dest.copyTree r.retType
+        dest.copyTree r.pragmas
+    else:
+      copyTree dest, typ
     dest.addDotToken() # value
 
 proc declareTempBool(c: var Context; dest: var TokenBuf; info: NifLineInfo): SymId =

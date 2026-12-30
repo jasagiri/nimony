@@ -66,3 +66,18 @@ proc schedule() =
   assert calls == 8
 
 schedule()
+
+proc add(x: seq[int]) {.passive.} = calls += x[0]
+proc sub(x: seq[int]) {.passive.} = calls -= x[0]
+
+proc select(flag: bool) =
+  var c: Continuation
+  block:
+    let x = @[3]
+    c = delay((if flag: add else: sub)(x))
+  complete(c)
+
+select(true)
+assert calls == 11
+select(false)
+assert calls == 8
