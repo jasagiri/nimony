@@ -116,3 +116,21 @@ proc afterBlock =
   discard v.len
 
 afterBlock()
+
+proc risk(flag: bool) {.raises.} =
+  if flag: raise IOError
+
+proc afterRaise(flag: bool) =
+  var a = @[1]
+  var g: Task = noop
+  try:
+    var f = proc() {.closure.} = a.add 2
+    g = proc() {.closure.} = f()
+    risk(flag)
+    f = noop
+  except: discard
+  let v = toOpenArray(a)
+  g()
+  discard v.len
+
+afterRaise(true)

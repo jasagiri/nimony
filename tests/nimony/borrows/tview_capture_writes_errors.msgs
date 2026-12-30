@@ -10,3 +10,4 @@ tests/nimony/borrows/tview_capture_writes_errors.nim(81, 3) Error: 'a' is borrow
 tests/nimony/borrows/tview_capture_writes_errors.nim(90, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_capture_writes_errors.nim(102, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_capture_writes_errors.nim(115, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_capture_writes_errors.nim(133, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

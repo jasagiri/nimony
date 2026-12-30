@@ -90,3 +90,21 @@ proc saved =
   assert v.len == 1
 
 saved()
+
+proc risk(flag: bool) {.raises.} =
+  if flag: raise IOError
+
+proc ownData(flag: bool) =
+  var g: proc(): int {.closure.} = proc(): int {.closure.} = 0
+  try:
+    var data = @[1]
+    g = proc(): int {.closure.} =
+      data.add 2
+      result = data.len
+    risk(flag)
+  except: discard
+  assert g() == 2
+  assert g() == 3
+
+ownData(false)
+ownData(true)

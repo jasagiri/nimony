@@ -5746,11 +5746,19 @@ proc recordRaiseBorrow(c: var FirContext; b: BorrowInfo) =
   ## Only holders outside the protected scope survive into its handlers.
   if b.borrower in c.p.tries[^1].locals: return
   let root = locRootSym(c, b.loc)
-  if root in c.p.tries[^1].locals:
+  if root notin c.p.tries[^1].locals:
+    c.p.tries[^1].raised.incl b
+  elif b.onCall == CallsOnCall:
+    # Like a normal scope exit, the handler loses the local binding
+    # but can still invoke a closure that retained it.
+    var dying: seq[SymId] = @[]
+    for sym in c.p.tries[^1].locals: dying.add sym
+    var saved: seq[BorrowInfo] = @[]
+    saveCapturedCalls(c.p.flow.borrows, b, dying, saved)
+    for effect in saved: c.p.tries[^1].raised.incl effect
+  elif b.onCall == NoCallEffect:
     buildErr c, b.info, "borrow of " & borrowedName(c, root) &
       " escapes its scope; it does not live long enough"
-  else:
-    c.p.tries[^1].raised.incl b
 
 proc recordRaiseBorrows(c: var FirContext) =
   ## A raise may skip the assignment that would have ended a borrow.
