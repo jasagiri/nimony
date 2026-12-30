@@ -193,6 +193,7 @@ type
     initialSeqLengths: Table[SymId, int64]  # lengths of literal callback sequences
     seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
     branchDepth: int
+    callbackViewInits: Table[SymId, Cursor]  # var initializers are not stored in the type cache
     takenCallbacks: Table[int, seq[BorrowInfo]]  # call results before pop or move changes their source
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
@@ -5504,14 +5505,29 @@ proc seqCallbackSlot(c: var FirContext; key: Cursor): BorrowSlot =
     let pos = asSigned(index, err)
     if not err and pos >= 0: result.index = pos
 
+proc unchangedDescriptor(c: var FirContext; view: Cursor; allowVar: bool): Cursor =
+  ## Writing through a mutable view changes an element. Rebinding the
+  ## descriptor itself, or taking its address, invalidates its initializer.
+  result = default(Cursor)
+  let local = getLocalInfo(c.typeCache, view.symId)
+  if local.kind == VarY and allowVar:
+    if view.symId notin c.p.callbackViewInits or c.loopDepth > 0 or
+        view.symId in c.p.aliased or local.crossedProc > 0: return
+    for i in 0 ..< c.p.writes.len:
+      let w = c.p.writes[i]
+      if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == view.symId:
+        return
+    result = c.p.callbackViewInits.getOrQuit(view.symId)
+  elif local.kind == LetY and isArrayView(local.typ):
+    result = local.val
+
 proc callbacksInSlice(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]): bool =
   ## Resolve the two ends in the same index space as an individual read.
   ## A dynamic index cannot reach a callback outside the resulting range.
   var call = view
   while call.isSymbol:
-    let local = getLocalInfo(c.typeCache, call.symId)
-    if local.kind != LetY or cursorIsNil(local.val) or not isArrayView(local.typ): return false
-    call = local.val
+    call = unchangedDescriptor(c, call, true)
+    if cursorIsNil(call): return false
   if call.exprKind notin CallKinds: return false
   var key = call.childCursor
   if systemInstanceName(getType(c.typeCache, key)) notin ["toOpenArray", "toMutOpenArray"]:
@@ -7006,7 +7022,7 @@ proc ownsViewStorage(typ: Cursor): bool =
 proc fixedArrayElement(c: var FirContext; view, key: Cursor;
                        storage: var Cursor; offset: var int64; reading = false;
                        includeSeq = false; sliceBound = false): bool =
-  ## Walk constant indices back through immutable views. A slice names
+  ## Walk constant indices back through unchanged views. A slice names
   ## elements in its input's index space. A whole view starts at zero.
   var index = key
   var backwards = index.exprKind == DconvX and index.childCursor.isSymbol and
@@ -7019,9 +7035,9 @@ proc fixedArrayElement(c: var FirContext; view, key: Cursor;
   var a = view
   for depth in 0 ..< MaxViewSlots:
     if a.isSymbol:
-      let local = getLocalInfo(c.typeCache, a.symId)
-      if local.kind != LetY or cursorIsNil(local.val) or not isArrayView(local.typ): break
-      a = local.val
+      let init = unchangedDescriptor(c, a, includeSeq)
+      if cursorIsNil(init): break
+      a = init
     elif a.exprKind in CallKinds:
       var arg = a.childCursor
       let decl = getType(c.typeCache, arg)
@@ -8787,6 +8803,8 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if kind in {VarY, LetY} and (c.p.nested or c.p.closureWrites.len > 0):
     if isSeqContainer(localType):
       noteInitialSeqLength(c, name, initStart)
+    elif kind == VarY and isArrayView(localType) and not initStart.isDotToken:
+      c.p.callbackViewInits[name] = initStart
     var paths: seq[BorrowInfo] = @[]
     closureBindings(c, initStart, paths)
     if kind == LetY:

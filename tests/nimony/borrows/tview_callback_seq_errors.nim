@@ -237,3 +237,17 @@ proc throughIndex(i: int) =
   discard view.len
 
 throughIndex(1)
+
+proc descriptor() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop, grow]
+  var u = toMutOpenArray(tasks)
+  let view = toOpenArray(data)
+  u[0] = grow
+  u[1] = nop
+  u[0]()
+  discard view.len
+
+descriptor()
