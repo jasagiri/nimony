@@ -40,3 +40,16 @@ proc escape(): openArray[int] =
 
 mutate()
 discard escape()
+
+proc savedView =
+  var a = @[1]
+  var r = wrap(a)
+  var saved: openArray[int] = []
+  for v in views(r.data):
+    saved = v
+    r.data = []  # the loop still needs the descriptor
+  r.data = []    # now only the underlying storage is borrowed
+  a.add 2
+  discard saved.len
+
+savedView()

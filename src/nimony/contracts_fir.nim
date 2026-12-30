@@ -947,7 +947,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
   let s = extractSymId(value)
   if s != NoSymId:
     for b in c.p.flow.borrows:
-      if b.borrower == s:
+      if b.borrower == s and not b.loopOnly:
         dest.add b
     if s in c.p.inlineVars:
       let init = c.p.inlineVars.getOrQuit(s)
@@ -6915,8 +6915,12 @@ proc borrowIteration(c: var FirContext; name: SymId; firstArg: Cursor) =
   if borrowMode(c, firstArg) == HasAddr: return
   var sources = @[BorrowInfo(loc: firstArg)]
   let arg = if firstArg.exprKind == HaddrX: firstArg.childCursor else: firstArg
-  if isViewType(skipModifier(getType(c.typeCache, arg))):
+  let typ = skipModifier(getType(c.typeCache, arg))
+  if isViewType(typ):
     borrowsCarriedBy(c, arg, sources)
+    # The iterator may reread the descriptor, but a copy of the yielded
+    # view depends only on the storage the descriptor points to.
+    sources[0].loopOnly = sources.len > 1 and isArrayView(typ)
   for b in sources:
     let mode = borrowMode(c, b.loc)
     if mode != HasAddr and throughPointer(c, b.loc, {RefT}):
@@ -6926,7 +6930,8 @@ proc borrowIteration(c: var FirContext; name: SymId; firstArg: Cursor) =
         "loop; iterate by index, or over `uncheckedBorrow(...)` to take that risk"
       break
     elif mode.isTracked:
-      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: b.loc, info: firstArg.info)
+      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: b.loc, info: firstArg.info,
+                                      loopOnly: b.loopOnly)
 
 proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
                     binders: var seq[SymId]) =

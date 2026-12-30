@@ -31,3 +31,21 @@ proc consume =
   assert first(a)[1] == 2
 
 consume()
+
+func throughLocal(a: openArray[int]): openArray[int] =
+  let local = toOpenArray(a, 0, 0)
+  for v in views(local): return v
+  result = []
+
+proc savedView =
+  var a = @[1, 2]
+  var b = @[3]
+  var r = wrap(a)
+  var saved: openArray[int] = []
+  for v in views(r.data): saved = v
+  r = wrap(b)
+  assert saved[0] == 1
+  assert r.data[0] == 3
+  assert throughLocal(a).len == 1
+
+savedView()

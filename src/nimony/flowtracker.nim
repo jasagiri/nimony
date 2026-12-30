@@ -137,6 +137,7 @@ type
 
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
+    loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
     slots*: seq[BorrowSlot]  ## within borrower, innermost first
     loc*: Cursor       ## the borrowed location, as the lowered module writes
                        ## it; `contracts_fir` reads root, fields and indices
@@ -149,14 +150,14 @@ type
 
   Borrows* = object
     ## Journaled set of the borrows that may be active. Two entries are the
-    ## same borrow when they agree on holder, slots and borrowed location.
+    ## same borrow when they agree on holder, duration, slots and location.
     s: seq[BorrowInfo]
     journal: seq[BorrowJEntry]
     journaling: bool
 
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
-    a.slots == b.slots
+    a.loopOnly == b.loopOnly and a.slots == b.slots
 
 func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
   result = -1

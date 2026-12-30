@@ -5,3 +5,5 @@ tests/nimony/borrows/tview_iteration_errors.nim(22, 24) Error: cannot iterate ov
 tests/nimony/borrows/tview_iteration_errors.nim(33, 22) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_iteration_errors.nim(34, 24) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_iteration_errors.nim(38, 32) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_iteration_errors.nim(50, 6) Error: 'r' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_iteration_errors.nim(52, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
