@@ -132,3 +132,14 @@ proc converted =
   assert z[0] == 3
 
 converted()
+
+proc checkAlias(v: openArray[int]; item: sink Alias) =
+  var copy = item
+  Box(copy).data[0] = 2
+  assert v[0] == 1
+
+proc convertedArgument =
+  var a = @[1]
+  checkAlias(a, Alias(Box(data: a)))
+
+convertedArgument()

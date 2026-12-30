@@ -5187,7 +5187,8 @@ proc cursorTarget(c: var FirContext; dest: Cursor): bool =
 
 const OwnerConstructors = {OconstrX, NewobjX, NewrefX, AconstrX, TupconstrX}
 
-proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Cursor)) =
+proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Cursor);
+                           constructorOnly = false) =
   ## The last direct read of a sequence need not be the last read of its
   ## elements. Moving it into a new owner would let that owner invalidate
   ## a live view. Make this particular copy explicit for the duplifier.
@@ -5213,7 +5214,7 @@ proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Curs
         preserveBorrowedOwner(c, e)
       skip e
     return
-  if not base.isSymbol: return
+  if constructorOnly or not base.isSymbol: return
   let local = getLocalInfo(c.typeCache, base.symId)
   if local.kind notin {LetY, VarY} and
       not (isParamLike(local.kind) and local.typ.typeKind == SinkT): return
@@ -5405,7 +5406,9 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       # The callee may free what it is given, like an assignment to `n` would,
       # under a borrow or a `lent` temp not read yet or passed on before.
       checkMovedOut c, n, "passed to a 'sink' parameter", heldTemps & c.p.lentTemps, true
-    if n.exprKind in OwnerConstructors: preserveBorrowedOwner(c, n)
+    # An ordinary argument need not own its value. A constructor in
+    # it does own its fields, even under a conversion or selection.
+    if n.isTagLit: preserveBorrowedOwner(c, n, constructorOnly = true)
     checkNilMatch c, n, param.typ
     # Binding an argument to a `range[lo..hi]` parameter is the same narrowing
     # as an assignment to one; the callee is proven from the declared type, so
