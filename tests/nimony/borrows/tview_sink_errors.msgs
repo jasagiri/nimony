@@ -1,0 +1,2 @@
+tests/nimony/borrows/tview_sink_errors.nim(4, 62) Error: borrow of 'v' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_sink_errors.nim(5, 55) Error: borrow of 'h' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]

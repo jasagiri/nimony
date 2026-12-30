@@ -449,7 +449,7 @@ proc canCarryBorrow(c: var FirContext; n: Cursor): bool =
   ## different — in both the borrow ends at the load, so the type is what
   ## decides, not the path.
   let t = getType(c.typeCache, n)
-  result = t.typeKind in {MutT, LentT, OutT} or isViewType(t)
+  result = t.typeKind in {MutT, LentT, OutT} or isViewType(skipModifier(t))
 
 proc isFreshCall(c: var FirContext; n: Cursor): bool =
   ## A call whose result is a new value owned by the caller: not `var`/`lent`,
@@ -886,13 +886,13 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     elif isParamLike(getLocalInfo(c.typeCache, s).kind):
       # An incoming view has no local initializer. Even a copy of the first
       # parameter can be sliced and returned, or escape into shared storage.
-      if isViewType(getType(c.typeCache, value)):
+      if isViewType(skipModifier(getType(c.typeCache, value))):
         dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
     let first = dest.len
     var arg = value.childCursor
     skip arg # fn
-    if arg.hasMore and (isArrayView(getType(c.typeCache, arg)) or
+    if arg.hasMore and (isArrayView(skipModifier(getType(c.typeCache, arg))) or
         locRoot(c, arg, true).exprKind in {OconstrX, TupconstrX, AconstrX}):
       # Re-slicing a descriptor keeps its backing storage. An anonymous
       # holder like `get(Reader(data: toOpenArray(s)))` has no variable
