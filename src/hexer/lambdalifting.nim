@@ -821,7 +821,7 @@ proc refuseBorrowingIterValue(iterSym: SymId; info: NifLineInfo) =
     params = sub(params)
     while params.hasMore:
       let p = takeLocal(params, SkipFinalParRi)
-      if p.typ.typeKind in {MutT, OutT, VarargsT} or isViewType(p.typ.skipModifier):
+      if borrowsFrameParam(p.typ):
         refuse info, "an iterator value can outlive the `for` loop that calls it, so its parameter `" &
           asNimCode(p.name.symId) & ": " & typeToString(p.typ) &
           "` would alias a location that is already gone. Take it by value, or loop over the iterator directly"

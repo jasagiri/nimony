@@ -4564,7 +4564,7 @@ proc escapingDelayParam(fnType: TypeCursor): Local =
                        # raw `inc` would read past an empty (params)
   while params.hasMore:
     let p = asLocal(params)
-    if p.typ.typeKind in {MutT, OutT, LentT, VarargsT} or carriesViews(skipModifier(p.typ)):
+    if borrowsFrameParam(p.typ):
       return p
     skip params
 
