@@ -418,10 +418,7 @@ proc isViewType*(n: Cursor): bool =
       else:
         break
 
-proc isMutOpenArray*(n: Cursor): bool =
-  ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable
-  ## storage: what it views can be written no matter what holds it, like the
-  ## target of a `ptr`.
+proc isArrayView(n: Cursor; head: SymId): bool =
   result = false
   var counter = 20
   var n = n
@@ -430,7 +427,7 @@ proc isMutOpenArray*(n: Cursor): bool =
     if n.typeKind == InvokeT:
       n = n.childCursor
     if not n.isSymbol: break
-    if n.symId == pool.symId(MutOpenArrayHeadName):
+    if n.symId == head:
       result = true
     else:
       let res = tryLoadSym(n.symId)
@@ -440,6 +437,15 @@ proc isMutOpenArray*(n: Cursor): bool =
         n = decl.typevars.childCursor # the head of an instance
       else:
         n = decl.body # an alias, if a symbol
+
+proc isMutOpenArray*(n: Cursor): bool =
+  ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable
+  ## storage: what it views can be written no matter what holds it, like the
+  ## target of a `ptr`.
+  result = isArrayView(n, pool.symId(MutOpenArrayHeadName))
+
+proc isReadOnlyOpenArray*(n: Cursor): bool =
+  result = isArrayView(n, pool.symId(OpenArrayHeadName))
 
 proc varIsTheView*(n: Cursor): bool =
   ## Is `n` a `.view` type (or an alias of one), like `openArray[T]`? A `var`

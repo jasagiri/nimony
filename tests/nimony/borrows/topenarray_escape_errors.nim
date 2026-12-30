@@ -44,7 +44,7 @@ proc escapeViaOutParam(o: out openArray[int]) =
 var sink: openArray[int]
 escapeViaOutParam(sink)
 
-# 6. Escape of a reborrow: the slice is no longer-lived than the view it slices.
+# 6. A slice of a view still borrows the original storage.
 proc escapeViaSlice: openArray[int] =
   var a = [1, 2, 3, 4]
   let whole = toOpenArray(a)
@@ -112,3 +112,15 @@ proc copyOfSecond(a, b: openArray[int]): openArray[int] =
 
 discard second([1], [2])
 discard copyOfSecond([1], [2])
+
+# Rebinding the descriptor does not release a slice's borrow of its source.
+proc keepOriginal =
+  var a = @[1, 2]
+  var b = @[3]
+  var v = toOpenArray(a)
+  let part = v.toOpenArray(1, 1)
+  v = toOpenArray(b)
+  a.add 4
+  discard part[0]
+
+keepOriginal()

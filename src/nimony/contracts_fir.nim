@@ -825,12 +825,26 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     if s in c.p.inlineVars:
       let init = c.p.inlineVars.getOrQuit(s)
       borrowsCarriedBy(c, init, dest)
-    elif s in c.p.laterParams and isViewType(getType(c.typeCache, value)):
-      # An incoming view has no local initializer. Keep its origin across
-      # copies so checkResultBorrow can enforce the first-parameter rule.
-      dest.add BorrowInfo(loc: value, info: value.info)
+    elif isParamLike(getLocalInfo(c.typeCache, s).kind):
+      # An incoming view has no local initializer. A copy of the first
+      # openArray parameter can itself be sliced and returned.
+      let t = getType(c.typeCache, value)
+      if isReadOnlyOpenArray(t) or (s in c.p.laterParams and isViewType(t)):
+        dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
-    dest.add BorrowInfo(loc: value, info: value.info)
+    let first = dest.len
+    var arg = value.childCursor
+    skip arg # fn
+    if arg.hasMore and isReadOnlyOpenArray(getType(c.typeCache, arg)):
+      # A read-only openArray is a descriptor passed by value. A slice of
+      # it still points at the original storage even if the descriptor is
+      # rebound or goes out of scope. Keep all possible origins at a join.
+      borrowsCarriedBy(c, arg, dest)
+      for i in first ..< dest.len:
+        dest[i].info = value.info
+        dest[i].slots.setLen 0 # the result need not have the argument's shape
+    if dest.len == first:
+      dest.add BorrowInfo(loc: value, info: value.info)
   elif value.isTagLit:
     # a borrow a part of the value carries is reported at the whole value,
     # like any other
@@ -6936,7 +6950,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     elif mode == NotBorrowable:
       buildErr c, n.info, "cannot borrow from '" & asNimCode(inner) &
         "': path is not borrowable; use 'addr' to override or a temporary move"
-  elif not isInline and derivesView(c, n):
+  elif not isInline and (canCarryBorrow(c, n) or establishesBorrow(c, n)):
     # `let v = toOpenArray(s)`: `v` keeps aliasing `s` until `v` is killed, so
     # `s` must not be mutated in between. Unlike the `(haddr X)` case a path we
     # cannot follow is not an error here — the argument may legitimately be a
@@ -6948,10 +6962,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     # alive far past the statement that needed it. Their aliasing is covered
     # precisely, and only for the duration of the call, by the inline-var
     # look-through in `locInner`.
-    call.borrower = name
-    if borrowMode(c, n).isTracked:
-      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: n, info: n.info)
-  elif not isInline and canCarryBorrow(c, n):
+    if derivesView(c, n): call.borrower = name
     # `let a = b` for a view `b`: `a` aliases whatever `b` does, so it takes over
     # `b`'s borrow. Otherwise `b = toOpenArray(r)` would release the only borrow
     # on `b`'s old source while `a` still points into it. A constructor or a
