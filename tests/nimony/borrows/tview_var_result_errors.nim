@@ -21,3 +21,14 @@ proc saved =
 
 local()
 saved()
+
+proc first[T](values: var array[1, T]): var T = values[0]
+
+proc temporary =
+  var a = @[1]
+  var x: array[1, openArray[int]] = [[]]
+  first(x) = toOpenArray(a)
+  let v = toMutOpenArray(x)
+  (v[0]) = toOpenArray(a)  # calls [], unlike v[0] = ... which calls []=
+
+temporary()

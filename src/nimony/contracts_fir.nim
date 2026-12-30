@@ -6094,6 +6094,15 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
         for slot in slots: b.slots.add slot
         c.p.flow.borrows.incl b
 
+proc isReturnedView(c: var FirContext; dest: Cursor): bool =
+  ## Unlike an ordinary var result, a var view is itself a descriptor.
+  ## Replacing the inline temp would leave the caller's value unchanged.
+  if not dest.isSymbol or dest.symId notin c.p.inlineVars: return false
+  let init = c.p.inlineVars.getOrQuit(dest.symId)
+  if init.exprKind notin CallKinds: return false
+  let t = getType(c.typeCache, init)
+  result = t.typeKind == MutT and varIsTheView(t.childCursor)
+
 proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor;
                               carried: openArray[BorrowInfo]) =
   if dest.exprKind == TupconstrX:
@@ -6102,6 +6111,8 @@ proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor;
     while e.hasMore:
       checkStoreBorrowConflict(c, e, carried)
       skip e
+  elif isReturnedView(c, dest):
+    buildErr c, dest.info, "cannot replace a view returned by a call"
   elif borrowMode(c, dest).isTracked:
     # A store can destroy the very storage the RHS just borrowed, e.g.
     # (s, view) = (other, toOpenArray(s)). Rebinding a view descriptor
