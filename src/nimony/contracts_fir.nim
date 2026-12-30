@@ -896,15 +896,28 @@ proc borrowedName(c: var FirContext; root: SymId): string =
   else: "'" & asNimCode(root) & "'"
 
 proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
-                            carried: openArray[BorrowInfo]) =
+                            carried: openArray[BorrowInfo]; target = NoSymId) =
   ## A borrow must not outlive what it borrows from. `g = toOpenArray(a)` for a
   ## local `a` leaves `g` pointing into a dead frame, which no amount of
   ## mutation checking downstream can catch — by then the owner is gone.
   for b in carried:
     let root = locRootSym(c, b.loc)
-    if borrowMode(c, b.loc) == IsBorrowable and diesWithProc(c, root):
+    if borrowMode(c, b.loc) != IsBorrowable: continue
+    if diesWithProc(c, root):
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; it does not live long enough"
+      break
+    # Only a returned view communicates a borrow to the caller. Storing a
+    # parameter's view in a global or through another parameter loses that
+    # connection. Copying a view within its holder (or by a type-bound
+    # copy/sink hook, whose caller tracks the transfer) adds no new source.
+    if target != NoSymId and target != c.p.resultSym and
+        isParamLike(localInfoOf(c, root).kind):
+      if b.loc.exprKind notin CallKinds and
+          (target == root or (c.p.inHook and isParamLike(localInfoOf(c, target).kind))):
+        continue
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc; a parameter borrow can only escape via the result"
       break
 
 proc checkResultBorrow(c: var FirContext; value: Cursor;
@@ -5628,7 +5641,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
     return
   let root = locRootSym(c, n)
   if root != NoSymId and outlivesProc(c, root):
-    checkBorrowOutlivesProc(c, value, carried)
+    checkBorrowOutlivesProc(c, value, carried, root)
     if root == c.p.resultSym: checkResultBorrow(c, value, carried)
 
   # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
