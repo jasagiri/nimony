@@ -45,3 +45,8 @@ func otherSlice(a, b: openArray[Item]): lent int {.used.} =
 proc otherWritable(a, b: MutOpenArray[Item]): var int {.used.} =
   let u = b
   return u[0].count
+
+func fromStringCopy(s: string): lent char {.used.} =
+  let copy = s
+  let u = toOpenArray(copy)
+  u[0]

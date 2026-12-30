@@ -69,3 +69,14 @@ proc byDescriptor() =
   assert fromSlice(a) == 7
 
 byDescriptor()
+
+func firstChar(s: string): lent char =
+  let v = toOpenArray(s)
+  v[0]
+
+func lastChar(s: string): lent char =
+  let v = toOpenArray(s, 0, 1)
+  v[^1]
+
+assert firstChar("ab") == 'a'
+assert lastChar("cd") == 'd'

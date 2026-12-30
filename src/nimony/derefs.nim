@@ -300,7 +300,11 @@ proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
     while source.exprKind in CallKinds:
       var arg = source.childCursor
       let decl = getType(c.typeCache, arg)
-      if systemInstanceName(decl) notin ["toOpenArray", "toMutOpenArray"] or
+      # The system converter from string is not a generic instance.
+      let direct = arg.isSymbol and pool.symModule(arg.symId) == SystemModuleSuffix and
+        pool.symBasename(arg.symId) == "toOpenArray"
+      if not isRoutine(decl.symKind) or
+          (not direct and systemInstanceName(decl) notin ["toOpenArray", "toMutOpenArray"]) or
           not hasPragma(asRoutine(decl, SkipInclBody).pragmas, EstablishesBorrowP):
         return false
       skip arg
