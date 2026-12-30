@@ -270,3 +270,17 @@ proc choose(flag: bool) =
   assert view.len == 1
 
 choose(false)
+
+proc rebindSlice(i: int) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[grow, nop, nop]
+  var u = toMutOpenArray(tasks, 0, 1)
+  u = toMutOpenArray(tasks, 1, 2)
+  let view = toOpenArray(data)
+  u[i]()
+  u[1]()
+  assert view.len == 1
+
+rebindSlice(1)

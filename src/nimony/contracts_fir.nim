@@ -192,6 +192,7 @@ type
     closureDecls: Table[SymId, Cursor]  # lowered declarations of the corresponding nested routines
     initialSeqLengths: Table[SymId, int64]  # lengths of literal callback sequences
     seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
+    callbackViews: Table[int, Cursor]  # unconditional slice assignments by write index
     branchDepth: int
     callbackViewInits: Table[SymId, Cursor]  # var initializers are not stored in the type cache
     takenCallbacks: Table[int, seq[BorrowInfo]]  # call results before pop or move changes their source
@@ -5559,12 +5560,25 @@ proc callbacksInSlice(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]
   dest.setLen keep
   result = true
 
+proc currentCallbackView(c: var FirContext; view: Cursor): Cursor =
+  ## Only the descriptor being read now can use the latest assignment.
+  ## A let that copied it earlier still refers to the previous storage.
+  result = view
+  if not view.isSymbol or c.p.callbackViews.len == 0 or c.loopDepth > 0 or
+      view.symId in c.p.aliased or getLocalInfo(c.typeCache, view.symId).crossedProc > 0:
+    return
+  for i in countdown(c.p.writes.high, 0):
+    let w = c.p.writes[i]
+    if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == view.symId:
+      if i in c.p.callbackViews: result = c.p.callbackViews.getOrQuit(i)
+      break
+
 proc callbacksInStorage(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]): bool =
   ## A view can outlive an element overwrite. An unknown index can read
   ## any current element of any of its possible backing containers.
   result = false
   if not isArrayView(skipModifier(getType(c.typeCache, view))): return false
-  if callbacksInSlice(c, view, dest): return true
+  if callbacksInSlice(c, currentCallbackView(c, view), dest): return true
   for b in borrowsCarriedBy(c, view):
     if not borrowMode(c, b.loc).isTracked: continue
     let source = nextSelector(c, b.loc, true)
@@ -5579,7 +5593,7 @@ proc indexedCallbacks(c: var FirContext; arg, key: Cursor; dest: var seq[BorrowI
   var storage = default(Cursor)
   var offset = -1'i64
   let first = dest.len
-  if fixedArrayElement(c, arg, key, storage, offset, reading = true, includeSeq = true):
+  if fixedArrayElement(c, currentCallbackView(c, arg), key, storage, offset, reading = true, includeSeq = true):
     closureBindings(c, storage, dest)
   else:
     # A backwards index with an unknown length must not be interpreted
@@ -6636,7 +6650,7 @@ proc bindCallbackElement(c: var FirContext; view, key: Cursor;
   ## container, even if the descriptor is about to leave scope.
   var storage = default(Cursor)
   var offset = -1'i64
-  if fixedArrayElement(c, view, key, storage, offset, includeSeq = true):
+  if fixedArrayElement(c, currentCallbackView(c, view), key, storage, offset, includeSeq = true):
     var slots = @fields
     slots.add BorrowSlot(index: offset)
     let holder = borrowHolder(c, storage, slots)
@@ -7376,6 +7390,10 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   checkStoreBorrowConflict(c, n, carried)
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
+  if (c.p.nested or c.p.closureWrites.len > 0) and c.p.branchDepth == 0 and
+      c.p.tr.live and n.isSymbol and valueStart.exprKind in CallKinds and
+      systemInstanceName(getType(c.typeCache, valueStart.childCursor)) in ["toOpenArray", "toMutOpenArray"]:
+    c.p.callbackViews[c.p.writes.len] = valueStart
   c.p.writes.add (n, DirectWrite)
   # Read callback fields too before rebinding any part of a holder:
   # the RHS can be a copy of one of its other fields.
