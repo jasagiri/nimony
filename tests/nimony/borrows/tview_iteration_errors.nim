@@ -53,3 +53,21 @@ proc savedView =
   discard saved.len
 
 savedView()
+
+iterator both(x, y: openArray[int]): int =
+  yield x[0]
+  yield y[0]
+
+iterator head(x, y: openArray[int]): openArray[int] =
+  yield x
+  discard y[0]
+
+proc resumed =
+  var a = @[1]
+  var b = @[2]
+  for i in both(a, b):
+    a.add i
+    b.add i
+  for v in head(a, b): b.add v.len
+
+resumed()

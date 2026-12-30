@@ -49,3 +49,23 @@ proc savedView =
   assert throughLocal(a).len == 1
 
 savedView()
+
+iterator both(x, y: openArray[int]): int =
+  yield x[0]
+  yield y[0]
+
+iterator head(x, y: openArray[int]): openArray[int] =
+  if y.len > 0: yield x
+
+proc resumed =
+  var a = @[1]
+  var b = @[2]
+  var c: seq[int] = @[]
+  for i in both(a, b): c.add i
+  var saved: openArray[int] = []
+  for v in head(a, b): saved = v
+  b.add 3  # saved borrows only a
+  assert c.len == b.len
+  assert saved[0] == 1
+
+resumed()

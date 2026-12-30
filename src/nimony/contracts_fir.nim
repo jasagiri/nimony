@@ -6909,14 +6909,16 @@ proc forIterFirstArg(c: var FirContext; iter: Cursor): Cursor =
     skip r # the callee
     if r.hasMore: result = r
 
-proc borrowIteration(c: var FirContext; name: SymId; firstArg: Cursor) =
+proc borrowIteration(c: var FirContext; name: SymId; argument: Cursor;
+                     loopOnly: bool) =
   ## In `for x in wrap(a).data`, the field of the temporary is only
   ## the descriptor. The loop reads a's storage on every iteration.
-  if borrowMode(c, firstArg) == HasAddr: return
-  var sources = @[BorrowInfo(loc: firstArg)]
-  let arg = if firstArg.exprKind == HaddrX: firstArg.childCursor else: firstArg
+  let arg = if argument.exprKind == HaddrX: argument.childCursor else: argument
   let typ = skipModifier(getType(c.typeCache, arg))
-  if isViewType(typ):
+  let view = isViewType(typ)
+  if (loopOnly and not view) or borrowMode(c, argument) == HasAddr: return
+  var sources = @[BorrowInfo(loc: argument)]
+  if view:
     borrowsCarriedBy(c, arg, sources)
     # The iterator may reread the descriptor, but a copy of the yielded
     # view depends only on the storage the descriptor points to.
@@ -6925,24 +6927,22 @@ proc borrowIteration(c: var FirContext; name: SymId; firstArg: Cursor) =
     let mode = borrowMode(c, b.loc)
     if mode != HasAddr and throughPointer(c, b.loc, {RefT}):
       # A second alias of the ref could invalidate the loop's storage.
-      buildErr c, firstArg.info, "cannot iterate over a location reached " &
+      buildErr c, argument.info, "cannot iterate over a location reached " &
         "through a `ref`: an alias of the `ref` could mutate it during the " &
         "loop; iterate by index, or over `uncheckedBorrow(...)` to take that risk"
       break
     elif mode.isTracked:
-      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: b.loc, info: firstArg.info,
-                                      loopOnly: b.loopOnly)
+      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: b.loc, info: argument.info,
+                                      loopOnly: loopOnly or b.loopOnly)
 
-proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
-                    binders: var seq[SymId]) =
+proc declareForVars(c: var FirContext; vars: Cursor; binders: var seq[SymId]) =
   ## Nothing in the Final IR assigns a `for`'s loop variables (the iterator is
-  ## inlined later), so they are declared and initialized here. A `var T`,
-  ## `lent T` or view binder borrows from the iterator's first argument.
+  ## inlined later), so they are declared and initialized here.
   var vars = vars
   if vars.substructureKind in {UnpackflatU, UnpacktupU}:
     vars = sub(vars) # peek only, never left
     while vars.hasMore:
-      declareForVars c, vars, firstArg, binders
+      declareForVars c, vars, binders
       skip vars
   elif isLocal(vars.symKind):
     let local = asLocal(vars)
@@ -6952,9 +6952,24 @@ proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
     markInit c, name
     c.forBinders.incl name
     binders.add name
-    if not cursorIsNil(firstArg) and
-        (local.typ.typeKind in {MutT, LentT} or isViewType(local.typ)):
-      borrowIteration(c, name, firstArg)
+
+proc borrowIterArgs(c: var FirContext; firstArg: Cursor; binders: openArray[SymId]) =
+  if cursorIsNil(firstArg) or binders.len == 0: return
+  # A `var T`, `lent T` or view binder borrows the first argument.
+  var bound = false
+  for name in binders:
+    let typ = getLocalInfo(c.typeCache, name).typ
+    if typ.typeKind in {MutT, LentT} or isViewType(typ):
+      borrowIteration(c, name, firstArg, false)
+      bound = true
+  # Even an iterator yielding plain values can read any of its view
+  # arguments again after the loop body runs. These borrows end with
+  # the loop and are never carried by a copy of the yielded value.
+  var arg = firstArg
+  if bound: skip arg
+  while arg.hasMore:
+    borrowIteration(c, binders[0], arg, true)
+    skip arg
 
 proc traverseFor(c: var FirContext; n: var Cursor) =
   ## `(for iterCall vars body)`. The iterator's `.ensures` about the loop
@@ -6973,7 +6988,8 @@ proc traverseFor(c: var FirContext; n: var Cursor) =
       isBarrierCall(c.typeCache, iter, c.p.aliasInits, iterNamed)
     traverseExpr c, n, call
     var binders: seq[SymId] = @[]
-    declareForVars c, n, firstArg, binders
+    declareForVars c, n, binders
+    borrowIterArgs c, firstArg, binders
     skip n # the loop variables
     let liveBefore = c.p.tr.live
     analyseLoopBody c, n, iterBarrier, iterNamed
