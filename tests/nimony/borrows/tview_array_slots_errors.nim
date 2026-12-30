@@ -57,3 +57,18 @@ proc subview() =
   discard items
 
 subview()
+
+proc selected() =
+  var a = @[1]
+  var b = @[2]
+  let empty = Window(data: [])
+  var items = [Window(data: toOpenArray(a)), Window(data: toOpenArray(b))]
+  var saved: openArray[int] = []
+  block:
+    let v = toOpenArray(items)
+    saved = v[1].data
+  items = [empty, empty]
+  b.add 3
+  discard saved.len
+
+selected()

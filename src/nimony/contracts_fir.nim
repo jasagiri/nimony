@@ -1002,6 +1002,8 @@ iterator constructorItems(value: Cursor): tuple[val: Cursor, slot: BorrowSlot] {
     inc index
     skip n
 
+proc readArrayElement(c: var FirContext; n: Cursor; dest: var seq[BorrowInfo]): bool
+
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
   ## The borrows `value` carries: the ones already held by the symbol
@@ -1036,6 +1038,9 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         # where the actual owners of both arguments are known.
         if not (isParamLike(local.kind) and isSystemSwap(c.p.currentProcStart)):
           dest.add BorrowInfo(loc: value, info: value.info)
+  elif value.exprKind in CallKinds + {DotX, TupatX, ArratX} and
+      readArrayElement(c, value, dest):
+    discard
   elif derivesView(c, value):
     let first = dest.len
     var arg = value.childCursor
@@ -6462,7 +6467,7 @@ proc ownsViewStorage(typ: Cursor): bool =
   (isViewType(typ) and not varIsTheView(typ)) or isSeqOfViews(typ)
 
 proc fixedArrayElement(c: var FirContext; view, key: Cursor;
-                       storage: var Cursor; offset: var int64): bool =
+                       storage: var Cursor; offset: var int64; reading = false): bool =
   ## Walk constant indices back through immutable views. A slice names
   ## elements in its input's index space. A whole view starts at zero.
   var index = key
@@ -6477,11 +6482,13 @@ proc fixedArrayElement(c: var FirContext; view, key: Cursor;
   for depth in 0 ..< MaxViewSlots:
     if a.isSymbol:
       let local = getLocalInfo(c.typeCache, a.symId)
-      if local.kind != LetY or cursorIsNil(local.val): break
+      if local.kind != LetY or cursorIsNil(local.val) or not isArrayView(local.typ): break
       a = local.val
     elif a.exprKind in CallKinds:
       var arg = a.childCursor
-      if not systemInstance(getType(c.typeCache, arg), "toMutOpenArray"): return false
+      let decl = getType(c.typeCache, arg)
+      if not systemInstance(decl, "toMutOpenArray") and
+          not (reading and systemInstance(decl, "toOpenArray")): return false
       skip arg
       a = arg
       skip arg
@@ -6538,12 +6545,12 @@ proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[Borr
   c.p.writes.add (storage, ElementStore)
   result = true
 
-proc storeIndexedField(c: var FirContext; n: Cursor; carried: openArray[BorrowInfo]): bool =
-  ## `v[i].field` first obtains a var result, often in a hidden temp.
+proc indexedLocation(c: var FirContext; n: Cursor; view, key: var Cursor;
+                     slots: var seq[BorrowSlot]; writing: bool): bool =
+  ## `v[i].field` first obtains an element, often in a hidden temp.
   ## Preserve the path below that element, but only for the system indexer.
   var d = n
-  var slots: seq[BorrowSlot] = @[]
-  while true:
+  for depth in 0 ..< MaxViewSlots:
     if d.exprKind in {DotX, TupatX, ArratX}:
       slots.add borrowSlot(c, d)
       d = d.childCursor
@@ -6552,15 +6559,46 @@ proc storeIndexedField(c: var FirContext; n: Cursor; carried: openArray[BorrowIn
     elif d.isSymbol and d.symId in c.p.inlineVars:
       d = c.p.inlineVars.getOrQuit(d.symId)
     else: break
-  if d.exprKind notin CallKinds or getType(c.typeCache, d).typeKind != MutT: return false
+  if d.exprKind notin CallKinds: return false
+  if writing and getType(c.typeCache, d).typeKind != MutT: return false
   var arg = d.childCursor
   if not systemInstance(getType(c.typeCache, arg), "[]"): return false
   skip arg
   if not arg.hasMore: return false
-  let view = arg
+  view = arg
   skip arg
   if not arg.hasMore: return false
-  result = storeArrayElement(c, view, arg, slots, carried)
+  key = arg
+  result = true
+
+proc storeIndexedField(c: var FirContext; n: Cursor; carried: openArray[BorrowInfo]): bool =
+  var view, key = default(Cursor)
+  var slots: seq[BorrowSlot] = @[]
+  if not indexedLocation(c, n, view, key, slots, writing = true): return false
+  result = storeArrayElement(c, view, key, slots, carried)
+
+proc readArrayElement(c: var FirContext; n: Cursor; dest: var seq[BorrowInfo]): bool =
+  ## Copying a descriptor out of a local array must keep the owner of
+  ## that descriptor alive. The array slot itself can be overwritten.
+  var view, key, storage = default(Cursor)
+  var slots: seq[BorrowSlot] = @[]
+  if not indexedLocation(c, n, view, key, slots, writing = false): return false
+  let typ = skipModifier(getType(c.typeCache, n))
+  if not isArrayView(typ) and not isSeqOfViews(typ): return false
+  var offset = 0'i64
+  if not fixedArrayElement(c, view, key, storage, offset, reading = true): return false
+  slots.add BorrowSlot(index: offset)
+  let holder = borrowHolder(c, storage, slots)
+  if holder == NoSymId or outlivesProc(c, holder) or
+      getLocalInfo(c.typeCache, holder).kind notin {LetY, VarY}: return false
+  let first = dest.len
+  for b in c.p.flow.borrows.held:
+    if b.borrower == holder and not b.loopOnly: dest.add b
+  if dest.len == first: return false
+  for i in countdown(slots.high, 0):
+    projectBorrows(dest, first, slots[i])
+  for i in first ..< dest.len: dest[i].info = n.info
+  result = true
 
 proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[BorrowInfo]) =
   ## A var result does not tell us which field it designates. Add the

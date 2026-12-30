@@ -70,3 +70,18 @@ proc subview() =
   a.add 4
 
 subview()
+
+proc selected() =
+  var a = @[1]
+  var b = @[2]
+  let empty = Window(data: [])
+  var items = [Window(data: toOpenArray(a)), Window(data: toOpenArray(b))]
+  var saved: openArray[int] = []
+  block:
+    let v = toOpenArray(items)
+    saved = v[1].data
+  items = [empty, empty]
+  a.add 3
+  assert saved[0] == 2
+
+selected()
