@@ -5133,7 +5133,7 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor) =
   while n.hasMore:
     let first = reads.len
     collectHoistedReads(c, n, reads)
-    if reads.len > first and isViewType(skipModifier(getType(c.typeCache, n))) and
+    if reads.len > first and carriesViews(skipModifier(getType(c.typeCache, n))) and
         invalidatedView(c, borrowsCarriedBy(c, n)):
       reads.setLen first # already reported for this argument
     skip n
@@ -7728,7 +7728,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
       addBoundFacts c, getVarId(c, name), initStart
   if isInline:
     c.p.tempStart[name] = c.p.writes.len
-    if not c.p.hasViewTemp and isViewType(skipModifier(localType)):
+    if not c.p.hasViewTemp and carriesViews(skipModifier(localType)):
       c.p.hasViewTemp = true
   n = localStart; skip n
   # The local now holds a value proven to be within its range (if any), so
