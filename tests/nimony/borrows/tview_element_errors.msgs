@@ -1,0 +1,2 @@
+tests/nimony/borrows/tview_element_errors.nim(6, 12) Error: borrow of 'views' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_element_errors.nim(16, 9) Error: 'views' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -756,6 +756,12 @@ proc outlivesProc(c: var FirContext; s: SymId): bool =
   result = x.kind in {GvarY, TvarY, GletY, TletY} or
            (isParamLike(x.kind) and x.typ.typeKind in {MutT, OutT})
 
+proc callValueType(c: var FirContext; n: Cursor): Cursor =
+  ## A `lent` or `var` result, e.g. a container's `[]`, can itself refer
+  ## to a view. Loading its value copies the view, not its elements.
+  result = getType(c.typeCache, n)
+  if result.typeKind in {LentT, MutT}: result = result.childCursor
+
 proc derivesView(c: var FirContext; n: Cursor): bool =
   ## A call whose result is a view, or holds one, made from its first
   ## argument: `half(s)`, `reader(s)`. Like a `var T` result it borrows from
@@ -767,7 +773,7 @@ proc derivesView(c: var FirContext; n: Cursor): bool =
   if n.isTagLit and n.exprKind in CallKinds:
     if establishesBorrow(c, n):
       result = true
-    elif isViewType(getType(c.typeCache, n)):
+    elif isViewType(callValueType(c, n)):
       var arg = n.childCursor
       skip arg # fn
       # A `var` argument is passed under (haddr ...). Its synthetic pointer
@@ -818,7 +824,7 @@ proc markResultSlots(c: var FirContext; value: Cursor;
   ## holder any of its view fields may carry the borrow. Replacing all of
   ## them releases it. Keep explicit borrows and unknown layouts opaque.
   if establishesBorrow(c, value): return
-  let typ = getType(c.typeCache, value)
+  let typ = callValueType(c, value)
   if varIsTheView(typ): return
   var t = default(Cursor)
   if not typeBody(c, typ, t) or t.typeKind notin {ObjectT, TupleT}: return
