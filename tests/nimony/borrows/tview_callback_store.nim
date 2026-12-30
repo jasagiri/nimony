@@ -51,3 +51,18 @@ proc aliases() =
   assert view.len == 1
 
 aliases()
+
+proc maybeSwap(a, b: var Task; flag: bool) =
+  if flag: swap(a, b)
+
+proc conditional(flag: bool) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var hooks = Hooks(before: grow, after: idle)
+  let view = toOpenArray(data)
+  maybeSwap(hooks.before, hooks.after, flag)
+  hooks.before = idle
+  hooks.before()
+  assert view.len == 1
+
+conditional(true)

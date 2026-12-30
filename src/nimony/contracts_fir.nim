@@ -5770,7 +5770,9 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   let exchanged = mutatedArgs.len == 2 and forwardsSwap(swapDecl)
   let canExchange = exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2)
   let trackCalls = c.p.nested or c.p.closureWrites.len > 0
-  if canExchange and trackCalls:
+  # A conditional swap can send either callback to either destination.
+  # Keep both possibilities unless we can prove an unconditional exchange.
+  if trackCalls and mutatedArgs.len == 2 and (exchanged or canInvokeCallback(swapDecl)):
     exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1], exchanged)
   if not exchanged and trackCalls:
     var effects: seq[BorrowInfo] = @[]
@@ -6424,7 +6426,7 @@ proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool) =
   if not exact:
     if not sameTrees(skipModifier(getType(c.typeCache, x)),
                      skipModifier(getType(c.typeCache, y))): return
-    # An indirect call may leave the callbacks in place instead.
+    # The call may also leave both callbacks in place.
     for path in left: addClosureWrite(right, path)
     left = right
   var xs, ys: seq[BorrowSlot] = @[]
