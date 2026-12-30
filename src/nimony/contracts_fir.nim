@@ -966,6 +966,12 @@ proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
       inc keep
   dest.setLen keep
 
+proc isSystemSwap(typ: Cursor): bool =
+  if typ.typeKind != FuncT: return false
+  let origin = asRoutine(typ).typevars
+  result = origin.typeKind == AtT and origin.childCursor.isSymbol and
+    pool.symString(origin.childCursor.symId) == "swap.0." & SystemModuleSuffix
+
 proc liftedSink(c: var FirContext): bool =
   if not c.p.inHook: return false
   let decl = asRoutine(c.p.currentProcStart)
@@ -1019,7 +1025,10 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       # The generated sink moves dest into old, replaces dest, then
       # destroys old. The transfer does not create a borrow of dest.
       if isViewType(typ) or (isSeqOfViews(typ) and not liftedSink(c)):
-        dest.add BorrowInfo(loc: value, info: value.info)
+        # The bitwise transfer in system.swap is checked at its call,
+        # where the actual owners of both arguments are known.
+        if not (isParamLike(local.kind) and isSystemSwap(c.p.currentProcStart)):
+          dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
     let first = dest.len
     var arg = value.childCursor
@@ -5482,13 +5491,8 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
     for slot in slots: b.slots.add slot
     c.p.flow.borrows.incl b
 
-proc isSystemSwap(typ: Cursor): bool =
-  if typ.typeKind != FuncT: return false
-  let origin = asRoutine(typ).typevars
-  result = origin.typeKind == AtT and origin.childCursor.isSymbol and
-    pool.symString(origin.childCursor.symId) == "swap.0." & SystemModuleSuffix
-
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor)
+proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
@@ -5650,9 +5654,11 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
   var captured: seq[Cursor] = @[]
-  if c.p.nested or c.p.closureWrites.len > 0:
-    if mutatedArgs.len == 2 and isSystemSwap(tt):
+  let exchanged = mutatedArgs.len == 2 and isSystemSwap(tt)
+  if exchanged:
+    if c.p.nested or c.p.closureWrites.len > 0:
       exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1])
+  elif c.p.nested or c.p.closureWrites.len > 0:
     # The callee can invoke any callback argument before it returns.
     var effects: seq[BorrowInfo] = @[]
     var fn = callCursor
@@ -5686,7 +5692,9 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   # can overwrite the holder or the following `unknown` is reached.
   for w in written:
     c.p.writes.add (w, DirectWrite)
-    if borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
+    if not exchanged and borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
+  if exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2):
+    exchangeViewBorrows(c, mutatedArgs[0], mutatedArgs[1], exchanged)
   # A sink can transfer a view into a mutable element, as in v[i] = x.
   # Track the transfer in the caller, where both lifetimes are known.
   if viewSinks.len > 0:
@@ -6423,6 +6431,22 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
         b.borrower = holder
         for slot in slots: b.slots.add slot
         includeStoredBorrow(c, b)
+
+proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool) =
+  let x = if a.exprKind == HaddrX: a.childCursor else: a
+  let y = if b.exprKind == HaddrX: b.childCursor else: b
+  let typ = skipModifier(getType(c.typeCache, x))
+  if not carriesViews(typ) or varIsTheView(typ): return
+  if not exact and not sameTrees(typ, skipModifier(getType(c.typeCache, y))): return
+  var left = borrowsCarriedBy(c, x)
+  var right = borrowsCarriedBy(c, y)
+  if not exact:
+    # A proc value can be system.swap or leave both arguments as they are.
+    for path in left: right.add path
+    left = right
+  var call = freshCall()
+  storeBorrows(c, x, y, right, call)
+  storeBorrows(c, y, x, left, call)
 
 proc isReturnedView(c: var FirContext; dest: Cursor): bool =
   ## Unlike an ordinary var result, a var view is itself a descriptor.
