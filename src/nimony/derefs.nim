@@ -297,7 +297,11 @@ proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
     if local.kind != LetY or not isArrayView(local.typ) or cursorIsNil(local.val):
       return false
     source = local.val
-    while source.exprKind in CallKinds:
+    while true:
+      # An array view can itself be a field or a fixed array element.
+      while source.exprKind in {DotX, TupatX, ArratX, ParX, HaddrX, HderefX}:
+        source = source.childCursor
+      if source.exprKind notin CallKinds: break
       var arg = source.childCursor
       let decl = getType(c.typeCache, arg)
       # The system converter from string is not a generic instance.
@@ -309,8 +313,6 @@ proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
         return false
       skip arg
       source = arg
-      while source.exprKind in {DotX, TupatX, ArratX, ParX, HaddrX, HderefX}:
-        source = source.childCursor
   result = source.isSymbol and source.symId == c.r.firstParam
 
 proc validBorrowsFrom(c: var Context; n: Cursor): bool =

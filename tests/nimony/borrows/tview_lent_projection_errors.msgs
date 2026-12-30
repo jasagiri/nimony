@@ -13,3 +13,4 @@ tests/nimony/borrows/tview_lent_projection_errors.nim(39, 7) Error: cannot borro
 tests/nimony/borrows/tview_lent_projection_errors.nim(43, 7) Error: cannot borrow from u[0].count
 tests/nimony/borrows/tview_lent_projection_errors.nim(47, 14) Error: cannot borrow from u[0].count
 tests/nimony/borrows/tview_lent_projection_errors.nim(52, 3) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(59, 7) Error: cannot borrow from u[0].count

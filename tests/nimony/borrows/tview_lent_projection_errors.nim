@@ -50,3 +50,10 @@ func fromStringCopy(s: string): lent char {.used.} =
   let copy = s
   let u = toOpenArray(copy)
   u[0]
+
+type Reader = object
+  items: openArray[Item]
+
+func otherField(a, b: var Reader): lent int {.used.} =
+  let u = b.items
+  u[0].count

@@ -80,3 +80,17 @@ func lastChar(s: string): lent char =
 
 assert firstChar("ab") == 'a'
 assert lastChar("cd") == 'd'
+
+type Reader = object
+  items: openArray[Item]
+
+func fromField(a: var Reader): lent int =
+  let u = a.items
+  u[0].count
+
+proc readField() =
+  var a = [Item(count: 8, data: @[])]
+  var r = Reader(items: toOpenArray(a))
+  assert fromField(r) == 8
+
+readField()
