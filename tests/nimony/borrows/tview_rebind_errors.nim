@@ -32,3 +32,12 @@ proc partial =
   discard box.right
 
 partial()
+
+proc mix =
+  var a = @[1]
+  var box = Box(left: [], right: [])
+  box = Box(left: box.left.toOpenArray(0, -1), right: toOpenArray(a))
+  a.add 2  # reusing left must not hide the new borrow on the right
+  discard box.right
+
+mix()

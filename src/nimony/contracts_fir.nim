@@ -5708,12 +5708,15 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
     if not fromItself:
       call.borrower = holder
       c.p.flow.borrows.endBorrowsOf(holder, slots)
-      for b in carried:
-        if borrowMode(c, b.loc).isTracked:
-          var b = b
-          b.borrower = holder
-          for slot in slots: b.slots.add slot
-          c.p.flow.borrows.incl b
+    # A constructor can both reuse an old view and borrow a new source.
+    # Do not drop its other fields just because one came from the holder.
+    for b in carried:
+      if fromItself and overlaps(c, n, true, b.loc, true): continue
+      if borrowMode(c, b.loc).isTracked:
+        var b = b
+        b.borrower = holder
+        for slot in slots: b.slots.add slot
+        c.p.flow.borrows.incl b
 
 proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor;
                               carried: openArray[BorrowInfo]) =
