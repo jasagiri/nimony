@@ -6982,6 +6982,17 @@ proc enterAfterRaise(c: var FirContext; cp: FlowCp; live: bool; w: LoopWrites;
   forgetWrites(c, w)
   c.p.flow.inclBorrows borrows
 
+proc writtenHolders(c: var FirContext; n: Cursor; dest: var seq[SymId]) =
+  if n.exprKind == TupconstrX:
+    var e = n.childCursor
+    skip e # tuple type
+    while e.hasMore:
+      writtenHolders(c, e, dest)
+      skip e
+  else:
+    let root = locRootSym(c, n)
+    if root != NoSymId: dest.add root
+
 proc traverseTry(c: var FirContext; n: var Cursor) =
   ## `(try body (except ...)* (fin ...)?)`. A handler is entered as
   ## `enterAfterRaise` says. A `fin` runs on every way out of the `try`, so it
@@ -7014,7 +7025,8 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   # Include intermediate states at calls that may raise and at explicit
   # raises, even if a later assignment clears the view on normal return.
   var bodyBorrows: seq[BorrowInfo] = @[]
-  for b in c.p.flow.borrows: bodyBorrows.add b
+  for b in c.p.flow.borrows:
+    if b.borrower notin c.p.tries[^1].locals: bodyBorrows.add b
   for b in c.p.tries[^1].raised: bodyBorrows.add b
   # Raises from a handler bypass its siblings and pass through the fin.
   c.p.tries[^1].catchesAll = false
@@ -7068,17 +7080,28 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
       forgetWritesOf(c, n)
       e[1] = snapshot(c.p.flow)
       c.p.flow.rollbackTo here
-    restoreExits(c.p.tr, taken)
     enterAfterRaise(c, cp, baseLive, wAll, bodyBorrows)
-    if haveEntry: c.p.flow.inclInits entry
-    # An exit's borrows end with the scopes it leaves.
-    if haveMerged: c.p.flow.inclBorrows borrowsOf(merged)
+    if haveEntry:
+      c.p.flow.inclInits entry
+      for b in borrowsOf(entry):
+        if b.borrower notin protected.locals: c.p.flow.borrows.incl b
+    let firstWrite = c.p.writes.len
     n.into:
       traverseStmt c, n, call # finally body
-    if not haveMerged: c.p.tr.live = false
-    elif c.p.tr.live:
-      # Past the `fin` only the fall-through goes on, with its own inits.
-      c.p.flow.inclInits merged
+    if c.p.tr.live:
+      var written: seq[SymId] = @[]
+      for i in firstWrite ..< c.p.writes.len:
+        let location = c.p.writes[i]
+        writtenHolders(c, location, written)
+      for e in taken.mitems: passFinally(e[1], c.p.flow, written)
+      if haveMerged:
+        # Past the fin only fall-through goes on, with its own inits.
+        c.p.flow.inclInits merged
+        passFinally(merged, c.p.flow, written)
+        c.p.flow.restoreBorrows merged
+      else:
+        c.p.tr.live = false
+    restoreExits(c.p.tr, taken)
   elif haveMerged:
     c.p.tr.live = true
     setTo(c.p.flow, cp, merged)

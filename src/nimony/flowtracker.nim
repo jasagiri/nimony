@@ -289,6 +289,18 @@ func snapshot*(fs: FlowState): FlowSnap =
 
 func borrowsOf*(snap: FlowSnap): seq[BorrowInfo] {.inline.} = snap.borrows
 
+func passFinally*(edge: var FlowSnap; fs: FlowState; written: openArray[SymId]) =
+  ## The fin ran on the union of its incoming borrows. For holders it
+  ## wrote, take all possible outcomes. Untouched holders keep only the
+  ## borrows of this edge: a returning path must not burden fall-through.
+  var live: seq[BorrowInfo] = @[]
+  for b in fs.borrows:
+    if b.borrower in written or edge.borrows.find(b) >= 0: live.add b
+  edge.borrows = live
+
+func restoreBorrows*(fs: var FlowState; snap: FlowSnap) =
+  setBorrowsTo(fs.borrows, fs.borrows.checkpoint, snap.borrows)
+
 func inclInits*(fs: var FlowState; snap: FlowSnap) =
   ## Add `snap`'s inits to `fs` (journaled).
   for s in snap.inits: fs.inits.incl s
