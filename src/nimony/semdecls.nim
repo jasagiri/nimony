@@ -1555,6 +1555,14 @@ proc checkVarResultSignature(c: var SemContext; dest: var TokenBuf; beforeParams
     let params = readonlyCursorAt(dest, beforeParams)
     var ret = params
     skip ret
+    # A backwards array index borrows exactly one element. Keep the
+    # signature check for plain scalars and unrelated result types.
+    if EstablishesBorrowP in c.routine.pragmas and ret.typeKind == MutT and
+        params.isParamsTag:
+      let first = params.childCursor
+      if first.hasMore and first.substructureKind == ParamU:
+        let typ = asLocal(first).typ
+        if typ.typeKind == ArrayT and sameTrees(typ.childCursor, ret.childCursor): return
     let info = ret.info
     let msg = checkVarResultSource(params, ret).msg
     if msg.len > 0:
