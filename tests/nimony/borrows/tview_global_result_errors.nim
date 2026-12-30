@@ -25,3 +25,12 @@ proc main =
   for p in views(): discard p.len
 
 main()
+
+proc store(r: var Reader) =
+  r.data = toOpenArray(storage)
+
+proc output(r: out Reader) =
+  r = current
+
+proc element(v: MutOpenArray[Reader]) =
+  v[0].data = toOpenArray(storage)

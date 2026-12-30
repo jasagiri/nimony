@@ -1062,7 +1062,15 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
   ## mutation checking downstream can catch — by then the owner is gone.
   for b in carried:
     let root = locRootSym(c, b.loc)
-    if borrowMode(c, b.loc) != IsBorrowable: continue
+    let mode = borrowMode(c, b.loc)
+    if mode == IsBorrowableFromGlobal and target != NoSymId and
+        isParamLike(localInfoOf(c, target).kind):
+      # As with a result, the caller would get a view without knowing
+      # which mutable global it must leave alone.
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc; cannot store a mutable global's borrow through a parameter"
+      break
+    if mode != IsBorrowable: continue
     if diesWithProc(c, root, b.loc):
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; it does not live long enough"
