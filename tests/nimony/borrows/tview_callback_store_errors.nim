@@ -78,3 +78,25 @@ proc copyMutable() =
   discard view.len
 
 copyMutable()
+
+proc put(hooks: var Hooks; task: Task; flag: bool) =
+  if flag: hooks.before = task
+
+proc choose(f: var Task; x, y: Task; flag: bool) =
+  if flag: f = x
+  else: f = y
+
+proc select(flag: bool) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var f: Task = idle
+  var hooks = Hooks(before: idle, after: idle)
+  let view = toOpenArray(data)
+  put(hooks, grow, flag)
+  hooks.after()
+  choose(f, grow, idle, flag)
+  f()
+  hooks.before()
+  discard view.len
+
+select(true)

@@ -5569,8 +5569,8 @@ proc saveCapturedCalls(c: var FirContext; b: BorrowInfo; dying: openArray[SymId]
         dest.add saved
 
 proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
-                 slots: openArray[BorrowSlot] = []) =
-  c.p.flow.borrows.endBorrowsOf(name, slots, callsOnly = true)
+                 slots: openArray[BorrowSlot] = []; replace = true) =
+  if replace: c.p.flow.borrows.endBorrowsOf(name, slots, callsOnly = true)
   for path in paths:
     var b = path
     b.borrower = name
@@ -6335,17 +6335,16 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
 
-proc singleOperation(decl: Cursor): Cursor =
-  ## Only a direct call with one unconditional operation can be treated as
-  ## an exact replacement. Unknown paths must preserve the previous value.
-  result = default(Cursor)
-  let body = callbackBody(decl)
-  if cursorIsNil(body): return
-  var op = body.childCursor
-  if not op.hasMore: return
-  let stmt = op
-  skip op
-  if not op.hasMore: result = stmt
+proc singleOperation(body: Cursor): Cursor =
+  ## A conditional arm can have both a scope and a statement list.
+  var stmt = body
+  while not cursorIsNil(stmt) and stmt.stmtKind in {StmtsS, ScopeS}:
+    var op = stmt.childCursor
+    if not op.hasMore: return default(Cursor)
+    stmt = op
+    skip op
+    if op.hasMore: return default(Cursor)
+  result = stmt
 
 proc forwardsSwap(decl: Cursor): bool =
   ## A direct wrapper forwarding its two var parameters in either order
@@ -6395,8 +6394,8 @@ proc forwardsSwap(decl: Cursor): bool =
     t = callee.decl
   result = false
 
-proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool =
-  let stmt = singleOperation(decl)
+proc storeCallbackAssignment(c: var FirContext; stmt, other, params, args: Cursor;
+                             actuals: Table[SymId, Cursor]; replace: bool): bool =
   if cursorIsNil(stmt) or stmt.stmtKind != AsgnS: return false
   var value = stmt.childCursor
   var target = value
@@ -6413,10 +6412,33 @@ proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymI
   let root = borrowHolder(c, x, slots)
   if root == NoSymId: return false
   var paths: seq[BorrowInfo] = @[]
-  let params = asRoutine(decl, SkipInclBody).params
   if not forwardedCallbacks(c, value, params, args, paths): return false
-  bindClosure(c, root, paths, slots)
+  if not cursorIsNil(other):
+    var alternative = other.childCursor
+    skip alternative
+    if not forwardedCallbacks(c, alternative, params, args, paths): return false
+  bindClosure(c, root, paths, slots, replace)
   result = true
+
+proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool =
+  let stmt = singleOperation(callbackBody(decl))
+  if cursorIsNil(stmt): return false
+  let params = asRoutine(decl, SkipInclBody).params
+  if stmt.finalIrKind != IteV:
+    return storeCallbackAssignment(c, stmt, default(Cursor), params, args, actuals, true)
+  var arm = stmt.childCursor
+  skip arm # condition
+  let left = singleOperation(arm)
+  skip arm
+  let right = singleOperation(arm)
+  # Drop the current callback only if both arms overwrite the same slot.
+  if not cursorIsNil(left) and not cursorIsNil(right) and
+      left.stmtKind == AsgnS and right.stmtKind == AsgnS and
+      sameTrees(left.childCursor, right.childCursor):
+    return storeCallbackAssignment(c, left, right, params, args, actuals, true)
+  let a = storeCallbackAssignment(c, left, default(Cursor), params, args, actuals, false)
+  let b = storeCallbackAssignment(c, right, default(Cursor), params, args, actuals, false)
+  result = a or b
 
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool) =
   # system.swap exchanges the values without invoking either one.
