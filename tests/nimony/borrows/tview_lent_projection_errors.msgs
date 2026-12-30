@@ -1,0 +1,6 @@
+tests/nimony/borrows/tview_lent_projection_errors.nim(10, 11) Error: cannot mutate expression first(a).count
+tests/nimony/borrows/tview_lent_projection_errors.nim(11, 15) Error: cannot pass first(a).count to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(12, 18) Error: cannot pass first(a).count to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(13, 11) Error: cannot pass first(a).data to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(15, 7) Error: cannot mutate expression v[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(16, 7) Error: cannot pass v[0].data to var/out T parameter

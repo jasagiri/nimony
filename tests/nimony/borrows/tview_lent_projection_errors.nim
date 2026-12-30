@@ -1,0 +1,18 @@
+type Item = object
+  count: int
+  data: seq[int]
+
+func first(a: array[1, Item]): lent Item = a[0]
+proc change(x: var int) = x = 1
+
+proc main() =
+  var a = [Item(count: 1, data: @[2])]
+  first(a).count = 2
+  inc first(a).count
+  change(first(a).count)
+  first(a).data.add 3
+  let v = toOpenArray(a)
+  v[0].count = 3
+  v[0].data[0] = 4
+
+main()

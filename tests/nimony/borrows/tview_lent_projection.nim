@@ -1,0 +1,23 @@
+import std/assertions
+
+type Item = object
+  count: int
+  data: seq[int]
+
+func first(a: array[1, Item]): lent Item = a[0]
+func count(a: array[1, Item]): lent int = first(a).count
+
+proc main() =
+  var a = [Item(count: 1, data: @[2])]
+  assert count(a) == 1
+  block:
+    let v = toOpenArray(a)
+    assert v[0].data[0] == 2
+  block:
+    let w = toMutOpenArray(a)
+    inc w[0].count
+    w[0].data.add 3
+  assert first(a).count == 2
+  assert first(a).data[1] == 3
+
+main()

@@ -417,7 +417,9 @@ proc skipToRoot(c: var Context; n: Cursor): Cursor =
       # borrows from a `ptr`/`ref`/`MutOpenArray` points into its target, which is writable
       # no matter what holds the pointer (`let p = addr x; item(p, 1) = 5`,
       # #3483): the call is the root then.
-      if getType(c.typeCache, n, {SkipAliases}).typeKind != LentT and
+      # A lent result is read-only even if the object it comes from is a
+      # var. A projection must stop here before reaching that object.
+      if getType(c.typeCache, n, {SkipAliases}).typeKind == LentT or
           pointsToWritable(c, arg):
         break
       n = arg
@@ -525,7 +527,8 @@ proc borrowsFromReadonly(c: var Context; n: Cursor; allowLet = false): bool =
   elif n.hasMore and (n.kind in {StrLit, IntLit, UIntLit, FloatLit, CharLit} or
        n.exprKind in {SufX, OconstrX, NewobjX, AconstrX} + ValueExprs or
        (n.exprKind in CallKinds and
-        not callReturnsLocation(c, n))):
+        (not callReturnsLocation(c, n) or
+         getType(c.typeCache, n, {SkipAliases}).typeKind == LentT))):
     result = true
   else:
     result = false
