@@ -66,6 +66,7 @@ func wrapWords*(s: string, maxLineWidth = 80,
       let wlen = olen(s, i, j)
       if wlen > spaceLeft:
         if splitLongWords and wlen > maxLineWidth:
+          if spaceLeft > 0: result.add(lastSep)
           var k = 0 # an `int`: `p` below is what has to be in range
           while k < j - i:
             if spaceLeft <= 0:
