@@ -190,7 +190,9 @@ type
     capturedCalls: seq[BorrowInfo]  # calls through enclosing mutable variables
     closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
     closureDecls: Table[SymId, Cursor]  # lowered declarations of the corresponding nested routines
-    initialSeqLengths: Table[SymId, int64]  # lengths before the first write to a callback sequence
+    initialSeqLengths: Table[SymId, int64]  # lengths of literal callback sequences
+    seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
+    branchDepth: int
     takenCallbacks: Table[int, seq[BorrowInfo]]  # call results before pop or move changes their source
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
@@ -6030,6 +6032,10 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   # move a descriptor to another element of the array.
   let sharedElements = mutatedArgs.len == 1 and systemInstance(tt, "toMutOpenArray")
   for w in written:
+    if trackCalls and c.p.branchDepth == 0 and c.p.tr.live and w.isSymbol and
+        w.symId in c.p.initialSeqLengths and mutatedArgs.len == 1 and written.len == 1 and
+        systemInstanceName(knownDecl) in ["delete", "del", "pop"]:
+      c.p.seqRemovals.incl c.p.writes.len
     c.p.writes.add (w, DirectWrite)
     if not exchanged and not sharedElements and borrowMode(c, w).isTracked:
       forgetBorrowFields(c, w)
@@ -6561,15 +6567,16 @@ proc noteInitialSeqLength(c: var FirContext; name: SymId; init: Cursor) =
     c.p.initialSeqLengths[name] = 0
 
 proc initialSeqLength(c: var FirContext; x: Cursor): int64 =
-  ## A previous write, even on a different branch, rules out using the
-  ## initializer. In a loop the same append can run more than once.
+  ## Successful deletion and pop consume exactly one element. Do not
+  ## count a conditional or repeated write as an unconditional removal.
   if not x.isSymbol or c.loopDepth > 0 or x.symId notin c.p.initialSeqLengths:
     return -1
+  result = c.p.initialSeqLengths.getOrQuit(x.symId)
   for i in 0 ..< c.p.writes.len:
     let w = c.p.writes[i]
     if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == x.symId:
-      return -1
-  result = c.p.initialSeqLengths.getOrQuit(x.symId)
+      if i notin c.p.seqRemovals or result <= 0: return -1
+      dec result
 
 proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool;
                         last = -1'i64) =
@@ -9128,6 +9135,8 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   if n.info.isValid and (cursorIsNil(c.p.currentProcStart) or
                          n.info.file == c.p.currentProcStart.info.file):
     c.p.stmtContext = n.info
+  let conditional = n.finalIrKind in {IteV, LoopV, LabV} or n.stmtKind in {CaseS, TryS, ForS}
+  if conditional: inc c.p.branchDepth
   case n.finalIrKind
   of IteV:
     traverseIte c, n
@@ -9299,6 +9308,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     else:
       # Unknown statement - skip it wholesale
       skip n
+  if conditional: dec c.p.branchDepth
   if c.p.lentTemps.len > 0: readTemps c, start
 
 proc traverseToplevel(c: var FirContext; n: var Cursor; call: var CallContext) =

@@ -206,3 +206,16 @@ proc afterInit() =
   discard view.len
 
 afterInit()
+
+proc removeThenPop(flag: bool) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop, grow]
+  let view = toOpenArray(data)
+  if flag: tasks.delete(1)
+  let saved = tasks.pop()
+  saved()
+  discard view.len
+
+removeThenPop(false)
