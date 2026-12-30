@@ -5762,7 +5762,12 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
   var captured: seq[Cursor] = @[]
-  let exchanged = mutatedArgs.len == 2 and forwardsSwap(tt)
+  var swapDecl = tt
+  if mutatedArgs.len == 2 and tt.typeKind == ProctypeT and callCursor.isSymbol:
+    let local = getLocalInfo(c.typeCache, callCursor.symId)
+    if local.kind == LetY and not cursorIsNil(local.val) and local.val.isSymbol:
+      swapDecl = getType(c.typeCache, local.val)
+  let exchanged = mutatedArgs.len == 2 and forwardsSwap(swapDecl)
   let canExchange = exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2)
   let trackCalls = c.p.nested or c.p.closureWrites.len > 0
   if canExchange and trackCalls:
@@ -6342,11 +6347,26 @@ proc forwardsSwap(decl: Cursor): bool =
   var t = decl
   for depth in 0 ..< 16:
     if isSystemSwap(t): return true
-    let op = singleOperation(t)
-    if cursorIsNil(op) or op.exprKind notin CallKinds: return false
-    var arg = op.childCursor
-    if not arg.isSymbol or pool.symIsLocal(arg.symId): return false
-    let fn = arg.symId
+    let body = callbackBody(t)
+    if cursorIsNil(body): return false
+    var stmt = body.childCursor
+    var alias, target = NoSymId
+    # Also recognize `let op = swap[T]; op(a, b)`. Do not substitute a
+    # mutable binding or a value whose initializer runs another call.
+    if stmt.hasMore and stmt.symKind == LetY:
+      let local = takeLocal(stmt, SkipFinalParRi)
+      if not local.val.isSymbol: return false
+      alias = local.name.symId
+      target = local.val.symId
+    if not stmt.hasMore or stmt.exprKind notin CallKinds: return false
+    var arg = stmt.childCursor
+    skip stmt
+    if alias != NoSymId and stmt.hasMore and stmt.finalIrKind == KillV:
+      let dying = stmt.childCursor
+      if dying.isSymbol and dying.symId == alias: skip stmt
+    if stmt.hasMore or not arg.isSymbol: return false
+    let fn = if arg.symId == alias: target else: arg.symId
+    if pool.symIsLocal(fn): return false
     skip arg
     if not arg.isSymbol: return false
     let x = arg.symId

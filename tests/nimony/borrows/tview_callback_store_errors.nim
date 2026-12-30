@@ -31,3 +31,21 @@ proc wrapped() =
   discard view.len
 
 wrapped()
+
+proc viaAlias(a, b: var Task) =
+  let op = swap[Task]
+  op(a, b)
+
+proc aliases() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var hooks = Hooks(before: grow, after: idle)
+  let view = toOpenArray(data)
+  let op = swap[Task]
+  op(hooks.before, hooks.after)
+  hooks.after()
+  viaAlias(hooks.before, hooks.after)
+  hooks.before()
+  discard view.len
+
+aliases()
