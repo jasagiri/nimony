@@ -21,9 +21,7 @@ func `[]`*[T](x: MutOpenArray[T]; idx: int): var T {.inline, linear, requires: i
   {.cast(noSideEffect).}: result = x.a[idx]
 
 func `[]=`*[T](x: MutOpenArray[T]; i: int; elem: sink T) {.inline, linear, requires: i >= 0 and i < x.len.} =
-  # If T is itself a view, the var T returned by x[i] is a descriptor
-  # passed by value. Store into the actual element in either case.
-  {.cast(noSideEffect).}: (x.a[i]) = elem
+  {.cast(noSideEffect).}: (x.a[i]) = elem  # x[i] returns a descriptor by value for a view T
 
 func high*[T](a: openArray[T]): int {.inline.} = len(a) - 1
 func low*[T](a: openArray[T]): int {.inline.} = 0
