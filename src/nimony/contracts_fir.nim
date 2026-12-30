@@ -5537,7 +5537,12 @@ proc callbacksInSlice(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]
   skip key
   var storage = default(Cursor)
   var lo, hi = -1'i64
-  if not key.hasMore or not fixedArrayElement(c, input, key, storage, lo,
+  if not key.hasMore:
+    # Passing a MutOpenArray to an openArray parameter converts the
+    # descriptor, preserving the original slice bounds.
+    return isArrayView(skipModifier(getType(c.typeCache, input))) and
+      callbacksInSlice(c, input, dest)
+  if not fixedArrayElement(c, input, key, storage, lo,
       reading = true, includeSeq = true, sliceBound = true): return false
   skip key
   if not key.hasMore or not fixedArrayElement(c, input, key, storage, hi,
@@ -5619,7 +5624,7 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
   # newly constructed closure. Don't assume it preserves field order.
   let first = dest.len
   while arg.hasMore:
-    closureBindings(c, arg, dest)
+    if not callbacksInStorage(c, arg, dest): closureBindings(c, arg, dest)
     skip arg
   for i in first ..< dest.len: dest[i].slots.setLen 0
 
@@ -5667,9 +5672,11 @@ proc addInvocations(dest: var seq[BorrowInfo]; paths: openArray[BorrowInfo]) =
     b.slots.setLen 0
     addClosureWrite(dest, b)
 
-proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo];
+                     throughView = false) =
   var paths: seq[BorrowInfo] = @[]
-  closureBindings(c, fn, paths)
+  if not throughView or not callbacksInStorage(c, fn, paths):
+    closureBindings(c, fn, paths)
   addInvocations(dest, paths)
 
 proc saveCapturedCalls(c: var FirContext; b: BorrowInfo; dying: openArray[SymId];
@@ -6019,7 +6026,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       let direct = effects.len
       var arg = args
       while arg.hasMore:
-        closureWritesOf(c, arg, effects)
+        # A callee may use any callback installed in the view since its creation.
+        closureWritesOf(c, arg, effects, throughView = true)
         skip arg
       let stored = (mutatedArgs.len > 0 or direct > 0) and
         storeCallbackArg(c, knownDecl, args, paramMap)

@@ -251,3 +251,20 @@ proc descriptor() =
   discard view.len
 
 descriptor()
+
+proc either(tasks: openArray[Task]; flag: bool) =
+  if flag: tasks[0]()
+  else: tasks[1]()
+
+proc choose(flag: bool) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[grow, nop, nop]
+  let u = toMutOpenArray(tasks, 1, 2)
+  let view = toOpenArray(data)
+  u[1] = grow
+  either(u, flag)
+  discard view.len
+
+choose(false)
