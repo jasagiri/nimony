@@ -770,6 +770,9 @@ proc derivesView(c: var FirContext; n: Cursor): bool =
     elif isViewType(getType(c.typeCache, n)):
       var arg = n.childCursor
       skip arg # fn
+      # A `var` argument is passed under (haddr ...). Its synthetic pointer
+      # is not the raw pointer exception: the argument itself owns storage.
+      if arg.hasMore and arg.exprKind == HaddrX: arg = arg.childCursor
       result = arg.hasMore and toTypeImpl(getType(c.typeCache, arg)).typeKind notin
         {PtrT, RefT, PointerT, CstringT}
 
