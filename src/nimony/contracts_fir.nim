@@ -191,7 +191,7 @@ type
     closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
     closureDecls: Table[SymId, Cursor]  # lowered declarations of the corresponding nested routines
     initialSeqLengths: Table[SymId, int64]  # lengths before the first write to a callback sequence
-    poppedCallbacks: Table[int, seq[BorrowInfo]]  # results at their call sites, before pop mutates the sequence
+    takenCallbacks: Table[int, seq[BorrowInfo]]  # call results before pop or move changes their source
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
     cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
@@ -5513,8 +5513,8 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
   if typ.typeKind notin {ProctypeT, ItertypeT, TupleT, ArrayT, ObjectT, DistinctT} and
       not typ.isSymbol: return
   let decl = getType(c.typeCache, fn)
-  if toUniqueId(fn) in c.p.poppedCallbacks:
-    for b in c.p.poppedCallbacks.getOrQuit(toUniqueId(fn)): dest.add b
+  if toUniqueId(fn) in c.p.takenCallbacks:
+    for b in c.p.takenCallbacks.getOrQuit(toUniqueId(fn)): dest.add b
     return
   if systemInstance(decl, "@"):
     closureBindings(c, arg, dest)
@@ -6487,6 +6487,16 @@ proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArr
   ## executing them. Other mutations can change the positions of elements.
   if not args.hasMore: return false
   let op = systemInstanceName(decl)
+  if op == "move" and mutated.len == 1:
+    let source = if args.exprKind == HaddrX: args.childCursor else: args
+    var taken: seq[BorrowInfo] = @[]
+    closureBindings(c, source, taken)
+    if taken.len > 0:
+      c.p.takenCallbacks[toUniqueId(fn)] = move taken
+      var slots: seq[BorrowSlot] = @[]
+      let holder = borrowHolder(c, source, slots)
+      if holder != NoSymId: bindClosure(c, holder, [], slots)
+    return true
   if op in ["@", "toOpenArray", "toMutOpenArray"]: return true
   if op in ["[]", "len"]:
     let typ = skipModifier(getType(c.typeCache, args))
@@ -6525,7 +6535,7 @@ proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArr
       # With unknown length any element may have been the last one.
       var taken = paths
       projectBorrows(taken, 0, BorrowSlot(index: last))
-      c.p.poppedCallbacks[toUniqueId(fn)] = move taken
+      c.p.takenCallbacks[toUniqueId(fn)] = move taken
       if last >= 0:
         removeSeqCallbacks(paths, last, true)
         bindClosure(c, holder, paths, slots)

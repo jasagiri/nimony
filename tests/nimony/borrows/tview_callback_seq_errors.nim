@@ -115,3 +115,14 @@ proc nested() =
   discard view.len
 
 nested()
+
+proc moved() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var tasks: seq[Task] = @[grow, idle]
+  let view = toOpenArray(data)
+  let saved = move(tasks)
+  saved[0]()
+  discard view.len
+
+moved()
