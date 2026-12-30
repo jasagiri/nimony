@@ -818,21 +818,16 @@ func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
       inc keep
   dest.setLen keep
 
-proc markResultSlots(c: var FirContext; value: Cursor;
-                     dest: var seq[BorrowInfo]; first: int) =
-  ## The body of a view-returning routine is opaque. For an ordinary
-  ## holder any of its view fields may carry the borrow. Replacing all of
-  ## them releases it. Keep explicit borrows and unknown layouts opaque.
-  if establishesBorrow(c, value): return
-  let typ = callValueType(c, value)
-  if varIsTheView(typ): return
+proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[BorrowSlot]): bool =
+  ## Collect possible view fields, including those of a base object. If a
+  ## layout is unknown, the caller must ignore even the fields found so far.
+  if varIsTheView(typ): return false
   var t = default(Cursor)
-  if not typeBody(c, typ, t) or t.typeKind notin {ObjectT, TupleT}: return
+  if not typeBody(c, typ, t) or t.typeKind notin {ObjectT, TupleT}: return false
   var f = sub(t)
   if t.typeKind == ObjectT:
-    if not f.isDotToken: return # inheritance
+    if not f.isDotToken and not viewFields(c, f, slots): return false
     skip f
-  var slots: seq[BorrowSlot] = @[]
   var index = 0'i64
   while f.hasMore:
     if t.typeKind == TupleT:
@@ -841,9 +836,19 @@ proc markResultSlots(c: var FirContext; value: Cursor;
       let field = asLocal(f)
       if isViewType(field.typ): slots.add BorrowSlot(field: field.name.symId)
     else:
-      return # case or conditional fields
+      return false # case or conditional fields
     skip f
     inc index
+  result = true
+
+proc markResultSlots(c: var FirContext; value: Cursor;
+                     dest: var seq[BorrowInfo]; first: int) =
+  ## The body of a view-returning routine is opaque. For an ordinary
+  ## holder any of its view fields may carry the borrow. Replacing all of
+  ## them releases it. Keep explicit borrows and unknown layouts opaque.
+  if establishesBorrow(c, value): return
+  var slots: seq[BorrowSlot] = @[]
+  if not viewFields(c, callValueType(c, value), slots): return
   if slots.len > 0:
     let stop = dest.len
     for i in first ..< stop:

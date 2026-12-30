@@ -16,3 +16,15 @@ proc copyBase =
   assert saved.data[0] == 1
 
 copyBase()
+
+func reader(a: openArray[int]): Reader = Reader(data: a, other: a)
+
+proc replaceBoth =
+  var a = @[1]
+  var r = reader(a)
+  r.data = []
+  assert r.other[0] == 1
+  r.other = []
+  a.add 2
+
+replaceBoth()
