@@ -54,3 +54,18 @@ proc writeAlias() =
   assert a[0].count == 9
 
 writeAlias()
+
+func fromSlice(a: openArray[Item]): lent int =
+  let u = toOpenArray(a, 0, 0)
+  return u[0].count
+
+proc writeSlice(a: MutOpenArray[Item]): var int =
+  let u = a
+  u[0].count
+
+proc byDescriptor() =
+  var a = [Item(count: 4, data: @[])]
+  writeSlice(toMutOpenArray(a)) = 7
+  assert fromSlice(a) == 7
+
+byDescriptor()

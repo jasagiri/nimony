@@ -37,3 +37,11 @@ proc fromLocal(a: var array[1, Item]): var int {.used.} =
   var copy = a
   let u = toMutOpenArray(copy)
   u[0].count
+
+func otherSlice(a, b: openArray[Item]): lent int {.used.} =
+  let u = toOpenArray(b, 0, 0)
+  u[0].count
+
+proc otherWritable(a, b: MutOpenArray[Item]): var int {.used.} =
+  let u = b
+  return u[0].count
