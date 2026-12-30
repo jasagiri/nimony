@@ -5764,8 +5764,9 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
   result = extractSymIdForStore(n)
   if result == NoSymId:
     var base = n
-    while base.exprKind in {DotX, TupatX, ArratX, BaseobjX}:
-      if base.exprKind != BaseobjX: slots.add borrowSlot(c, base)
+    # A distinct conversion on the left denotes the very same storage.
+    while base.exprKind in {DotX, TupatX, ArratX, BaseobjX, DconvX}:
+      if base.exprKind in {DotX, TupatX, ArratX}: slots.add borrowSlot(c, base)
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
 
@@ -5840,10 +5841,12 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       if overlaps(c, n, true, b.loc, true): fromItself = true
     if not fromItself:
       call.borrower = holder
-      if n.exprKind == BaseobjX:
+      var target = n
+      while target.exprKind == DconvX: target = locInner(c, target, true)
+      if target.exprKind == BaseobjX:
         # `Base(x) = value` leaves the derived part of x intact.
         var fields: seq[BorrowSlot] = @[]
-        if viewFields(c, n.childCursor, fields):
+        if viewFields(c, target.childCursor, fields):
           for field in fields:
             var path = @[field]
             for slot in slots: path.add slot
