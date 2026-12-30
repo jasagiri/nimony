@@ -115,3 +115,20 @@ proc invokeMutable() =
   assert view.len == 1
 
 invokeMutable()
+
+proc captured() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  proc clear() {.closure.} = discard
+  var hooks = Hooks(before: grow, after: grow)
+  proc putFirst(f: Task) {.closure.} = hooks.before = f
+  proc putLast() {.closure.} = hooks.after = clear
+  let op = putLast
+  let view = toOpenArray(data)
+  putFirst(idle)
+  op()
+  hooks.before()
+  hooks.after()
+  assert view.len == 1
+
+captured()

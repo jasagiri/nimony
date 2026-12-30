@@ -5457,6 +5457,11 @@ proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
         closureBindings(c, source, dest)
         return true
       skip a
+    # A nested setter can store a sibling closure from this environment.
+    if value.symId in c.p.closureWrites or
+        (not pool.symIsLocal(value.symId) and isRoutine(getType(c.typeCache, value).symKind)):
+      closureBindings(c, value, dest)
+      return true
   elif not value.isTagLit:
     return true
   else:
@@ -5785,29 +5790,30 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
   var captured: seq[Cursor] = @[]
-  var swapDecl = tt
-  if mutatedArgs.len == 2 and tt.typeKind == ProctypeT and callCursor.isSymbol:
+  let trackCalls = c.p.nested or c.p.closureWrites.len > 0
+  var knownDecl = tt
+  if (trackCalls or mutatedArgs.len == 2) and tt.typeKind == ProctypeT and callCursor.isSymbol:
     let local = getLocalInfo(c.typeCache, callCursor.symId)
     if local.kind == LetY and not cursorIsNil(local.val) and local.val.isSymbol:
-      swapDecl = getType(c.typeCache, local.val)
-  let exchanged = mutatedArgs.len == 2 and forwardsSwap(swapDecl)
+      knownDecl = getType(c.typeCache, local.val)
+  let exchanged = mutatedArgs.len == 2 and forwardsSwap(knownDecl)
   let canExchange = exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2)
-  let trackCalls = c.p.nested or c.p.closureWrites.len > 0
   # A conditional swap can send either callback to either destination.
   # Keep both possibilities unless we can prove an unconditional exchange.
-  if trackCalls and mutatedArgs.len == 2 and (exchanged or canInvokeCallback(swapDecl)):
+  if trackCalls and mutatedArgs.len == 2 and (exchanged or canInvokeCallback(knownDecl)):
     exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1], exchanged)
   if not exchanged and trackCalls:
     var effects: seq[BorrowInfo] = @[]
     closureWritesOf(c, callCursor, effects)
-    if args.hasMore and not invokesArgument(c, tt, args, effects):
+    if not (args.hasMore and invokesArgument(c, knownDecl, args, effects)):
       let direct = effects.len
       var arg = args
       while arg.hasMore:
         closureWritesOf(c, arg, effects)
         skip arg
-      let stored = mutatedArgs.len > 0 and storeCallbackArg(c, tt, args, paramMap)
-      if effects.len > direct and (mutatedArgs.len == 0 or stored) and not canInvokeCallback(tt):
+      let stored = (mutatedArgs.len > 0 or direct > 0) and
+        storeCallbackArg(c, knownDecl, args, paramMap)
+      if effects.len > direct and (mutatedArgs.len == 0 or stored) and not canInvokeCallback(knownDecl):
         effects.setLen direct
     # A captured variable is looked up when the closure runs. A local
     # alias can point back to the same closure, so add each effect once.
@@ -6414,7 +6420,18 @@ proc forwardsSwap(decl: Cursor): bool =
     t = callee.decl
   result = false
 
-proc storeCallbackAssignment(c: var FirContext; stmt, other, params, args: Cursor;
+proc capturedTarget(c: FirContext; routine, target: SymId): bool =
+  ## Only a write that the enclosing scope knows about can rebind one
+  ## of its callbacks. Never resolve an arbitrary callee local here.
+  if routine in c.p.closureWrites:
+    for effect in c.p.closureWrites.getOrQuit(routine):
+      if effect.onCall == WritesOnCall:
+        var base = effect.loc
+        while isSelector(base): base = base.childCursor
+        if base.isSymbol and base.symId == target: return true
+  result = false
+
+proc storeCallbackAssignment(c: var FirContext; stmt, other, decl, args: Cursor;
                              actuals: Table[SymId, Cursor]; replace: bool): bool =
   if cursorIsNil(stmt) or stmt.stmtKind != AsgnS: return false
   var value = stmt.childCursor
@@ -6424,11 +6441,16 @@ proc storeCallbackAssignment(c: var FirContext; stmt, other, params, args: Curso
   while target.exprKind in {DotX, TupatX, ArratX}:
     slots.add borrowSlot(c, target)
     target = target.childCursor
-  if target.exprKind != HderefX: return false
-  let formal = target.childCursor
-  if not formal.isSymbol or formal.symId notin actuals: return false
-  var x = actuals.getOrQuit(formal.symId)
-  if x.exprKind == HaddrX: x = x.childCursor
+  let routine = asRoutine(decl, SkipInclBody)
+  let params = routine.params
+  var x = target
+  if target.exprKind == HderefX:
+    let formal = target.childCursor
+    if not formal.isSymbol or formal.symId notin actuals: return false
+    x = actuals.getOrQuit(formal.symId)
+    if x.exprKind == HaddrX: x = x.childCursor
+  elif not target.isSymbol or not capturedTarget(c, routine.name.symId, target.symId):
+    return false
   let root = borrowHolder(c, x, slots)
   if root == NoSymId: return false
   var paths: seq[BorrowInfo] = @[]
@@ -6443,9 +6465,8 @@ proc storeCallbackAssignment(c: var FirContext; stmt, other, params, args: Curso
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool =
   let stmt = singleOperation(callbackBody(decl))
   if cursorIsNil(stmt): return false
-  let params = asRoutine(decl, SkipInclBody).params
   if stmt.finalIrKind != IteV:
-    return storeCallbackAssignment(c, stmt, default(Cursor), params, args, actuals, true)
+    return storeCallbackAssignment(c, stmt, default(Cursor), decl, args, actuals, true)
   var arm = stmt.childCursor
   skip arm # condition
   let left = singleOperation(arm)
@@ -6455,9 +6476,9 @@ proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymI
   if not cursorIsNil(left) and not cursorIsNil(right) and
       left.stmtKind == AsgnS and right.stmtKind == AsgnS and
       sameTrees(left.childCursor, right.childCursor):
-    return storeCallbackAssignment(c, left, right, params, args, actuals, true)
-  let a = storeCallbackAssignment(c, left, default(Cursor), params, args, actuals, false)
-  let b = storeCallbackAssignment(c, right, default(Cursor), params, args, actuals, false)
+    return storeCallbackAssignment(c, left, right, decl, args, actuals, true)
+  let a = storeCallbackAssignment(c, left, default(Cursor), decl, args, actuals, false)
+  let b = storeCallbackAssignment(c, right, default(Cursor), decl, args, actuals, false)
   result = a or b
 
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool) =

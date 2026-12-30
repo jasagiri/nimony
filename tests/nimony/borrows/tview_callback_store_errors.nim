@@ -114,3 +114,19 @@ proc invokeMutable() =
   discard view.len
 
 invokeMutable()
+
+proc captured() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var hooks = Hooks(before: idle, after: idle)
+  proc putFirst(f: Task) {.closure.} = hooks.before = f
+  proc putLast() {.closure.} = hooks.after = grow
+  let op = putLast
+  let view = toOpenArray(data)
+  putFirst(grow)
+  op()
+  hooks.before()
+  hooks.after()
+  discard view.len
+
+captured()
