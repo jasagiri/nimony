@@ -72,3 +72,17 @@ proc selected() =
   discard saved.len
 
 selected()
+
+proc fromEnd() =
+  var a = @[1]
+  var b = @[2]
+  var items = [Window(data: []), Window(data: [])]
+  items[^1].data = toOpenArray(a)
+  block:
+    let v = toMutOpenArray(items)
+    v[^2].data = toOpenArray(b)
+  a.add 3
+  b.add 4
+  discard items
+
+fromEnd()

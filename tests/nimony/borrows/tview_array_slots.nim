@@ -85,3 +85,20 @@ proc selected() =
   assert saved[0] == 2
 
 selected()
+
+proc fromEnd() =
+  var a = @[1]
+  var b = @[2]
+  var items = [Window(data: []), Window(data: [])]
+  items[^1].data = toOpenArray(a)
+  block:
+    let v = toMutOpenArray(items)
+    v[^2].data = toOpenArray(b)
+  assert items[0].data[0] == 2
+  assert items[1].data[0] == 1
+  items[^1].data = []
+  a.add 3
+  items[^2].data = []
+  b.add 4
+
+fromEnd()
