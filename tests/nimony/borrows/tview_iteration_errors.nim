@@ -1,0 +1,23 @@
+type Reader = object
+  data: openArray[int]
+func wrap(a: openArray[int]): Reader = Reader(data: a)
+
+proc main =
+  var a = @[1]
+  var b = @[2]
+  var c = @[3]
+  for x in wrap(a).data:
+    a.add x
+  for x in Reader(data: toOpenArray(b)).data:
+    b.add x
+  for v in [toOpenArray(c)]:
+    c.add v.len
+
+main()
+
+type Owner = ref object
+  data: seq[int]
+
+proc indirect(r: Owner) =
+  for x in wrap(r.data).data:
+    discard x

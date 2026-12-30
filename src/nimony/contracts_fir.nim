@@ -6822,6 +6822,25 @@ proc forIterFirstArg(c: var FirContext; iter: Cursor): Cursor =
     skip r # the callee
     if r.hasMore: result = r
 
+proc borrowIteration(c: var FirContext; name: SymId; firstArg: Cursor) =
+  ## In `for x in wrap(a).data`, the field of the temporary is only
+  ## the descriptor. The loop reads a's storage on every iteration.
+  if borrowMode(c, firstArg) == HasAddr: return
+  var sources = @[BorrowInfo(loc: firstArg)]
+  let arg = if firstArg.exprKind == HaddrX: firstArg.childCursor else: firstArg
+  if isViewType(skipModifier(getType(c.typeCache, arg))):
+    borrowsCarriedBy(c, arg, sources)
+  for b in sources:
+    let mode = borrowMode(c, b.loc)
+    if mode != HasAddr and throughPointer(c, b.loc, {RefT}):
+      # A second alias of the ref could invalidate the loop's storage.
+      buildErr c, firstArg.info, "cannot iterate over a location reached " &
+        "through a `ref`: an alias of the `ref` could mutate it during the " &
+        "loop; iterate by index, or over `uncheckedBorrow(...)` to take that risk"
+      break
+    elif mode.isTracked:
+      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: b.loc, info: firstArg.info)
+
 proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
                     binders: var seq[SymId]) =
   ## Nothing in the Final IR assigns a `for`'s loop variables (the iterator is
@@ -6842,16 +6861,7 @@ proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
     c.forBinders.incl name
     binders.add name
     if local.typ.typeKind in {MutT, LentT} and not cursorIsNil(firstArg):
-      let mode = borrowMode(c, firstArg)
-      if mode != HasAddr and throughPointer(c, firstArg, {RefT}):
-        # The borrow would be keyed to this location, but an alias of the `ref`
-        # mutates it under another one that does not overlap it:
-        # `for x in r.s: r2.s.add x` reallocates what the loop reads from.
-        buildErr c, firstArg.info, "cannot iterate over a location reached " &
-          "through a `ref`: an alias of the `ref` could mutate it during the " &
-          "loop; iterate by index, or over `uncheckedBorrow(...)` to take that risk"
-      elif mode.isTracked:
-        c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: firstArg, info: firstArg.info)
+      borrowIteration(c, name, firstArg)
 
 proc traverseFor(c: var FirContext; n: var Cursor) =
   ## `(for iterCall vars body)`. The iterator's `.ensures` about the loop
