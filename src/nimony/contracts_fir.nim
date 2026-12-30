@@ -6049,6 +6049,11 @@ proc varResultArgument(c: var FirContext; dest: Cursor): Cursor =
     result = r
     if isMutOpenArray(skipModifier(getType(c.typeCache, r))): break
 
+proc ownsViewStorage(typ: Cursor): bool =
+  ## A holder or a seq can own the field or element written through a
+  ## var result. A view descriptor only points to that storage.
+  (isViewType(typ) and not varIsTheView(typ)) or isSeqOfViews(typ)
+
 proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[BorrowInfo]) =
   ## A var result does not tell us which field it designates. Add the
   ## new possible borrows to the caller's storage and retain the old ones.
@@ -6092,7 +6097,7 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
       checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
       if root == c.p.resultSym: checkResultBorrow(c, value, carried)
     let typ = skipModifier(getType(c.typeCache, storage))
-    if isViewType(typ) and not varIsTheView(typ):
+    if ownsViewStorage(typ):
       storeThroughVarResult(c, storage, carried)
 
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
@@ -6122,7 +6127,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
     if isMutOpenArray(typ):
       storeThroughElements(c, arg, value, carried)
       return
-    elif isViewType(typ) and not varIsTheView(typ):
+    elif ownsViewStorage(typ):
       let owner = locRootSym(c, arg)
       if owner != NoSymId and owner != root and outlivesProc(c, owner):
         checkBorrowOutlivesProc(c, value, carried, owner)

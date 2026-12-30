@@ -41,3 +41,18 @@ proc construct =
   b.add 4
 
 construct()
+
+type Reader = object
+  data: openArray[int]
+
+proc throughField =
+  var a = @[7]
+  var x = @[Reader(data: [])]
+  for r in x.mitems:
+    r.data = toOpenArray(a)
+  assert x[0].data.len == 1
+  assert x[0].data[0] == 7
+  x = @[]
+  a.add 8
+
+throughField()

@@ -73,3 +73,24 @@ proc call =
 construct()
 discard literal()
 call()
+
+type Reader = object
+  data: openArray[int]
+
+proc throughField =
+  var a = @[1]
+  var b = @[2]
+  var c = @[3]
+  var x = @[Reader(data: [])]
+  x[0].data = toOpenArray(a)
+  a.add 4
+  block:
+    let v = toMutOpenArray(x)
+    v[0].data = toOpenArray(b)
+  b.add 5
+  for r in x.mitems:
+    r.data = toOpenArray(c)
+  c.add 6
+  discard x.len
+
+throughField()
