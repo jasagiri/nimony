@@ -5630,7 +5630,6 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
     for slot in slots: b.slots.add slot
     c.p.flow.borrows.incl b
 
-proc singleOperation(body: Cursor): Cursor
 proc forwardsSwap(decl: Cursor): bool
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool
@@ -5661,18 +5660,65 @@ proc canInvokeCallback(decl: Cursor): bool =
   let body = callbackBody(decl)
   result = cursorIsNil(body) or containsInvocation(body)
 
+proc indexedArgument(c: var FirContext; access, params, args: Cursor;
+                     paths: var seq[BorrowInfo]): bool =
+  ## Substitute the actual container before resolving the system indexer.
+  ## This also accounts for the offset of a slice passed to an openArray.
+  if access.exprKind notin CallKinds: return false
+  var p = access.childCursor
+  if not p.isSymbol or pool.symIsLocal(p.symId) or
+      not systemInstance(getType(c.typeCache, p), "[]"): return false
+  skip p
+  if not p.isSymbol: return false
+  let source = p.symId
+  skip p
+  if not p.hasMore: return false
+  var formal = params.childCursor
+  var arg = args
+  while formal.hasMore and arg.hasMore:
+    let param = takeLocal(formal, SkipFinalParRi)
+    if param.name.symId == source:
+      if arg.exprKind == HaddrX: arg = arg.childCursor
+      var storage = default(Cursor)
+      var offset = -1'i64
+      if not fixedArrayElement(c, arg, p, storage, offset, reading = true, includeSeq = true):
+        return false
+      let first = paths.len
+      closureBindings(c, storage, paths)
+      projectBorrows(paths, first, BorrowSlot(index: offset))
+      return true
+    skip arg
+  result = false
+
 proc invokesArgument(c: var FirContext; decl, args: Cursor; effects: var seq[BorrowInfo]): bool =
   ## For a direct invocation, check the selected callback, including when
   ## its containing object is passed by reference.
-  let op = singleOperation(callbackBody(decl))
-  if cursorIsNil(op) or op.exprKind notin CallKinds: return false
+  let body = callbackBody(decl)
+  if cursorIsNil(body): return false
+  var op = body.childCursor
+  var temp = NoSymId
+  var access = default(Cursor)
+  if op.hasMore and op.symKind in {VarY, LetY}:
+    let local = takeLocal(op, SkipFinalParRi)
+    if not hasPragma(local.pragmas, InlineP): return false
+    temp = local.name.symId
+    access = local.val
+  if not op.hasMore or op.exprKind notin CallKinds: return false
   var arg = op.childCursor
   let fn = arg
   skip arg
   if arg.hasMore: return false
+  skip op
+  if op.hasMore and op.finalIrKind == KillV: skip op
+  if op.hasMore: return false
   let params = asRoutine(decl, SkipInclBody).params
   var paths: seq[BorrowInfo] = @[]
-  if not forwardedCallbacks(c, fn, params, args, paths): return false
+  if temp != NoSymId:
+    if fn.exprKind != HderefX or not fn.childCursor.isSymbol or fn.childCursor.symId != temp:
+      return false
+    if not indexedArgument(c, access, params, args, paths): return false
+  elif not forwardedCallbacks(c, fn, params, args, paths):
+    return false
   addInvocations(effects, paths)
   result = true
 
@@ -8941,7 +8987,8 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     var captured = capturedWrites(c)
     if captured.len > 0:
       outer.closureWrites[symId] = move captured
-      outer.closureDecls[symId] = decl
+  if nested:
+    outer.closureDecls[symId] = decl
   if c.p.captures.len > 0: checkClosureCaptures(c, body, outer.captures)
   n = procStart; skip n
   c.p = ensureMove outer

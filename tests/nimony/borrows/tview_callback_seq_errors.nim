@@ -126,3 +126,19 @@ proc moved() =
   discard view.len
 
 moved()
+
+proc runFirst(tasks: seq[Task]) = tasks[0]()
+proc runSecond(tasks: openArray[Task]) = tasks[1]()
+
+proc throughArgument() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  let tasks = @[grow, nop]
+  let other = @[nop, grow]
+  let view = toOpenArray(data)
+  runFirst(tasks)
+  runSecond(other)
+  discard view.len
+
+throughArgument()
