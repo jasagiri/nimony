@@ -52,3 +52,21 @@ proc previous() =
   assert items[1].data[0] == 2
 
 previous()
+
+proc subview() =
+  var a = @[1]
+  var b = @[2]
+  var items: array[4..6, Window] = [Window(data: []), Window(data: []), Window(data: [])]
+  block:
+    let part = toMutOpenArray(items, 5, 6)
+    part[^1] = Window(data: toOpenArray(a))
+    let head = toMutOpenArray(part, 0, 0)
+    head[0].data = toOpenArray(b)
+  assert items[5].data[0] == 2
+  assert items[6].data[0] == 1
+  items[5].data = []
+  b.add 3
+  items[6].data = []
+  a.add 4
+
+subview()

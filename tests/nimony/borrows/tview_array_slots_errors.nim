@@ -45,3 +45,15 @@ proc previous() =
   discard items
 
 previous()
+
+proc subview() =
+  var a = @[1]
+  var items: array[4..6, Window] = [Window(data: []), Window(data: []), Window(data: [])]
+  block:
+    let part = toMutOpenArray(items, 5, 6)
+    part[^1] = Window(data: toOpenArray(a))
+  items[5].data = []
+  a.add 3
+  discard items
+
+subview()

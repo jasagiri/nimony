@@ -6463,42 +6463,58 @@ proc ownsViewStorage(typ: Cursor): bool =
 
 proc fixedArrayElement(c: var FirContext; view, key: Cursor;
                        storage: var Cursor; offset: var int64): bool =
-  ## A full view of a fixed array has the same zero-based offsets as its
-  ## constructor. Only follow immutable descriptors and the system converter.
-  var a = view
-  while a.isSymbol:
-    let local = getLocalInfo(c.typeCache, a.symId)
-    if local.kind != LetY or cursorIsNil(local.val): break
-    a = local.val
-  if a.exprKind in CallKinds:
-    var arg = a.childCursor
-    if not systemInstance(getType(c.typeCache, arg), "toMutOpenArray"): return false
-    skip arg
-    a = arg
-    skip arg
-    if arg.hasMore: return false
-    if a.exprKind == HaddrX: a = a.childCursor
-  var typ = default(Cursor)
-  if not typeBody(c, skipModifier(getType(c.typeCache, a)), typ) or typ.typeKind != ArrayT:
-    return false
-  var err = false
-  let count = asSigned(getArrayLen(typ), err)
-  if err or count <= 0: return false
+  ## Walk constant indices back through immutable views. A slice names
+  ## elements in its input's index space. A whole view starts at zero.
   var index = key
-  let backwards = index.exprKind == DconvX and index.childCursor.isSymbol and
+  var backwards = index.exprKind == DconvX and index.childCursor.isSymbol and
     pool.symString(index.childCursor.symId) == "BackwardsIndex.0." & SystemModuleSuffix
   if backwards: index = locInner(c, index, true)
   if index.kind notin {IntLit, UIntLit}: return false
   var value = zero()
   if not arrayBound(c, index, value): return false
-  let i = asSigned(value, err)
-  if err: return false
-  if backwards:
-    if i <= 0 or i > count: return false
-    offset = count - i
-  else:
-    if i < 0 or i >= count: return false
-    offset = i
+  var indexed = false
+  var a = view
+  for depth in 0 ..< MaxViewSlots:
+    if a.isSymbol:
+      let local = getLocalInfo(c.typeCache, a.symId)
+      if local.kind != LetY or cursorIsNil(local.val): break
+      a = local.val
+    elif a.exprKind in CallKinds:
+      var arg = a.childCursor
+      if not systemInstance(getType(c.typeCache, arg), "toMutOpenArray"): return false
+      skip arg
+      a = arg
+      skip arg
+      if a.exprKind == HaddrX: a = a.childCursor
+      indexed = arg.hasMore
+      if indexed:
+        var lo, hi = zero()
+        if not arrayBound(c, arg, lo): return false
+        skip arg
+        if not arg.hasMore or not arrayBound(c, arg, hi): return false
+        if backwards: value = hi - value + createXint(1'i64)
+        else: value = lo + value
+        if value < lo or value > hi: return false
+        backwards = false
+    else: break
+  var typ = default(Cursor)
+  if not typeBody(c, skipModifier(getType(c.typeCache, a)), typ) or typ.typeKind != ArrayT:
+    return false
+  let count = getArrayLen(typ)
+  if indexed:
+    var bound = typ.childCursor
+    skip bound # array element type
+    if bound.typeKind != RangetypeT: return false
+    bound = bound.childCursor
+    skip bound # ordinal base type
+    var low = zero()
+    if not arrayBound(c, bound, low): return false
+    value = value - low
+  elif backwards:
+    value = count - value
+  var err = false
+  offset = asSigned(value, err)
+  if err or offset < 0 or not (value < count): return false
   storage = a
   result = true
 
