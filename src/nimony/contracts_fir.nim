@@ -6402,6 +6402,22 @@ proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[C
   if op == "@": return true
   if op in ["[]", "len"] and isSeqContainer(skipModifier(getType(c.typeCache, args))):
     return true
+  if op in ["add", "[]="] and mutated.len == 1:
+    let x = if args.exprKind == HaddrX: args.childCursor else: args
+    if isSeqContainer(skipModifier(getType(c.typeCache, x))):
+      var value = args
+      skip value
+      var slot = BorrowSlot(index: -1)
+      if op == "[]=":
+        slot = seqCallbackSlot(c, value)
+        skip value
+      var slots = @[slot]
+      let holder = borrowHolder(c, x, slots)
+      if holder != NoSymId and value.hasMore:
+        var paths: seq[BorrowInfo] = @[]
+        closureBindings(c, value, paths)
+        bindClosure(c, holder, paths, slots)
+      return true
   for arg in mutated:
     let x = if arg.exprKind == HaddrX: arg.childCursor else: arg
     if not isSeqContainer(skipModifier(getType(c.typeCache, x))): continue
