@@ -5573,6 +5573,7 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
     for slot in slots: b.slots.add slot
     c.p.flow.borrows.incl b
 
+proc forwardsSwap(decl: Cursor): bool
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool
 proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
@@ -5761,7 +5762,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
   var captured: seq[Cursor] = @[]
-  let exchanged = mutatedArgs.len == 2 and isSystemSwap(tt)
+  let exchanged = mutatedArgs.len == 2 and forwardsSwap(tt)
   let canExchange = exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2)
   let trackCalls = c.p.nested or c.p.closureWrites.len > 0
   if canExchange and trackCalls:
@@ -6334,6 +6335,39 @@ proc singleOperation(decl: Cursor): Cursor =
   let stmt = op
   skip op
   if not op.hasMore: result = stmt
+
+proc forwardsSwap(decl: Cursor): bool =
+  ## A direct wrapper forwarding its two var parameters in either order
+  ## still exchanges their values. Stop at any other operation.
+  var t = decl
+  for depth in 0 ..< 16:
+    if isSystemSwap(t): return true
+    let op = singleOperation(t)
+    if cursorIsNil(op) or op.exprKind notin CallKinds: return false
+    var arg = op.childCursor
+    if not arg.isSymbol or pool.symIsLocal(arg.symId): return false
+    let fn = arg.symId
+    skip arg
+    if not arg.isSymbol: return false
+    let x = arg.symId
+    skip arg
+    if not arg.isSymbol or arg.symId == x: return false
+    let y = arg.symId
+    skip arg
+    if arg.hasMore: return false
+    var params = asRoutine(t, SkipInclBody).params
+    if not params.isParamsTag: return false
+    params = params.childCursor
+    var count = 0
+    while params.hasMore:
+      let p = takeLocal(params, SkipFinalParRi)
+      if p.typ.typeKind != MutT or (p.name.symId != x and p.name.symId != y): return false
+      inc count
+    if count != 2: return false
+    let callee = tryLoadSym(fn)
+    if callee.status != LacksNothing: return false
+    t = callee.decl
+  result = false
 
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool =
   let stmt = singleOperation(decl)
