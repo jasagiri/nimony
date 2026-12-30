@@ -446,7 +446,7 @@ proc matchesContainer(n: Cursor; head: SymId; includeOpenArray: bool;
 proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): bool =
   var elem = default(Cursor)
   result = matchesContainer(n, pool.symId(MutOpenArrayHeadName), not mutableOnly, elem) and
-    (not viewElementsOnly or (not cursorIsNil(elem) and elem.hasMore and isViewType(elem)))
+    (not viewElementsOnly or (not cursorIsNil(elem) and elem.hasMore and carriesViews(elem)))
 
 proc seqViewElement(n: Cursor): Cursor =
   var elem = default(Cursor)

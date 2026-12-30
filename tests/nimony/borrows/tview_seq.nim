@@ -87,3 +87,15 @@ proc readElement =
   assert addr(saved[0]) == addr(a[0])
 
 readElement()
+
+proc takeOne(dst: var Windows; src: sink Windows) = dst.add src[0]
+
+proc transfer =
+  var a = @[5]
+  var dst: Windows = @[]
+  takeOne(dst, @[toOpenArray(a)])
+  assert dst[0][0] == 5
+  dst = @[]
+  a.add 6
+
+transfer()

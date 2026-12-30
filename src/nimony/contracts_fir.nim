@@ -5471,7 +5471,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
         else:
           mutatesUnknown = true
     elif pk == SinkT:
-      if isViewType(skipModifier(param.typ)): viewSinks.add n
+      if carriesViews(skipModifier(param.typ)): viewSinks.add n
       # The callee may free what it is given, like an assignment to `n` would,
       # under a borrow or a `lent` temp not read yet or passed on before.
       checkMovedOut c, n, "passed to a 'sink' parameter", heldTemps & c.p.lentTemps, true

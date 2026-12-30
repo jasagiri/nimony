@@ -165,3 +165,40 @@ proc readElement =
   discard saved.len
 
 readElement()
+
+proc takeOne(dst: var Windows; src: sink Windows) = dst.add src[0]
+
+proc transfer =
+  var a = @[1]
+  var dst: Windows = @[]
+  block:
+    var src: Windows = @[toOpenArray(a)]
+    takeOne(dst, src)
+  a.add 2
+  discard dst.len
+
+proc storeAndRaise(dst: var Windows; src: sink Windows) {.raises.} =
+  dst.add src[0]
+  raise IOError
+
+proc failedTransfer =
+  var a = @[1]
+  var dst: Windows = @[]
+  try: storeAndRaise(dst, @[toOpenArray(a)])
+  except: discard
+  a.add 2
+  discard dst.len
+
+proc nestedStore =
+  var a = @[1]
+  let empty: Windows = @[]
+  var dst = [empty]
+  block:
+    let view = toMutOpenArray(dst)
+    view[0] = @[toOpenArray(a)]
+  a.add 2
+  discard dst.len
+
+transfer()
+failedTransfer()
+nestedStore()
