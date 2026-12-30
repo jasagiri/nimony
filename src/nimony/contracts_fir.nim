@@ -186,7 +186,7 @@ type
                                        # per-exit state accumulation (journaled).
     tries: seq[TryBorrows]
     captures: seq[ViewCapture]
-    closureWrites: Table[SymId, seq[Cursor]]  # writes through a closure environment
+    closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
     cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
@@ -5401,30 +5401,32 @@ proc recordRaiseBorrows(c: var FirContext)
 proc storeThroughElements(c: var FirContext; view, value: Cursor;
                           carried: openArray[BorrowInfo])
 
-proc addClosureWrite(dest: var seq[Cursor]; path: Cursor) =
+proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
   for old in dest:
-    if sameTrees(old, path): return
-  dest.add path
+    if sameTrees(old.loc, b.loc) and old.slots == b.slots: return
+  dest.add b
 
-proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[Cursor]) =
+proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
   if not fn.isSymbol: return
   if fn.symId in c.p.closureWrites:
-    for path in c.p.closureWrites.getOrQuit(fn.symId):
-      addClosureWrite(dest, path)
+    for b in c.p.closureWrites.getOrQuit(fn.symId):
+      addClosureWrite(dest, b)
   for b in c.p.flow.borrows:
     if b.onCall and b.borrower == fn.symId:
-      addClosureWrite(dest, b.loc)
+      addClosureWrite(dest, b)
 
 proc bindClosure(c: var FirContext; name: SymId; value: Cursor; fixed: bool) =
   if c.p.closureWrites.len == 0: return
-  var paths: seq[Cursor] = @[]
+  var paths: seq[BorrowInfo] = @[]
   closureWritesOf(c, value, paths)
   if fixed:
     if paths.len > 0: c.p.closureWrites[name] = move paths
   else:
     c.p.flow.borrows.endBorrowsOf(name, callsOnly = true)
     for path in paths:
-      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: path, onCall: true)
+      var b = path
+      b.borrower = name
+      c.p.flow.borrows.incl b
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
@@ -5588,10 +5590,12 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var captured: seq[Cursor] = @[]
   if c.p.closureWrites.len > 0:
     # The callee can invoke any callback argument before it returns.
+    var effects: seq[BorrowInfo] = @[]
     var fn = callCursor
     while fn.hasMore:
-      closureWritesOf(c, fn, captured)
+      closureWritesOf(c, fn, effects)
       skip fn
+    for b in effects: captured.add b.loc
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
     if needsBorrowCheck or (captured.len > 0 and args.hasMore):
@@ -7954,7 +7958,7 @@ proc checkClosureCaptures(c: var FirContext; body: Cursor; outer: var seq[ViewCa
       buildErr c, use.info, "closure capturing borrowed " & kind & " '" &
         asNimCode(sym) & "' may escape its scope"
 
-proc capturedWrites(c: var FirContext): seq[Cursor] =
+proc capturedWrites(c: var FirContext): seq[BorrowInfo] =
   ## An enclosing routine can borrow a variable after declaring a
   ## closure that writes to it. Check these writes when the closure runs.
   result = @[]
@@ -7969,7 +7973,7 @@ proc capturedWrites(c: var FirContext): seq[Cursor] =
     var base = path
     while isSelector(base): base = base.childCursor
     if not base.isSymbol or base.symId != root.symId: path = root
-    addClosureWrite(result, path)
+    addClosureWrite(result, BorrowInfo(loc: path, onCall: true))
 
 proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   var call = freshCall()
