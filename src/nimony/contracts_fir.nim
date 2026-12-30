@@ -912,7 +912,10 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool
   while f.hasMore:
     if t.typeKind == TupleT:
       let elem = getTupleFieldType(f)
-      if carriesViews(elem): slots.add (BorrowSlot(index: index), elem)
+      # A tuple can retain element references alongside view descriptors.
+      # Rebinding one descriptor must not release a sibling's reference.
+      if elem.typeKind in {MutT, OutT, LentT} or carriesViews(elem):
+        slots.add (BorrowSlot(index: index), elem)
     elif isLocal(f.symKind):
       let field = asLocal(f)
       if carriesViews(field.typ): slots.add (BorrowSlot(field: field.name.symId), field.typ)

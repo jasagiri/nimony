@@ -28,3 +28,21 @@ proc test() =
   assert firstValue(small).item == 9
 
 test()
+
+func mixed(a: var seq[int]): tuple[item: lent int, view: openArray[int]] =
+  result = (item: a[0], view: toOpenArray(a))
+
+proc replace() =
+  var a = @[3]
+  var b = @[5]
+  block:
+    var x = mixed(a)
+    x.view = toOpenArray(b)
+    assert x.item == 3
+    assert x.view[0] == 5
+    x = mixed(b)
+    a.add 7
+    assert x.item == 5
+  b.add 9
+
+replace()
