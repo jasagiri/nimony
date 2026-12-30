@@ -32,3 +32,19 @@ proc release =
   a.add 4  # all possible copies are gone
 
 release()
+
+type Nested = object
+  h: Holder
+
+proc advance(n: var Nested) = update(n.h)
+
+proc releaseNested =
+  var a = @[1]
+  var n = Nested(h: Holder(left: toOpenArray(a), right: [], pos: 0))
+  advance(n)
+  n.h.left = []
+  assert n.h.right[0] == 1
+  n.h.right = []
+  a.add 2
+
+releaseNested()

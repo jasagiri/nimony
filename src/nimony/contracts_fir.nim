@@ -5842,14 +5842,13 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor) =
   for b in c.p.flow.borrows:
     if b.borrower == holder and insideHolder(b.slots, path): affected.add b
   if affected.len == 0: return
-  var fields: seq[ViewField] = @[]
-  if not viewFields(c, getType(c.typeCache, n), fields): fields.setLen 0
+  let paths = viewPaths(c, getType(c.typeCache, n))
   for b in affected:
     let start = b.slots.len - path.len
-    for i in 0 ..< max(1, fields.len):
+    for i in 0 ..< max(1, paths.len):
       var extra = b
-      extra.slots.setLen 0
-      if fields.len > 0: extra.slots.add fields[i].slot
+      if paths.len > 0: extra.slots = paths[i]
+      else: extra.slots.setLen 0
       for j in start ..< b.slots.len: extra.slots.add b.slots[j]
       c.p.flow.borrows.incl extra
 
