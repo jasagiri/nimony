@@ -5606,6 +5606,48 @@ proc markTupleDestInit(c: var FirContext; n: Cursor) =
     else: markTupleDestInit(c, e)
     skip e
 
+proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
+                  call: var CallContext) =
+  let root = locRootSym(c, n)
+  if root != NoSymId and outlivesProc(c, root):
+    checkBorrowOutlivesProc(c, value, carried)
+    if root == c.p.resultSym: checkResultBorrow(c, value, carried)
+
+  # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
+  # `let outer = toOpenArray(a)` form does in `traverseLocal`. `result` is
+  # included: it is never `kill`ed, so the scope-exit check below cannot judge
+  # it (the escape checks above have the final say on that), but the borrow
+  # it holds lasts until the proc returns, and `result = toOpenArray(s); s.add x`
+  # would hand the caller a view into reallocated storage. Globals and `var`
+  # parameters stay out: a global is shared storage this analysis does not
+  # follow, and a `var openArray` parameter cannot be replaced at all.
+  var holder = extractSymIdForStore(n)
+  var slots: seq[BorrowSlot] = @[]
+  if holder == NoSymId:
+    # Only a by-value path into a local is a store to that local. Stop at
+    # indirections, e.g. assigning to `p[].view` does not rebind `p`.
+    var base = n
+    while base.exprKind in {DotX, TupatX, ArratX}:
+      slots.add borrowSlot(c, base)
+      base = base.childCursor
+    if base.isSymbol: holder = base.symId
+  if holder != NoSymId and (holder == c.p.resultSym or not outlivesProc(c, holder)):
+    # What the value carries is asked *before* the destination's own borrow
+    # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
+    # what it borrowed instead of ending up borrowing from itself.
+    var fromItself = false
+    for b in carried:
+      if overlaps(c, n, true, b.loc, true): fromItself = true
+    if not fromItself:
+      call.borrower = holder
+      c.p.flow.borrows.endBorrowsOf(holder, slots)
+      for b in carried:
+        if borrowMode(c, b.loc).isTracked:
+          var b = b
+          b.borrower = holder
+          for slot in slots: b.slots.add slot
+          c.p.flow.borrows.incl b
+
 proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: Cursor;
                 call: var CallContext) =
   ## The store half of an assignment, after its value has been analysed: `n`
@@ -5628,14 +5670,9 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
   c.p.writes.add n
-  let canCarry = canCarryBorrow(c, valueStart)
-  var carried: seq[BorrowInfo] = @[]
-  if canCarry:
-    carried = borrowsCarriedBy(c, valueStart)
-    let root = locRootSym(c, n)
-    if root != NoSymId and outlivesProc(c, root):
-      checkBorrowOutlivesProc(c, valueStart, carried)
-      if root == c.p.resultSym: checkResultBorrow(c, valueStart, carried)
+  if canCarryBorrow(c, valueStart):
+    let carried = borrowsCarriedBy(c, valueStart)
+    storeBorrows(c, n, valueStart, carried, call)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
   let written = writtenRootOf(c.typeCache, n, c.p.aliasInits)
@@ -5643,41 +5680,6 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   # Now handle the destination (a Symbol; the NJVL `(v symId version)` form
   # is no longer produced, see the `VV` branch of `traverseStmt`)
   let destSymId = extractSymIdForStore(n)
-  # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
-  # `let outer = toOpenArray(a)` form does in `traverseLocal`. `result` is
-  # included: it is never `kill`ed, so the scope-exit check below cannot judge
-  # it (the escape checks above have the final say on that), but the borrow
-  # it holds lasts until the proc returns, and `result = toOpenArray(s); s.add x`
-  # would hand the caller a view into reallocated storage. Globals and `var`
-  # parameters stay out: a global is shared storage this analysis does not
-  # follow, and a `var openArray` parameter cannot be replaced at all.
-  var holder = destSymId
-  var slots: seq[BorrowSlot] = @[]
-  if holder == NoSymId and n.exprKind in {DotX, TupatX, ArratX} and canCarry:
-    # Only a by-value path into a local is a store to that local. Stop at
-    # indirections, e.g. assigning to `p[].view` does not rebind `p`.
-    var base = n
-    while base.exprKind in {DotX, TupatX, ArratX}:
-      slots.add borrowSlot(c, base)
-      base = base.childCursor
-    if base.isSymbol: holder = base.symId
-  if canCarry and holder != NoSymId and
-     (holder == c.p.resultSym or not outlivesProc(c, holder)):
-    # What the value carries is asked *before* the destination's own borrow
-    # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
-    # what it borrowed instead of ending up borrowing from itself.
-    var fromItself = false
-    for b in carried:
-      if overlaps(c, n, true, b.loc, true): fromItself = true
-    if not fromItself:
-      call.borrower = holder
-      c.p.flow.borrows.endBorrowsOf(holder, slots)
-      for b in carried:
-        if borrowMode(c, b.loc).isTracked:
-          var b = b
-          b.borrower = holder
-          for slot in slots: b.slots.add slot
-          c.p.flow.borrows.incl b
   if destSymId != NoSymId:
     let symId = destSymId
     if n.kind == Symbol: checkSharedAccess c, n
