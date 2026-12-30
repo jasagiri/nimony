@@ -92,3 +92,14 @@ proc saved =
 
 branch(true)
 saved()
+
+proc changed =
+  var a = @[1]
+  var f: Task = noop
+  proc apply() {.closure.} = f()
+  f = proc() {.closure.} = a.add 2
+  let v = toOpenArray(a)
+  apply()
+  discard v.len
+
+changed()

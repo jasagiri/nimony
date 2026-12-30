@@ -66,3 +66,14 @@ proc rebound(flag: bool) =
 
 rebound(true)
 rebound(false)
+
+proc changed =
+  var a = @[1]
+  var f = proc() {.closure.} = a.add 2
+  proc apply() {.closure.} = f()
+  f = noop
+  let v = toOpenArray(a)
+  apply()
+  assert v.len == 1
+
+changed()

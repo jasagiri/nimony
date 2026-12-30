@@ -135,10 +135,13 @@ type
     field*: SymId      ## object field, or NoSymId for a positional element
     index*: int64      ## zero-based, -1 for a dynamic array index
 
+  CallEffect* = enum
+    NoCallEffect, WritesOnCall, CallsOnCall, InheritedWrite
+
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
     loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
-    onCall*: bool      ## delayed write, checked only on invoking the holder
+    onCall*: CallEffect  ## checked only on invoking the holder
     slots*: seq[BorrowSlot]  ## within borrower, innermost first
     loc*: Cursor       ## the borrowed location, as the lowered module writes
                        ## it; `contracts_fir` reads root, fields and indices
@@ -172,7 +175,7 @@ iterator held*(x: Borrows): BorrowInfo =
   ## Delayed writes follow the same control-flow joins and scope exits,
   ## but naming a closure does not keep its captured storage borrowed.
   for b in x.s:
-    if not b.onCall: yield b
+    if b.onCall == NoCallEffect: yield b
 
 func len*(x: Borrows): int {.inline.} = x.s.len
 
@@ -200,7 +203,7 @@ func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot]
   ## The holder died or was rebound, possibly just one of its fields.
   var i = 0
   while i < x.s.len:
-    if x.s[i].borrower == borrower and (not callsOnly or x.s[i].onCall) and
+    if x.s[i].borrower == borrower and (not callsOnly or x.s[i].onCall != NoCallEffect) and
         overwritten(x.s[i].slots, slots):
       x.delAt i
     else: inc i
@@ -337,7 +340,12 @@ func inheritInits*(dst: var FlowState; src: FlowState) =
   for s in src.inits.snapshot:
     dst.inits.incl s
   for b in src.borrows:
-    if b.onCall: dst.borrows.incl b
+    # The outer variable can be rebound before this routine runs.
+    # Keep its old writes for checks inside the body only.
+    if b.onCall in {WritesOnCall, InheritedWrite}:
+      var inherited = b
+      inherited.onCall = InheritedWrite
+      dst.borrows.incl inherited
 
 proc joinSnap*(a, b: FlowSnap): FlowSnap =
   ## The lattice join (⊔): a var is initialized only if init on both sides, and

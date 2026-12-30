@@ -186,6 +186,8 @@ type
                                        # per-exit state accumulation (journaled).
     tries: seq[TryBorrows]
     captures: seq[ViewCapture]
+    nested: bool
+    capturedCalls: seq[BorrowInfo]  # calls through enclosing mutable variables
     closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
@@ -5403,20 +5405,25 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
 
 proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
   for old in dest:
-    if sameTrees(old.loc, b.loc) and old.slots == b.slots: return
+    if old.onCall == b.onCall and sameTrees(old.loc, b.loc) and old.slots == b.slots: return
   dest.add b
 
 proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
   if not fn.isSymbol: return
+  if c.p.nested and pool.symIsLocal(fn.symId):
+    let local = getLocalInfo(c.typeCache, fn.symId)
+    if local.crossedProc > 0 and local.kind == VarY and
+        skipProcTypeToParams(local.typ).isParamsTag:
+      addClosureWrite(dest, BorrowInfo(loc: fn, onCall: CallsOnCall))
   if fn.symId in c.p.closureWrites:
     for b in c.p.closureWrites.getOrQuit(fn.symId):
       addClosureWrite(dest, b)
   for b in c.p.flow.borrows:
-    if b.onCall and b.borrower == fn.symId:
+    if b.onCall != NoCallEffect and b.borrower == fn.symId:
       addClosureWrite(dest, b)
 
 proc bindClosure(c: var FirContext; name: SymId; value: Cursor; fixed: bool) =
-  if c.p.closureWrites.len == 0: return
+  if not c.p.nested and c.p.closureWrites.len == 0: return
   var paths: seq[BorrowInfo] = @[]
   closureWritesOf(c, value, paths)
   if fixed:
@@ -5588,14 +5595,27 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
   var captured: seq[Cursor] = @[]
-  if c.p.closureWrites.len > 0:
+  if c.p.nested or c.p.closureWrites.len > 0:
     # The callee can invoke any callback argument before it returns.
     var effects: seq[BorrowInfo] = @[]
     var fn = callCursor
     while fn.hasMore:
       closureWritesOf(c, fn, effects)
       skip fn
-    for b in effects: captured.add b.loc
+    # A captured variable is looked up when the closure runs. A local
+    # alias can point back to the same closure, so add each effect once.
+    var i = 0
+    while i < effects.len:
+      let b = effects[i]
+      inc i
+      if b.onCall == CallsOnCall:
+        if getLocalInfo(c.typeCache, b.loc.symId).crossedProc > 0:
+          addClosureWrite(c.p.capturedCalls, b)
+        else:
+          closureWritesOf(c, b.loc, effects)
+      else:
+        captured.add b.loc
+        if b.onCall == WritesOnCall: written.add b.loc
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
     if needsBorrowCheck or (captured.len > 0 and args.hasMore):
@@ -5604,7 +5624,6 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     let temps = c.p.lentTemps
     for path in captured:
       checkBorrowConflict(c, path, callCursor.info, lentTemps = temps)
-      written.add path
   # A callee can copy a view within a mutable argument before raising.
   # Preserve those possible copies on both exits, before a normal return
   # can overwrite the holder or the following `unknown` is reached.
@@ -7961,7 +7980,7 @@ proc checkClosureCaptures(c: var FirContext; body: Cursor; outer: var seq[ViewCa
 proc capturedWrites(c: var FirContext): seq[BorrowInfo] =
   ## An enclosing routine can borrow a variable after declaring a
   ## closure that writes to it. Check these writes when the closure runs.
-  result = @[]
+  result = c.p.capturedCalls
   for i in 0 ..< c.p.writes.len:
     let w = c.p.writes[i]
     if w.kind notin {DirectWrite, SinkArgument}: continue
@@ -7973,7 +7992,7 @@ proc capturedWrites(c: var FirContext): seq[BorrowInfo] =
     var base = path
     while isSelector(base): base = base.childCursor
     if not base.isSymbol or base.symId != root.symId: path = root
-    addClosureWrite(result, BorrowInfo(loc: path, onCall: true))
+    addClosureWrite(result, BorrowInfo(loc: path, onCall: WritesOnCall))
 
 proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   var call = freshCall()
@@ -7983,7 +8002,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   # cannot inherit a statement from whatever came before it.
   var p = ProcCon(flow: initFlowState(), tr: initFlowTracker(),
                   tempStart: initTable[SymId, int](),
-                  noDestroy: nested and c.p.noDestroy,
+                  nested: nested, noDestroy: nested and c.p.noDestroy,
                   currentProcStart: decl, stmtContext: decl.info,
                   ownOlds: initTable[string, VarId]())
   # Seed with the enclosing init-set only for genuinely nested procs (closures),
@@ -8104,7 +8123,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
           buildErr c, info, "cannot prove that " & asNimCode(sym) & " has been initialized"
   else:
     skip n
-  if nested and c.p.writes.len > 0:
+  if nested and (c.p.writes.len > 0 or c.p.capturedCalls.len > 0):
     var captured = capturedWrites(c)
     if captured.len > 0: outer.closureWrites[symId] = move captured
   if c.p.captures.len > 0: checkClosureCaptures(c, body, outer.captures)
