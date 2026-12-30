@@ -2858,6 +2858,43 @@ before the view is read. An ordinary assignment or constructor can
 still copy a value. The owner must keep its storage until the borrow
 ends, even when no later expression names the owner directly.
 
+### Sequences of views and closures
+
+A sequence owns its buffer. A view stored in that buffer still borrows
+its underlying data. Copying the sequence, storing it in another object
+or taking one of its elements can keep that borrow alive.
+
+  ```nim
+  proc sumWindows(): int =
+    var data = @[3, 5, 7]
+    block:
+      let windows = @[data.toOpenArray(0, 1), data.toOpenArray(1, 2)]
+      proc total(): int {.closure.} =
+        result = 0
+        for w in windows:
+          for i in 0 ..< w.len:
+            result += w[i]
+      result = total()
+    data.add 11
+
+  discard sumWindows()
+  ```
+
+The two windows share the middle element. The local call to `total`
+can read both windows, and the enclosing block ends their borrows
+before `data.add`. Returning `total` would allow a later call to read
+a view of storage that has gone out of scope.
+
+A closure that changes an owner also matters at the point of invocation.
+For example, calling a local procedure that appends to `data` while
+`windows` is live conflicts with the borrow. When a closure calls a
+mutable callback field, the field can be replaced between the closure's
+declaration and its invocation.
+
+An iterator value can keep its arguments after a loop finishes. It
+cannot take an argument that carries views. A loop that calls the
+iterator directly can still borrow those arguments.
+
 ### `establishesBorrow` pragma
 
 A routine marked `establishesBorrow`:idx: declares that its result keeps aliasing
