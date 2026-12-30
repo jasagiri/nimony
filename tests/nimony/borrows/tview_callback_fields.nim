@@ -47,3 +47,14 @@ proc afterScope =
   assert v.len == 1
 
 afterScope()
+
+proc exchange =
+  var a = @[1]
+  proc grow() {.closure.} = a.add 2
+  var hooks = Hooks(left: grow, right: noop)
+  let v = toOpenArray(a)
+  swap(hooks.left, hooks.right)
+  hooks.left()
+  assert v.len == 1
+
+exchange()

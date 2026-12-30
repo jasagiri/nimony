@@ -5482,6 +5482,14 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
     for slot in slots: b.slots.add slot
     c.p.flow.borrows.incl b
 
+proc isSystemSwap(typ: Cursor): bool =
+  if typ.typeKind != FuncT: return false
+  let origin = asRoutine(typ).typevars
+  result = origin.typeKind == AtT and origin.childCursor.isSymbol and
+    pool.symString(origin.childCursor.symId) == "swap.0." & SystemModuleSuffix
+
+proc exchangeCallbacks(c: var FirContext; a, b: Cursor)
+
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
   ## `named`: the variables the call writes by name (`isBarrierCall`).
@@ -5643,6 +5651,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     firstArg = false
   var captured: seq[Cursor] = @[]
   if c.p.nested or c.p.closureWrites.len > 0:
+    if mutatedArgs.len == 2 and isSystemSwap(tt):
+      exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1])
     # The callee can invoke any callback argument before it returns.
     var effects: seq[BorrowInfo] = @[]
     var fn = callCursor
@@ -6182,6 +6192,21 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       if base.exprKind in {DotX, TupatX, ArratX}: slots.add borrowSlot(c, base)
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
+
+proc exchangeCallbacks(c: var FirContext; a, b: Cursor) =
+  # system.swap exchanges the values without invoking either one.
+  # Read both paths before replacing any slot, including in the same object.
+  let x = if a.exprKind == HaddrX: a.childCursor else: a
+  let y = if b.exprKind == HaddrX: b.childCursor else: b
+  var left, right: seq[BorrowInfo] = @[]
+  closureBindings(c, x, left)
+  closureBindings(c, y, right)
+  if left.len == 0 and right.len == 0: return
+  var xs, ys: seq[BorrowSlot] = @[]
+  let xRoot = borrowHolder(c, x, xs)
+  let yRoot = borrowHolder(c, y, ys)
+  if xRoot != NoSymId: bindClosure(c, xRoot, right, xs)
+  if yRoot != NoSymId: bindClosure(c, yRoot, left, ys)
 
 func matchingSlots(a, b: openArray[BorrowSlot]): bool =
   ## Compare from the root. A call on x[i] might change x[0].field.

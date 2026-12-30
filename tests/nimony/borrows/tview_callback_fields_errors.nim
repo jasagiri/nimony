@@ -43,3 +43,14 @@ proc afterScope =
   discard v.len
 
 afterScope()
+
+proc exchange =
+  var a = @[1]
+  proc grow() {.closure.} = a.add 2
+  var hooks = Hooks(left: grow, right: noop)
+  swap(hooks.left, hooks.right)
+  let v = toOpenArray(a)
+  hooks.right()
+  discard v.len
+
+exchange()
