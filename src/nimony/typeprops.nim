@@ -491,11 +491,20 @@ proc varIsTheView*(n: Cursor): bool =
     if hasPragma(impl.pragmas, ViewP): return true
     n = impl.body # an alias, if a symbol
 
+proc arrayDescriptor(n: Cursor): Cursor =
+  ## A sequence may wrap a descriptor in more than one owning buffer.
+  ## Stop at the descriptor, including when it views other descriptors.
+  result = n
+  while not cursorIsNil(result) and not isArrayView(result):
+    result = seqViewElement(result)
+
 proc copiesSeqDescriptor*(collection, elem: Cursor): bool =
   ## Copying an openArray descriptor keeps its referent, not the slot
   ## that held it. A view of the slots themselves has a different type.
-  let source = seqViewElement(collection)
-  result = not cursorIsNil(source) and sameTrees(source, elem) and isArrayView(source)
+  let source = arrayDescriptor(seqViewElement(collection))
+  if cursorIsNil(source): return false
+  let target = arrayDescriptor(elem)
+  result = not cursorIsNil(target) and sameTrees(source, target)
 
 proc canBackSeqViews*(param, ret: Cursor): bool =
   ## An element of the returned seq can view storage inside the first

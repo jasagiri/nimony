@@ -55,3 +55,24 @@ proc writeFinally =
 
 writeRows()
 writeFinally()
+
+func firstRow(x: Pages): Windows = x[0]
+func slots(x: Pages): openArray[openArray[int]] = toOpenArray(x[0])
+
+proc copyRow =
+  var a = @[1]
+  var x: Pages = @[@[toOpenArray(a)]]
+  let y = firstRow(x)
+  x = @[]
+  a.add 2
+  discard y.len
+
+proc viewSlots =
+  var a = @[1]
+  var x: Pages = @[@[toOpenArray(a)]]
+  let y = slots(x)
+  x = @[]
+  discard y.len
+
+copyRow()
+viewSlots()

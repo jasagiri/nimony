@@ -33,3 +33,16 @@ proc clearRows =
   a.add 6
 
 clearRows()
+
+func firstRow(x: Pages): Windows = x[0]
+
+proc copyRow =
+  var a = @[7]
+  var saved: Windows = @[]
+  block:
+    var x: Pages = @[@[toOpenArray(a)]]
+    saved = firstRow(x)
+    x = @[]
+  assert addr(saved[0][0]) == addr(a[0])
+
+copyRow()
