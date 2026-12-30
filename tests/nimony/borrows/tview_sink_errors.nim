@@ -22,3 +22,10 @@ proc takeField(o: sink Owned): openArray[int] = toOpenArray(o.data)
 
 discard take("abc")
 discard takeField(Owned(data: [1, 2]))
+
+proc replace(h: var Holder; x: sink openArray[int]) =
+  h.data = x
+
+proc putLocal(p: var ptr UncheckedArray[openArray[int]]) =
+  var a = @[1]
+  p[0] = toOpenArray(a)

@@ -10,3 +10,14 @@ proc consume =
   assert saved[0] == 1
 
 consume()
+
+type Holder = object
+  data: openArray[int]
+
+proc append =
+  var a = @[1]
+  var items: seq[Holder] = @[]
+  items.add Holder(data: toOpenArray(a))
+  assert items[0].data[0] == 1
+
+append()

@@ -1038,7 +1038,8 @@ proc borrowedName(c: var FirContext; root: SymId): string =
   else: "'" & asNimCode(root) & "'"
 
 proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
-                            carried: openArray[BorrowInfo]; target = NoSymId) =
+                            carried: openArray[BorrowInfo]; target = NoSymId;
+                            rawStore = false) =
   ## A borrow must not outlive what it borrows from. `g = toOpenArray(a)` for a
   ## local `a` leaves `g` pointing into a dead frame, which no amount of
   ## mutation checking downstream can catch — by then the owner is gone.
@@ -1055,9 +1056,13 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
     # copy/sink hook, whose caller tracks the transfer) adds no new source.
     if target != NoSymId and target != c.p.resultSym and
         isParamLike(localInfoOf(c, root).kind):
-      if b.loc.exprKind notin CallKinds and
-          (target == root or (c.p.inHook and isParamLike(localInfoOf(c, target).kind))):
-        continue
+      if b.loc.exprKind notin CallKinds:
+        if target == root: continue
+        if isParamLike(localInfoOf(c, target).kind):
+          # A sink can transfer a descriptor into raw element storage,
+          # e.g. seq.add writes s.data[i]. This does not rebind s itself.
+          if c.p.inHook or (rawStore and localInfoOf(c, root).typ.typeKind == SinkT):
+            continue
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; a parameter borrow can only escape via the result"
       break
@@ -5872,7 +5877,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
     return
   let root = locRootSym(c, n)
   if root != NoSymId and outlivesProc(c, root):
-    checkBorrowOutlivesProc(c, value, carried, root)
+    checkBorrowOutlivesProc(c, value, carried, root, throughPointer(c, n, {PtrT}))
     if root == c.p.resultSym: checkResultBorrow(c, value, carried)
 
   # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
