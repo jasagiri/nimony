@@ -189,6 +189,7 @@ type
     nested: bool
     capturedCalls: seq[BorrowInfo]  # calls through enclosing mutable variables
     closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
+    closureDecls: Table[SymId, Cursor]  # lowered declarations of the corresponding nested routines
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
     cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
@@ -5792,10 +5793,15 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var captured: seq[Cursor] = @[]
   let trackCalls = c.p.nested or c.p.closureWrites.len > 0
   var knownDecl = tt
+  var resolved = callCursor
   if (trackCalls or mutatedArgs.len == 2) and tt.typeKind == ProctypeT and callCursor.isSymbol:
     let local = getLocalInfo(c.typeCache, callCursor.symId)
     if local.kind == LetY and not cursorIsNil(local.val) and local.val.isSymbol:
-      knownDecl = getType(c.typeCache, local.val)
+      resolved = local.val
+      knownDecl = getType(c.typeCache, resolved)
+  # A nested routine's type may still refer to its pre-lowering syntax.
+  if resolved.isSymbol and resolved.symId in c.p.closureDecls:
+    knownDecl = c.p.closureDecls.getOrQuit(resolved.symId)
   let exchanged = mutatedArgs.len == 2 and forwardsSwap(knownDecl)
   let canExchange = exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2)
   # A conditional swap can send either callback to either destination.
@@ -8566,6 +8572,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     p.aliased = c.p.aliased
     p.aliasInits = c.p.aliasInits
     p.closureWrites = c.p.closureWrites
+    p.closureDecls = c.p.closureDecls
   var outer = move c.p
   c.p = ensureMove p
   let procStart = n
@@ -8674,7 +8681,9 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     skip n
   if nested and (c.p.writes.len > 0 or c.p.capturedCalls.len > 0):
     var captured = capturedWrites(c)
-    if captured.len > 0: outer.closureWrites[symId] = move captured
+    if captured.len > 0:
+      outer.closureWrites[symId] = move captured
+      outer.closureDecls[symId] = decl
   if c.p.captures.len > 0: checkClosureCaptures(c, body, outer.captures)
   n = procStart; skip n
   c.p = ensureMove outer

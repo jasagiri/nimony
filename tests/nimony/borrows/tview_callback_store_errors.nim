@@ -130,3 +130,16 @@ proc captured() =
   discard view.len
 
 captured()
+
+proc inBranch(flag: bool) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var hooks = Hooks(before: idle, after: idle)
+  proc update() {.closure.} =
+    if flag: hooks.before = grow
+  update()
+  let view = toOpenArray(data)
+  hooks.before()
+  discard view.len
+
+inBranch(true)
