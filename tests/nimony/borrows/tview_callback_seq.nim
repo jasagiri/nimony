@@ -86,3 +86,18 @@ proc readSlice() =
   assert view.len == 1
 
 readSlice()
+
+proc updateSlice() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var tasks: seq[Task] = @[grow, idle]
+  let view = toOpenArray(data)
+  block:
+    let v = toMutOpenArray(tasks)
+    v[0] = idle
+    v[1] = grow
+    v[0]()
+  tasks[0]()
+  assert view.len == 1
+
+updateSlice()

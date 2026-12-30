@@ -6456,6 +6456,32 @@ proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool) 
     inc keep
   paths.setLen keep
 
+proc bindCallbackElement(c: var FirContext; view, key: Cursor;
+                         fields: openArray[BorrowSlot]; paths: openArray[BorrowInfo]) =
+  ## A mutable view is a descriptor. Its element lives in the original
+  ## container, even if the descriptor is about to leave scope.
+  var storage = default(Cursor)
+  var offset = -1'i64
+  if fixedArrayElement(c, view, key, storage, offset, includeSeq = true):
+    var slots = @fields
+    slots.add BorrowSlot(index: offset)
+    let holder = borrowHolder(c, storage, slots)
+    if holder != NoSymId: bindClosure(c, holder, paths, slots)
+  elif paths.len > 0:
+    # A dynamic store cannot definitely replace a previous callback.
+    var possible: seq[Cursor] = @[]
+    if isSeqContainer(skipModifier(getType(c.typeCache, view))):
+      possible.add view
+    else:
+      for b in borrowsCarriedBy(c, view):
+        if borrowMode(c, b.loc).isTracked:
+          possible.add nextSelector(c, b.loc, true)
+    for item in possible:
+      var slots = @fields
+      slots.add BorrowSlot(index: -1)
+      let holder = borrowHolder(c, item, slots)
+      if holder != NoSymId: bindClosure(c, holder, paths, slots, false)
+
 proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArray[Cursor]): bool =
   ## Constructing or indexing a sequence preserves the callbacks without
   ## executing them. Other mutations can change the positions of elements.
@@ -6467,22 +6493,21 @@ proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArr
     if isSeqContainer(typ) or isArrayView(typ) or typ.typeKind == ArrayT: return true
   if op in ["add", "[]="] and mutated.len == 1:
     let x = if args.exprKind == HaddrX: args.childCursor else: args
-    if isSeqContainer(skipModifier(getType(c.typeCache, x))):
+    let typ = skipModifier(getType(c.typeCache, x))
+    if isSeqContainer(typ) or (op == "[]=" and isMutOpenArray(typ)):
       var value = args
       skip value
-      var slot = BorrowSlot(index: -1)
-      if op == "[]=":
-        slot = seqCallbackSlot(c, value)
-        skip value
+      let key = value
+      if op == "[]=": skip value
       if not value.hasMore: return false
       var paths: seq[BorrowInfo] = @[]
       closureBindings(c, value, paths)
-      if op == "add":
-        if paths.len == 0: return true
-        slot.index = initialSeqLength(c, x)
-      var slots = @[slot]
-      let holder = borrowHolder(c, x, slots)
-      if holder != NoSymId: bindClosure(c, holder, paths, slots)
+      if op == "[]=":
+        bindCallbackElement(c, x, key, [], paths)
+      elif paths.len > 0:
+        var slots = @[BorrowSlot(index: initialSeqLength(c, x))]
+        let holder = borrowHolder(c, x, slots)
+        if holder != NoSymId: bindClosure(c, holder, paths, slots)
       return true
   for arg in mutated:
     let x = if arg.exprKind == HaddrX: arg.childCursor else: arg
