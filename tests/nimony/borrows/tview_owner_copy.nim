@@ -92,3 +92,18 @@ proc arguments =
 
 constructed()
 arguments()
+
+proc inspect(v: openArray[int]; value: int) =
+  assert v[0] == 1
+  assert value == 2
+
+proc hoisted =
+  var a = @[5]
+  var b = @[1]
+  check(a, Box(data: a))
+  inspect(b, (block:
+    var x = b
+    x[0] = 2
+    x[0]))
+
+hoisted()

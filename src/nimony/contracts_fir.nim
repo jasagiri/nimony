@@ -168,6 +168,9 @@ type
     raised: Borrows         # borrows reaching the handler or finally
     mayRaise: bool          # the fin may start a borrow on the way out
 
+  WriteKind = enum
+    DirectWrite, SinkArgument, OwningRead
+
   ProcCon = object
     ## What is known inside the routine being analysed. `traverseProc` swaps
     ## in a fresh one and restores the enclosing routine's on the way out; the
@@ -186,8 +189,9 @@ type
                                        # moved-from memory, so a `notnil` field
                                        # may legitimately be set to `nil` there.
     inlineVars: Table[SymId, Cursor] # var -> to its init expression
-    writes: seq[tuple[loc: Cursor, sinkArg: bool]]
-      ## Writes and possible moves into sink arguments, in evaluation order.
+    hasViewTemp: bool                  # a hoisted view may still be read
+    writes: seq[tuple[loc: Cursor, kind: WriteKind]]
+      ## Writes and possible ownership transfers, in evaluation order.
       ## Use possible moves to validate hoisted views. Reads through
       ## `lent` temps already have their own move check.
     tempStart: Table[SymId, int]       # inline temp -> `writes.len` when it
@@ -4996,7 +5000,7 @@ proc writtenSince(c: var FirContext; loc: Cursor; dest: var seq[Cursor]) =
   while not cursorIsNil(r):
     if r.isSymbol and r.symId in c.p.tempStart:
       for i in c.p.tempStart.getOrQuit(r.symId) ..< c.p.writes.len:
-        if not c.p.writes[i].sinkArg: dest.add c.p.writes[i].loc
+        if c.p.writes[i].kind == DirectWrite: dest.add c.p.writes[i].loc
       break
     r = locInner(c, r, false)
 
@@ -5008,7 +5012,12 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
       for i in c.p.tempStart.getOrQuit(b.borrower) ..< c.p.writes.len:
         let w = c.p.writes[i]
         if overlaps(c, w.loc, true, b.loc, true):
-          let action = if w.sinkArg: "passed to a 'sink' parameter" else: "mutated"
+          # A new local or constructor element can copy its value. A
+          # direct sink argument is subject to the assignment rule.
+          if w.kind == OwningRead:
+            c.dupReads.incl cursorToPosition(c.root, w.loc)
+            continue
+          let action = if w.kind == SinkArgument: "passed to a 'sink' parameter" else: "mutated"
           buildErr c, w.loc.info, "'" & asNimCode(locRootSym(c, w.loc)) &
             "' is borrowed and cannot be " & action
           return true
@@ -5182,7 +5191,7 @@ proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Curs
   ## The last direct read of a sequence need not be the last read of its
   ## elements. Moving it into a new owner would let that owner invalidate
   ## a live view. Make this particular copy explicit for the duplifier.
-  if c.p.noDestroy or c.p.flow.borrows.len == 0: return
+  if c.p.noDestroy or (not c.p.hasViewTemp and c.p.flow.borrows.len == 0): return
   var base = value
   while base.exprKind in {DotX, TupatX, ArratX}: base = base.childCursor
   if base.exprKind in OwnerConstructors:
@@ -5202,24 +5211,27 @@ proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Curs
       skip e
     return
   if not base.isSymbol: return
+  let local = getLocalInfo(c.typeCache, base.symId)
+  if local.kind notin {LetY, VarY} and
+      not (isParamLike(local.kind) and local.typ.typeKind == SinkT): return
+  if not cursorIsNil(dest) and cursorTarget(c, dest): return
+  if isTrivial(c.lifter[], skipModifier(getType(c.typeCache, value))): return
   for b in c.p.flow.borrows:
     if overlaps(c, value, true, b.loc, true):
-      if not cursorIsNil(dest) and cursorTarget(c, dest): return
-      let local = getLocalInfo(c.typeCache, base.symId)
-      if (local.kind in {LetY, VarY} or
-          (isParamLike(local.kind) and local.typ.typeKind == SinkT)) and
-          not isTrivial(c.lifter[], skipModifier(getType(c.typeCache, value))):
-        c.dupReads.incl cursorToPosition(c.root, value)
-      break
+      c.dupReads.incl cursorToPosition(c.root, value)
+      return
+  # A hoisted view borrows only until it is used. At that use we know
+  # which of these possible moves actually overlap its lifetime.
+  if c.p.hasViewTemp: c.p.writes.add (value, OwningRead)
 
 proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
                    temps: seq[SymId]; held: bool) =
   ## Storing `value` or passing it to a `sink` parameter may move the locations
   ## it is built from: `comb(takeLent(x), (if c: q else: x))` while a hoisted
   ## call still borrows `x` (`temps`), or under a borrow `flow.borrows` holds
-  ## (`held`). A constructor's elements are checked only against `temps`: the
-  ## duplifier sees later reads of a held borrow and copies an element (#3051),
-  ## but not reads through a hoisted temp.
+  ## (`held`). A constructor element can be copied even in a sink argument
+  ## (#3051). `preserveBorrowedOwner` handles its views. A pending `lent`
+  ## or `var` temp still prevents the move here.
   if temps.len == 0 and not held:
     discard "nothing is borrowed by a hoisted call"
   elif value.exprKind in OwnerConstructors:
@@ -5243,7 +5255,7 @@ proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
       # A sink can destroy the storage before an earlier view argument
       # is read, e.g. `show(toOpenArray(a), consume(a))`.
       if held and not readsInlineTemp(c, value):
-        c.p.writes.add (value, true)
+        c.p.writes.add (value, SinkArgument)
 
 proc forgetBorrowFields(c: var FirContext; n: Cursor)
 proc recordRaiseBorrows(c: var FirContext)
@@ -5410,7 +5422,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   # Preserve those possible copies on both exits, before a normal return
   # can overwrite the holder or the following `unknown` is reached.
   for w in written:
-    c.p.writes.add (w, false)
+    c.p.writes.add (w, DirectWrite)
     if borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
   if c.p.tries.len > 0 and hasPragma(fnPragmas, RaisesP): recordRaiseBorrows(c)
   while fnType.hasMore: skip fnType
@@ -6035,7 +6047,7 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   checkStoreBorrowConflict(c, n, carried)
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
-  c.p.writes.add (n, false)
+  c.p.writes.add (n, DirectWrite)
   if canCarry: storeBorrows(c, n, valueStart, carried, call)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
@@ -7296,7 +7308,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
       var written: seq[SymId] = @[]
       for i in firstWrite ..< c.p.writes.len:
         let location = c.p.writes[i]
-        if not location.sinkArg: writtenHolders(c, location.loc, written)
+        if location.kind == DirectWrite: writtenHolders(c, location.loc, written)
       for e in taken.mitems: passFinally(e[1], c.p.flow, written)
       if propagates: passFinally(pending, c.p.flow, written)
       if haveMerged:
@@ -7438,7 +7450,10 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
       addBoundFacts c, a, initStart
     elif not sumWithBoundedTerm(c, initStart, getVarId(c, name)):
       addBoundFacts c, getVarId(c, name), initStart
-  if isInline: c.p.tempStart[name] = c.p.writes.len
+  if isInline:
+    c.p.tempStart[name] = c.p.writes.len
+    if not c.p.hasViewTemp and isViewType(skipModifier(localType)):
+      c.p.hasViewTemp = true
   n = localStart; skip n
   # The local now holds a value proven to be within its range (if any), so
   # record that for downstream obligations that reference this symbol.
