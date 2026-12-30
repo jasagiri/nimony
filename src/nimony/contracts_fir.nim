@@ -5966,6 +5966,7 @@ proc varResultArgument(c: var FirContext; dest: Cursor): Cursor =
       if cursorIsNil(r) or not r.hasMore: break
       if r.exprKind == HaddrX: r = r.childCursor
       result = r
+      if isMutOpenArray(skipModifier(getType(c.typeCache, r))): break
     elif r.isSymbol or r.exprKind in {DotX, TupatX, ArratX, HderefX, BaseobjX, DconvX}:
       r = locInner(c, r, false)
     else:
@@ -5985,6 +5986,24 @@ proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[Bo
       extra.slots = path
       affected.add extra
   includeViewFields(c, arg, path.len, affected)
+
+proc storeThroughElements(c: var FirContext; view, value: Cursor;
+                          carried: openArray[BorrowInfo]) =
+  ## A write to v[i].data changes the elements, not the descriptor v.
+  ## A local descriptor can die while the original array still holds
+  ## the new view. A slice or a branch can have several possible owners.
+  if carried.len == 0: return
+  for b in borrowsCarriedBy(c, view):
+    if not borrowMode(c, b.loc).isTracked: continue
+    let storage = nextSelector(c, b.loc, true)
+    let root = locRootSym(c, storage)
+    if root == NoSymId: continue
+    if outlivesProc(c, root) or isParamLike(localInfoOf(c, root).kind):
+      checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
+      if root == c.p.resultSym: checkResultBorrow(c, value, carried)
+    let typ = skipModifier(getType(c.typeCache, storage))
+    if isViewType(typ) and not varIsTheView(typ):
+      storeThroughVarResult(c, storage, carried)
 
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
@@ -6010,7 +6029,10 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
   let arg = varResultArgument(c, n)
   if not cursorIsNil(arg):
     let typ = skipModifier(getType(c.typeCache, arg))
-    if isViewType(typ) and not varIsTheView(typ):
+    if isMutOpenArray(typ):
+      storeThroughElements(c, arg, value, carried)
+      return
+    elif isViewType(typ) and not varIsTheView(typ):
       storeThroughVarResult(c, arg, carried)
       return
 
