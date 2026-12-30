@@ -51,3 +51,18 @@ proc callback =
   assert v.len == 2
 
 callback()
+
+proc noop() = discard
+
+proc rebound(flag: bool) =
+  var a = @[1]
+  var f = proc() {.closure.} = a.add 2
+  a.add 3
+  if flag: f = noop
+  else: f = noop
+  let v = toOpenArray(a)
+  f()
+  assert v.len == 2
+
+rebound(true)
+rebound(false)

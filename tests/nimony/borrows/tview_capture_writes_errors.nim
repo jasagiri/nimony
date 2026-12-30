@@ -70,3 +70,25 @@ proc callback =
   discard v.len
 
 callback()
+
+proc noop() = discard
+
+proc branch(flag: bool) =
+  var a = @[1]
+  var f: Task = noop
+  if flag: f = proc() {.closure.} = a.add 2
+  let v = toOpenArray(a)
+  f()
+  discard v.len
+
+proc saved =
+  var a = @[1]
+  var f = proc() {.closure.} = a.add 2
+  let g = f
+  f = noop
+  let v = toOpenArray(a)
+  g()
+  discard v.len
+
+branch(true)
+saved()

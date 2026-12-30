@@ -138,6 +138,7 @@ type
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
     loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
+    onCall*: bool      ## delayed write, checked only on invoking the holder
     slots*: seq[BorrowSlot]  ## within borrower, innermost first
     loc*: Cursor       ## the borrowed location, as the lowered module writes
                        ## it; `contracts_fir` reads root, fields and indices
@@ -157,7 +158,7 @@ type
 
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
-    a.loopOnly == b.loopOnly and a.slots == b.slots
+    a.loopOnly == b.loopOnly and a.onCall == b.onCall and a.slots == b.slots
 
 func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
   result = -1
@@ -166,6 +167,12 @@ func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
 
 iterator items*(x: Borrows): BorrowInfo =
   for b in x.s: yield b
+
+iterator held*(x: Borrows): BorrowInfo =
+  ## Delayed writes follow the same control-flow joins and scope exits,
+  ## but naming a closure does not keep its captured storage borrowed.
+  for b in x.s:
+    if not b.onCall: yield b
 
 func len*(x: Borrows): int {.inline.} = x.s.len
 
@@ -188,11 +195,13 @@ func overwritten(held, written: openArray[BorrowSlot]): bool =
     if written[i].index < 0 or held[start + i] != written[i]: return false
   result = true
 
-func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = []) =
+func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = [];
+                   callsOnly = false) =
   ## The holder died or was rebound, possibly just one of its fields.
   var i = 0
   while i < x.s.len:
-    if x.s[i].borrower == borrower and overwritten(x.s[i].slots, slots):
+    if x.s[i].borrower == borrower and (not callsOnly or x.s[i].onCall) and
+        overwritten(x.s[i].slots, slots):
       x.delAt i
     else: inc i
 
@@ -327,6 +336,8 @@ func inheritInits*(dst: var FlowState; src: FlowState) =
   ## captured outer local stays proven-initialized inside the nested body.
   for s in src.inits.snapshot:
     dst.inits.incl s
+  for b in src.borrows:
+    if b.onCall: dst.borrows.incl b
 
 proc joinSnap*(a, b: FlowSnap): FlowSnap =
   ## The lattice join (⊔): a var is initialized only if init on both sides, and

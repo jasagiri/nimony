@@ -759,7 +759,7 @@ proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
   ## borrower that got its view after `mut` was written.
   var conflict = false
   if held:
-    for b in c.p.flow.borrows:
+    for b in c.p.flow.borrows.held:
       if (justBorrowed == NoSymId or b.borrower != justBorrowed) and
           overlaps(c, mut, true, b.loc, true):
         conflict = true
@@ -982,7 +982,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
   ## conversion stores (`Reader(data: toOpenArray(a))`, `D(toOpenArray(a))`).
   let s = extractSymId(value)
   if s != NoSymId:
-    for b in c.p.flow.borrows:
+    for b in c.p.flow.borrows.held:
       if b.borrower == s and not b.loopOnly:
         dest.add b
     let local = getLocalInfo(c.typeCache, s)
@@ -5355,7 +5355,7 @@ proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Curs
       not (isParamLike(local.kind) and local.typ.typeKind == SinkT): return
   if not cursorIsNil(dest) and cursorTarget(c, dest): return
   if isTrivial(c.lifter[], skipModifier(getType(c.typeCache, value))): return
-  for b in c.p.flow.borrows:
+  for b in c.p.flow.borrows.held:
     if overlaps(c, value, true, b.loc, true):
       c.dupReads.incl cursorToPosition(c.root, value)
       return
@@ -5405,6 +5405,26 @@ proc addClosureWrite(dest: var seq[Cursor]; path: Cursor) =
   for old in dest:
     if sameTrees(old, path): return
   dest.add path
+
+proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[Cursor]) =
+  if not fn.isSymbol: return
+  if fn.symId in c.p.closureWrites:
+    for path in c.p.closureWrites.getOrQuit(fn.symId):
+      addClosureWrite(dest, path)
+  for b in c.p.flow.borrows:
+    if b.onCall and b.borrower == fn.symId:
+      addClosureWrite(dest, b.loc)
+
+proc bindClosure(c: var FirContext; name: SymId; value: Cursor; fixed: bool) =
+  if c.p.closureWrites.len == 0: return
+  var paths: seq[Cursor] = @[]
+  closureWritesOf(c, value, paths)
+  if fixed:
+    if paths.len > 0: c.p.closureWrites[name] = move paths
+  else:
+    c.p.flow.borrows.endBorrowsOf(name, callsOnly = true)
+    for path in paths:
+      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: path, onCall: true)
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
@@ -5570,9 +5590,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     # The callee can invoke any callback argument before it returns.
     var fn = callCursor
     while fn.hasMore:
-      if fn.isSymbol and fn.symId in c.p.closureWrites:
-        for path in c.p.closureWrites.getOrQuit(fn.symId):
-          addClosureWrite(captured, path)
+      closureWritesOf(c, fn, captured)
       skip fn
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
@@ -6142,7 +6160,7 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor) =
   let holder = borrowHolder(c, n, path)
   if holder == NoSymId: return
   var affected: seq[BorrowInfo] = @[]
-  for b in c.p.flow.borrows:
+  for b in c.p.flow.borrows.held:
     if b.borrower == holder and b.slots.len > path.len and matchingSlots(b.slots, path):
       affected.add b
   includeViewFields(c, n, path.len, affected)
@@ -6362,6 +6380,7 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
     checkDestAliasesValue(c, n, rhs)
   c.p.writes.add (n, DirectWrite)
   if canCarry: storeBorrows(c, n, valueStart, carried, call)
+  if n.isSymbol: bindClosure(c, n.symId, valueStart, false)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
   let written = writtenRootOf(c.typeCache, n, c.p.aliasInits)
@@ -7765,9 +7784,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if not n.isDotToken:
     checkRangeAssign c, localType, n
   traverseExpr c, n, call
-  if kind == LetY and initStart.isSymbol and initStart.symId in c.p.closureWrites:
-    let paths = c.p.closureWrites.getOrQuit(initStart.symId)
-    c.p.closureWrites[name] = paths
+  if kind in {VarY, LetY}: bindClosure(c, name, initStart, kind == LetY)
   if not initStart.isDotToken:
     let temps = c.p.lentTemps
     checkMovedOut c, initStart, "moved", temps, false
@@ -8155,7 +8172,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
         if s != NoSymId: dying.add s
         skip m
       var escaping: seq[BorrowInfo] = @[]
-      for b in c.p.flow.borrows:
+      for b in c.p.flow.borrows.held:
         if b.borrower notin dying and locRootSym(c, b.loc) in dying:
           escaping.add b
       for b in escaping:
