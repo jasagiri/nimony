@@ -1,3 +1,4 @@
 tests/nimony/borrows/tview_element_store_errors.nim(9, 17) Error: borrow of 'a' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_element_store_errors.nim(14, 15) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_element_store_errors.nim(25, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_element_store_errors.nim(39, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

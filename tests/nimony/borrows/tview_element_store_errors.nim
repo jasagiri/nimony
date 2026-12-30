@@ -28,3 +28,15 @@ proc branch(flag: bool) =
 
 local()
 branch(true)
+
+proc cleanup =
+  var a = @[1]
+  var x = [Reader(data: [])]
+  let v = toMutOpenArray(x)
+  block done:
+    try: break done
+    finally: v[0].data = toOpenArray(a)
+  a.add 2
+  discard x[0].data.len
+
+cleanup()

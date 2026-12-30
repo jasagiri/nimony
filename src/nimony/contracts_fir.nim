@@ -169,7 +169,7 @@ type
     mayRaise: bool          # the fin may start a borrow on the way out
 
   WriteKind = enum
-    DirectWrite, SinkArgument, OwningRead
+    DirectWrite, SinkArgument, OwningRead, ElementStore
 
   ProcCon = object
     ## What is known inside the routine being analysed. `traverseProc` swaps
@@ -5011,6 +5011,7 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
     if b.borrower in c.p.tempStart and borrowMode(c, b.loc).isTracked:
       for i in c.p.tempStart.getOrQuit(b.borrower) ..< c.p.writes.len:
         let w = c.p.writes[i]
+        if w.kind == ElementStore: continue # the array's storage did not move
         if overlaps(c, w.loc, true, b.loc, true):
           # A new local or constructor element can copy its value. A
           # direct sink argument is subject to the assignment rule.
@@ -6004,6 +6005,9 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
     let typ = skipModifier(getType(c.typeCache, storage))
     if isViewType(typ) and not varIsTheView(typ):
       storeThroughVarResult(c, storage, carried)
+      # A finally must propagate this change even when the descriptor
+      # was created before the try and nothing writes it in the finally.
+      c.p.writes.add (storage, ElementStore)
 
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
@@ -7401,7 +7405,8 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
       var written: seq[SymId] = @[]
       for i in firstWrite ..< c.p.writes.len:
         let location = c.p.writes[i]
-        if location.kind == DirectWrite: writtenHolders(c, location.loc, written)
+        if location.kind in {DirectWrite, ElementStore}:
+          writtenHolders(c, location.loc, written)
       for e in taken.mitems: passFinally(e[1], c.p.flow, written)
       if propagates: passFinally(pending, c.p.flow, written)
       if haveMerged:
