@@ -822,9 +822,10 @@ proc refuseBorrowingIterValue(iterSym: SymId; info: NifLineInfo) =
     while params.hasMore:
       let p = takeLocal(params, SkipFinalParRi)
       if borrowsFrameParam(p.typ):
+        let hint = if borrowsByValue(p.typ): "Pass owned data" else: "Take it by value"
         refuse info, "an iterator value can outlive the `for` loop that calls it, so its parameter `" &
           asNimCode(p.name.symId) & ": " & typeToString(p.typ) &
-          "` would alias a location that is already gone. Take it by value, or loop over the iterator directly"
+          "` would alias a location that is already gone. " & hint & ", or loop over the iterator directly"
 
 proc emitIterJoin(c: var Context; dest: var TokenBuf; maker: string; iterSym: SymId;
                   info: NifLineInfo) =

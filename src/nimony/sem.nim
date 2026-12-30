@@ -4604,7 +4604,7 @@ proc delayResultErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
 
 proc delayEscapeErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
                     fn: Cursor; p: Local) =
-  let hint = if p.typ.typeKind == VarargsT or carriesViews(skipModifier(p.typ)):
+  let hint = if borrowsByValue(p.typ):
                "Pass the owned data instead"
              else:
                "Take it as `sink` instead"

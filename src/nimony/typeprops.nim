@@ -467,10 +467,14 @@ proc carriesViews*(n: Cursor): bool =
   ## The seq itself still owns its allocation.
   result = isViewType(n) or isSeqOfViews(n)
 
+proc borrowsByValue*(typ: Cursor): bool =
+  ## Copying a descriptor does not copy the referenced storage.
+  typ.typeKind == VarargsT or carriesViews(skipModifier(typ))
+
 proc borrowsFrameParam*(typ: Cursor): bool =
   ## A delayed call or an iterator value can retain a parameter after
   ## its caller returns. Even a sink parameter can contain a view.
-  typ.typeKind in {MutT, OutT, LentT, VarargsT} or carriesViews(skipModifier(typ))
+  typ.typeKind in {MutT, OutT, LentT} or borrowsByValue(typ)
 
 proc isMutOpenArray*(n: Cursor): bool =
   ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable
