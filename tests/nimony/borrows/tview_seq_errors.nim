@@ -155,3 +155,13 @@ proc copiedThroughVar =
   discard y.len
 
 copiedThroughVar()
+
+proc readElement =
+  var a = @[1]
+  var x: Windows = @[toOpenArray(a)]
+  let saved = x[0]
+  x = @[]
+  a.add 2
+  discard saved.len
+
+readElement()

@@ -72,3 +72,18 @@ proc surviveCopy =
   a.add 4
 
 surviveCopy()
+
+func first(x: Windows): openArray[int] = x[0]
+
+proc readElement =
+  var a = @[9]
+  var saved: openArray[int] = []
+  block:
+    var x: Windows = @[toOpenArray(a)]
+    saved = first(x)
+    let other = x[0]
+    x = @[]
+    assert other[0] == 9
+  assert addr(saved[0]) == addr(a[0])
+
+readElement()

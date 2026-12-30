@@ -18,3 +18,4 @@ tests/nimony/borrows/tview_seq_errors.nim(118, 10) Error: borrow of 'a' escapes 
 tests/nimony/borrows/tview_seq_errors.nim(134, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_errors.nim(141, 5) Error: 'x' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_errors.nim(154, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_errors.nim(164, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

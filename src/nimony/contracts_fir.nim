@@ -987,8 +987,15 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     let first = dest.len
     var arg = value.childCursor
     skip arg # fn
+    if arg.hasMore and arg.exprKind == HaddrX: arg = arg.childCursor
     let root = if arg.hasMore: locRoot(c, arg, true) else: arg
-    let descriptor = arg.hasMore and isArrayView(skipModifier(getType(c.typeCache, arg)))
+    var descriptor = false
+    if arg.hasMore:
+      let typ = skipModifier(getType(c.typeCache, arg))
+      # Loading an openArray from a seq copies the descriptor. Only
+      # the elements it points to need to outlive the copy.
+      descriptor = isArrayView(typ) or
+        (copiesSeqDescriptor(typ, callValueType(c, value)) and not establishesBorrow(c, value))
     let temporary = root.isSymbol and root.symId in c.p.inlineVars and
       not descriptor and isViewType(getType(c.typeCache, root))
     if arg.hasMore and (descriptor or
