@@ -483,9 +483,12 @@ proc followsInto(c: var FirContext; n: Cursor; follow: bool): bool =
   # The literal bound for a by-reference argument owns its storage just
   # like a fresh call result. Its address dies at the temp's kill.
   if init.isStringLit or init.exprKind in {AconstrX, TupconstrX, OconstrX}: return false
-  result = not isFreshCall(c, init) and
-    (follow or getType(c.typeCache, n).typeKind in {MutT, OutT, LentT} or
-     establishesBorrow(c, init))
+  if isFreshCall(c, init): return false
+  let t = getType(c.typeCache, n)
+  # A holder returned by value owns its fields even when it also
+  # carries views. Only those views lead back to the call's argument.
+  if init.exprKind in CallKinds and isViewType(t) and not varIsTheView(t): return false
+  result = follow or t.typeKind in {MutT, OutT, LentT} or establishesBorrow(c, init)
 
 proc locInner(c: var FirContext; n: Cursor; follow: bool): Cursor =
   ## One step from the location `n` towards its root: the operand a selector,
@@ -899,9 +902,10 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     var arg = value.childCursor
     skip arg # fn
     let root = if arg.hasMore: locRoot(c, arg, true) else: arg
+    let descriptor = arg.hasMore and isArrayView(skipModifier(getType(c.typeCache, arg)))
     let temporary = root.isSymbol and root.symId in c.p.inlineVars and
-      c.p.inlineVars.getOrQuit(root.symId).exprKind in {OconstrX, TupconstrX, AconstrX}
-    if arg.hasMore and (isArrayView(skipModifier(getType(c.typeCache, arg))) or
+      not descriptor and isViewType(getType(c.typeCache, root))
+    if arg.hasMore and (descriptor or
         temporary or root.exprKind in {OconstrX, TupconstrX, AconstrX}):
       # Re-slicing a descriptor keeps its backing storage. An anonymous
       # holder like `get(Reader(data: toOpenArray(s)))` has no variable
