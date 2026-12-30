@@ -31,3 +31,17 @@ proc control =
   assert a[0] == 1
 
 control()
+
+proc replace =
+  var a = @[3]
+  var x: array[1, openArray[int]] = [[]]
+  block:
+    let v = toMutOpenArray(x)
+    v[0] = toOpenArray(a)
+  assert x[0].len == 1
+  assert x[0][0] == 3
+  let empty: openArray[int] = []
+  x[0] = empty
+  a.add 4
+
+replace()
