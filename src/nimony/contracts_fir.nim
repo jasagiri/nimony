@@ -955,6 +955,11 @@ proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
       inc keep
   dest.setLen keep
 
+proc liftedSink(c: var FirContext): bool =
+  if not c.p.inHook: return false
+  let decl = asRoutine(c.p.currentProcStart)
+  result = hasPragma(decl.pragmas, LiftedP) and pool.symBasename(decl.name.symId).startsWith("=sink")
+
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
   ## The borrows `value` carries: the ones already held by the symbol
@@ -981,7 +986,9 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       # Incoming views and views in mutable globals have no initializer
       # here. A copy can still be sliced, returned or stored elsewhere.
       let typ = skipModifier(getType(c.typeCache, value))
-      if isViewType(typ) or isSeqOfViews(typ):
+      # The generated sink moves dest into old, replaces dest, then
+      # destroys old. The transfer does not create a borrow of dest.
+      if isViewType(typ) or (isSeqOfViews(typ) and not liftedSink(c)):
         dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
     let first = dest.len
