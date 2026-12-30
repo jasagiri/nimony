@@ -3353,6 +3353,10 @@ proc emitCond*(g: var CodeGen; c: Cursor; toLabel: SymId; whenTrue: bool) =
     if (c.exprKind == TrueC) == whenTrue: g.emJmp(toLabel)   # always taken
     return                                                   # else: never taken
   if c.kind == TagLit and c.exprKind == OvfC:
+    if g.ovfMode == OvfNever:
+      if not whenTrue: g.emJmp(toLabel)
+      g.ovfMode = OvfNone
+      return
     let tag =
       if g.ovfSigned: (if whenTrue: JoX64 else: JnoX64)
       else:           (if whenTrue: JbX64 else: JaeX64)

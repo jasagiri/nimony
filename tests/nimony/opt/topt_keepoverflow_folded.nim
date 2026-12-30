@@ -31,6 +31,15 @@ func mulChecked(x, y: int): int =
     result = x * y
     if overflowFlag(): result = -1
 
+func afterOverflow(x, y: int): int {.noinline.} =
+  var t = 0
+  {.keepOverflowFlag.}:
+    t = x * y
+    if overflowFlag(): t = 17
+  {.keepOverflowFlag.}:
+    result = t + 0  # folded into a move, which leaves x64 flags unchanged
+    if overflowFlag(): result = 99
+
 proc main =
   echo mulFolded(7)
   echo addFolded(7)
@@ -48,5 +57,6 @@ proc main =
   let data = [7]
   let views = newSeqOf(1, toOpenArray(data))
   echo views.len, " ", views[0][0]
+  echo afterOverflow(big, four)
 
 main()
