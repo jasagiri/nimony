@@ -2891,6 +2891,40 @@ For example, calling a local procedure that appends to `data` while
 mutable callback field, the field can be replaced between the closure's
 declaration and its invocation.
 
+Copying a callback out of a sequence saves the value at that point.
+An assignment through a mutable view changes the callback stored in the
+sequence. Calling a saved copy can therefore have different effects
+from calling the current element.
+
+  ```nim
+  type Task = proc() {.closure.}
+
+  proc idle() = discard
+
+  proc runTasks() =
+    var data = @[1]
+    proc append() {.closure.} = data.add 2
+    let nop: Task = idle
+    var tasks = @[nop, append]
+    let saved = tasks[0]
+    block:
+      let update = toMutOpenArray(tasks)
+      update[0] = append
+    block:
+      let view = toOpenArray(data)
+      saved()
+      # tasks[0]() would append to data while view borrows it.
+      assert view.len == 1
+    tasks[0]()
+    assert data.len == 2
+
+  runTasks()
+  ```
+
+When an index is unknown, the checker considers the callbacks that
+could be selected. For a slice with known bounds it can exclude
+elements outside the slice.
+
 An iterator value can keep its arguments after a loop finishes. It
 cannot take an argument that carries views. A loop that calls the
 iterator directly can still borrow those arguments.
