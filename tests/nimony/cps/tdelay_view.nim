@@ -16,3 +16,12 @@ proc driver() {.passive.} =
   complete(c)
 
 driver()
+
+proc syncRead(x: seq[int]) {.passive.} =
+  let v = toOpenArray(x)
+  proc first() {.passive, closure.} = assert v[0] == 3
+  let f = first
+  first()
+  f()
+
+syncRead(@[3])

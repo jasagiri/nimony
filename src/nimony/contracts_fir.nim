@@ -8007,7 +8007,8 @@ proc collectClosureUses(n: Cursor; routine: SymId;
         collectClosureUses(local.val, routine, deps, uses)
     elif n.stmtKind notin {TemplateS, MacroS, TypeS, CommentS, PragmasS}:
       var child = sub(n)
-      if n.exprKind in CallKinds and child.isSymbol:
+      # A delayed call retains its callee in the scheduled frame.
+      if n.exprKind in CallKinds - {DelayX} and child.isSymbol:
         if routine != NoSymId: deps.mgetOrPut(child.symId, @[]).add routine
         skip child
       while child.hasMore:
