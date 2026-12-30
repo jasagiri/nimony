@@ -292,7 +292,7 @@ proc needsViewStorage(c: var Context; n: Cursor): bool =
   if not params.isParamsTag or not firstParamPassedByRef(params): return false
   var ret = params
   skip ret
-  result = isViewType(ret)
+  result = isViewType(ret) or isSeqOfViews(ret)
 
 proc bindValue(c: var Context; dest: var TokenBuf; n: var Cursor; tar: var Target)
 

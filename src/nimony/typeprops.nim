@@ -475,6 +475,15 @@ proc varIsTheView*(n: Cursor): bool =
     if hasPragma(impl.pragmas, ViewP): return true
     n = impl.body # an alias, if a symbol
 
+proc canBackSeqViews*(param: Cursor): bool =
+  ## An element of the returned seq can view storage inside the first
+  ## argument. A sink gives up that storage, a view only passes it on,
+  ## and a scalar like the size in newSeqOf(size, v) owns no elements.
+  if param.typeKind in {SinkT, StaticT}: return false
+  let t = skipModifier(param)
+  result = (t.isSymbol or t.typeKind in {ArrayT, TupleT, ObjectT, DistinctT, InvokeT}) and
+    not varIsTheView(t)
+
 proc firstParamPassedByRef*(params: Cursor): bool =
   ## A routine whose result is a `var T`, a `lent T` or a view (`openArray`, a
   ## `.view` object) hands out a location derived from its first parameter
@@ -497,8 +506,10 @@ proc firstParamPassedByRef*(params: Cursor): bool =
   skip ret
   var p = params
   p = sub(p)
-  if (ret.typeKind in {MutT, LentT} or isViewType(ret)) and p.hasMore:
+  let returnsView = ret.typeKind in {MutT, LentT} or isViewType(ret)
+  if p.hasMore and (returnsView or isSeqOfViews(ret)):
     let t = takeLocal(p, SkipFinalParRi).typ
+    if not returnsView and not canBackSeqViews(t): return false
     # Nothing to fix for a parameter that already is an address (`var`,
     # `lent`, `ptr`, `ref`), that the callee owns (`sink`), that has no
     # runtime existence, or that is a view.
