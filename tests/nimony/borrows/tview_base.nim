@@ -28,3 +28,16 @@ proc replaceBoth =
   a.add 2
 
 replaceBoth()
+
+proc replaceBase =
+  var a = @[1]
+  var b = @[2]
+  var r = Reader(data: toOpenArray(a), other: toOpenArray(b))
+  Base(r) = Base(data: toOpenArray(b))
+  a.add 3
+  assert r.data[0] == 2
+  Base(r).data = toOpenArray(a)
+  assert r.data[0] == 1
+  assert r.other[0] == 2
+
+replaceBase()

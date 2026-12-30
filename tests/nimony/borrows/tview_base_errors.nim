@@ -33,3 +33,18 @@ proc keepInherited =
   discard r.data[0]
 
 keepInherited()
+
+proc replaceBase =
+  var a = @[1]
+  var b = @[2]
+  var c = @[3]
+  var r = Extended(data: [], other: toOpenArray(c))
+  Base(r) = Base(data: toOpenArray(a))
+  a.add 4
+  c.add 5
+  Base(r).data = toOpenArray(b)
+  b.add 6
+  discard r.data[0]
+  discard r.other[0]
+
+replaceBase()

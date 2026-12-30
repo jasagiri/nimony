@@ -5681,6 +5681,17 @@ proc markTupleDestInit(c: var FirContext; n: Cursor) =
     else: markTupleDestInit(c, e)
     skip e
 
+proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): SymId =
+  ## Only a by-value path into a local is a store to that local. Stop at
+  ## indirections, e.g. assigning to `p[].view` does not rebind `p`.
+  result = extractSymIdForStore(n)
+  if result == NoSymId:
+    var base = n
+    while base.exprKind in {DotX, TupatX, ArratX, BaseobjX}:
+      if base.exprKind != BaseobjX: slots.add borrowSlot(c, base)
+      base = locInner(c, base, true)
+    if base.isSymbol: result = base.symId
+
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
   if n.exprKind == TupconstrX:
@@ -5710,16 +5721,8 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
   # would hand the caller a view into reallocated storage. Globals and `var`
   # parameters stay out: a global is shared storage this analysis does not
   # follow, and a `var openArray` parameter cannot be replaced at all.
-  var holder = extractSymIdForStore(n)
   var slots: seq[BorrowSlot] = @[]
-  if holder == NoSymId:
-    # Only a by-value path into a local is a store to that local. Stop at
-    # indirections, e.g. assigning to `p[].view` does not rebind `p`.
-    var base = n
-    while base.exprKind in {DotX, TupatX, ArratX}:
-      slots.add borrowSlot(c, base)
-      base = base.childCursor
-    if base.isSymbol: holder = base.symId
+  let holder = borrowHolder(c, n, slots)
   if holder != NoSymId and (holder == c.p.resultSym or not outlivesProc(c, holder)):
     # What the value carries is asked *before* the destination's own borrow
     # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
@@ -5729,7 +5732,16 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       if overlaps(c, n, true, b.loc, true): fromItself = true
     if not fromItself:
       call.borrower = holder
-      c.p.flow.borrows.endBorrowsOf(holder, slots)
+      if n.exprKind == BaseobjX:
+        # `Base(x) = value` leaves the derived part of x intact.
+        var fields: seq[BorrowSlot] = @[]
+        if viewFields(c, n.childCursor, fields):
+          for field in fields:
+            var path = @[field]
+            for slot in slots: path.add slot
+            c.p.flow.borrows.endBorrowsOf(holder, path)
+      else:
+        c.p.flow.borrows.endBorrowsOf(holder, slots)
     # A constructor can both reuse an old view and borrow a new source.
     # Do not drop its other fields just because one came from the holder.
     for b in carried:
