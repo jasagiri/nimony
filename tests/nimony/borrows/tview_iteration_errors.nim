@@ -98,3 +98,11 @@ proc writeParam(r: var Reader) =
 
 replaceElement()
 saveLocal()
+
+proc replaceDescriptor =
+  var a = @[1]
+  var x: array[1, openArray[int]] = [[]]
+  for item in x.mitems:
+    item = toOpenArray(a)  # the original x[0] would stay empty
+
+replaceDescriptor()

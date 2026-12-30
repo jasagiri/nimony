@@ -13,3 +13,4 @@ tests/nimony/borrows/tview_iteration_errors.nim(71, 24) Error: 'b' is borrowed a
 tests/nimony/borrows/tview_iteration_errors.nim(81, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_iteration_errors.nim(89, 19) Error: borrow of 'a' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_iteration_errors.nim(97, 38) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_iteration_errors.nim(106, 10) Error: cannot replace a view yielded by an iterator [pass --verbose for the Final IR]

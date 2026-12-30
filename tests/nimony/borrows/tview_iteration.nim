@@ -81,3 +81,13 @@ proc writeThroughBinder =
   a.add 6
 
 writeThroughBinder()
+
+proc writeThroughDescriptor =
+  var a = [2]
+  block:
+    var x = [toMutOpenArray(a)]
+    for item in x.mitems:
+      item[0] = 3  # writing through the yielded view is allowed
+  assert a[0] == 3
+
+writeThroughDescriptor()

@@ -6148,6 +6148,10 @@ proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor;
       skip e
   elif isReturnedView(c, dest):
     buildErr c, dest.info, "cannot replace a view returned by a call"
+  elif dest.isSymbol and dest.symId in c.p.mutableBinders and
+      varIsTheView(skipModifier(getType(c.typeCache, dest))):
+    # As for a var view result, assignment only changes a local descriptor.
+    buildErr c, dest.info, "cannot replace a view yielded by an iterator"
   elif borrowMode(c, dest).isTracked:
     # A store can destroy the very storage the RHS just borrowed, e.g.
     # (s, view) = (other, toOpenArray(s)). Rebinding a view descriptor
