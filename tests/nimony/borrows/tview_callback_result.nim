@@ -37,3 +37,22 @@ proc fields() =
   assert view[0] == 1
 
 fields()
+
+proc relay(f: Task): Task =
+  result = proc() {.closure.} = f()
+
+proc deferCall() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var later: Task = idle
+  block:
+    let view = toOpenArray(data)
+    let first = wrap(grow)
+    let h = pair(first, idle)
+    select(h)()
+    later = relay(first)
+    assert view[0] == 1
+  later()
+  assert data.len == 2
+
+deferCall()

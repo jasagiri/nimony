@@ -5562,6 +5562,30 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
 proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
 
+func containsInvocation(n: Cursor): bool =
+  if not n.isTagLit or isRoutine(n.symKind): return false
+  if n.exprKind in CallKinds: return true
+  var child = n.childCursor
+  while child.hasMore:
+    if containsInvocation(child): return true
+    skip child
+  result = false
+
+proc callbackBody(decl: Cursor): Cursor =
+  ## An indirect or external call can invoke any of its callback arguments.
+  result = default(Cursor)
+  if decl.stmtKind notin {ProcS, FuncS, ConverterS}: return
+  let r = asRoutine(decl, SkipInclBody)
+  if cursorIsNil(r.body) or r.body.stmtKind notin {StmtsS, ScopeS}: return
+  for pragma in [MagicP, AssemblerP, ImportcP, ImportcppP, ImportjsP, RequiresP, EnsuresP]:
+    if hasPragma(r.pragmas, pragma): return
+  result = r.body
+
+proc canInvokeCallback(decl: Cursor): bool =
+  ## Constructing a closure does not run the body of the nested routine.
+  let body = callbackBody(decl)
+  result = cursorIsNil(body) or containsInvocation(body)
+
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
   ## `named`: the variables the call writes by name (`isBarrierCall`).
@@ -5728,12 +5752,15 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   if canExchange and trackCalls:
     exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1], exchanged)
   if not exchanged and trackCalls:
-    # The callee can invoke any callback argument before it returns.
     var effects: seq[BorrowInfo] = @[]
-    var fn = callCursor
-    while fn.hasMore:
-      closureWritesOf(c, fn, effects)
-      skip fn
+    closureWritesOf(c, callCursor, effects)
+    let direct = effects.len
+    var arg = args
+    while arg.hasMore:
+      closureWritesOf(c, arg, effects)
+      skip arg
+    if effects.len > direct and mutatedArgs.len == 0 and not canInvokeCallback(tt):
+      effects.setLen direct
     # A captured variable is looked up when the closure runs. A local
     # alias can point back to the same closure, so add each effect once.
     var i = 0

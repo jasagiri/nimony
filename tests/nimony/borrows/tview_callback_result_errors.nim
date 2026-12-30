@@ -40,3 +40,13 @@ proc fields() =
   discard view.len
 
 fields()
+
+proc duringBorrow() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let view = toOpenArray(data)
+  let f = wrap(grow)
+  f()
+  discard view.len
+
+duringBorrow()
