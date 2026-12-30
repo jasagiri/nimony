@@ -113,6 +113,8 @@ assert reversed("Կրնամապակիուտեևինծիանհանգիստչըն�
 assert len(toRunes("as⃝df̅")) == runeLen("as⃝df̅")
 const test = "as⃝"
 assert lastRune(test, test.len-1)[1] == 3
+assert lastRune("a\x80", 1)[1] == 1 # not part of the "a"
+assert lastRune("\x80", 0)[1] == 1
 assert graphemeLen("è", 0) == 2
 
 # test for rune positioning and runeSubStr()
@@ -196,6 +198,10 @@ block stripTests:
   assert(strip(" ") == "")
   assert(strip("y") == "y")
   assert(strip("  foofoofoo  ") == "foofoofoo")
+  assert(strip("x\u3000") == "x")
+  assert(strip("\u3000x\u2003 \u3000") == "x")
+  assert(strip("\u3000 ", leading = false) == "")
+  assert(strip("é\x80\x80 ") == "é\x80\x80")
   assert(strip("sfoofoofoos", runes = toOpenArray(['s'.Rune], 0, 0)) == "foofoofoo")
 
   block:
