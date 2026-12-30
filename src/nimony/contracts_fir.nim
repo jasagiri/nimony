@@ -7754,6 +7754,9 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if not n.isDotToken:
     checkRangeAssign c, localType, n
   traverseExpr c, n, call
+  if kind == LetY and initStart.isSymbol and initStart.symId in c.p.closureWrites:
+    let paths = c.p.closureWrites.getOrQuit(initStart.symId)
+    c.p.closureWrites[name] = paths
   if not initStart.isDotToken:
     let temps = c.p.lentTemps
     checkMovedOut c, initStart, "moved", temps, false

@@ -30,3 +30,13 @@ proc separate =
   assert a[1] == 2
 
 separate()
+
+proc localName =
+  var a = @[1]
+  let append = proc() {.closure.} = a.add 2
+  let f = append
+  f()
+  let v = toOpenArray(a)
+  assert v[1] == 2
+
+localName()

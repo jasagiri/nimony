@@ -42,3 +42,13 @@ proc aliasVar =
 
 aliasArg()
 aliasVar()
+
+proc localName =
+  var a = @[1]
+  let append = proc() {.closure.} = a.add 2
+  let v = toOpenArray(a)
+  let f = append
+  f()
+  discard v.len
+
+localName()
