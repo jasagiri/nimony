@@ -64,3 +64,17 @@ proc conditional(flag: bool) =
   discard view.len
 
 conditional(true)
+
+proc copyOne(a, b: var Task) = a = b
+
+proc copyMutable() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var hooks = Hooks(before: idle, after: grow)
+  let view = toOpenArray(data)
+  copyOne(hooks.before, hooks.after)
+  hooks.before()
+  hooks.after()
+  discard view.len
+
+copyMutable()

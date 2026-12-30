@@ -5452,7 +5452,9 @@ proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
     while p.hasMore and a.hasMore:
       let param = takeLocal(p, SkipFinalParRi)
       if param.name.symId == value.symId:
-        closureBindings(c, a, dest)
+        # The actual of a var parameter can still be an address here.
+        let source = if a.exprKind == HaddrX: a.childCursor else: a
+        closureBindings(c, source, dest)
         return true
       skip a
   elif not value.isTagLit:
@@ -5460,6 +5462,8 @@ proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
   else:
     case value.exprKind
     of ToClosureX, NilX: return true
+    of HderefX:
+      return forwardedCallbacks(c, value.childCursor, params, args, dest)
     of OconstrX, TupconstrX, AconstrX:
       for item, slot in constructorItems(value):
         let first = dest.len
