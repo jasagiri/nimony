@@ -1,0 +1,26 @@
+import std/assertions
+
+type Reader = proc(): int {.closure.}
+
+proc useNow(a: openArray[int]): int =
+  proc first(): int {.closure.} = a[0]
+  let f = first
+  result = f() + first()
+
+proc keepOwner(): Reader =
+  let data = @[7]
+  result = proc(): int {.closure.} = data[0]
+
+proc main =
+  var a = @[2]
+  assert useNow(a) == 4
+  a.add 3
+  block:
+    let view = toOpenArray(a)
+    let f = proc(): int {.closure.} = view[1]
+    assert f() == 3
+  a.add 4
+  let saved = keepOwner()
+  assert saved() == 7
+
+main()

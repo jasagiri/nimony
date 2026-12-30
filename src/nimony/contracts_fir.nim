@@ -171,6 +171,10 @@ type
   WriteKind = enum
     DirectWrite, SinkArgument, OwningRead, ElementStore
 
+  ViewCapture = object
+    routine, view: SymId
+    levels: int16  # routine boundaries to the view's owner
+
   ProcCon = object
     ## What is known inside the routine being analysed. `traverseProc` swaps
     ## in a fresh one and restores the enclosing routine's on the way out; the
@@ -181,6 +185,7 @@ type
     tr: FlowTracker                    # control flow: fall-through liveness +
                                        # per-exit state accumulation (journaled).
     tries: seq[TryBorrows]
+    captures: seq[ViewCapture]
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
     cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
@@ -4987,6 +4992,10 @@ proc traverseExpr(c: var FirContext; pc: var Cursor; call: var CallContext) =
     checkSharedAccess c, pc
     let symId = pc.symId
     let x = getLocalInfo(c.typeCache, symId)
+    if x.crossedProc > 0 and x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY, ParamY} and
+        carriesViews(skipModifier(x.typ)):
+      c.p.captures.add ViewCapture(routine: c.p.currentProcStart.childCursor.symId,
+                                   view: symId, levels: x.crossedProc)
     if x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY}:
       if c.p.tr.live and not isInitialized(c, symId):
         buildErr(c, pc.info, "cannot prove that " & asNimCode(pc) & " has been initialized")
@@ -7807,6 +7816,65 @@ proc traverseAssert(c: var FirContext; n: var Cursor) =
             buildErr c, info, "cannot prove assertion: " & asNimCode(cond)
         assumeCond(c, cond, rd)
 
+proc collectClosureUses(n: Cursor; routine: SymId;
+                        deps: var Table[SymId, seq[SymId]]; uses: var seq[Cursor]) =
+  ## A direct call does not retain its callee. A nested caller needs the
+  ## same environment, and a local let can name the very same closure.
+  if n.isSymbol:
+    uses.add n
+  elif n.isTagLit and n.finalIrKind notin {KillV, UnknownV}:
+    if n.stmtKind in {ProcS, FuncS, IteratorS, ConverterS, MethodS}:
+      let decl = asRoutine(n, SkipInclBody)
+      if not decl.isGeneric: collectClosureUses(decl.body, decl.name.symId, deps, uses)
+    elif n.symKind == LetY:
+      let local = asLocal(n)
+      if local.val.isSymbol and pool.symIsLocal(local.name.symId):
+        deps.mgetOrPut(local.val.symId, @[]).add local.name.symId
+      else:
+        collectClosureUses(local.val, routine, deps, uses)
+    elif n.stmtKind notin {TemplateS, MacroS, TypeS, CommentS, PragmasS}:
+      var child = sub(n)
+      if n.exprKind in CallKinds and child.isSymbol:
+        if routine != NoSymId: deps.mgetOrPut(child.symId, @[]).add routine
+        skip child
+      while child.hasMore:
+        collectClosureUses(child, routine, deps, uses)
+        skip child
+
+proc checkClosureCaptures(c: var FirContext; body: Cursor; outer: var seq[ViewCapture]) =
+  ## Check uses in the scope that owns the captured view. An escaping
+  ## closure keeps the descriptor alive, but cannot keep its referent
+  ## alive. The closure type does not communicate that borrow to callers.
+  var borrowed = initTable[SymId, SymId]()
+  var queue: seq[SymId] = @[]
+  for cap in c.p.captures:
+    if cap.levels > 0:
+      var parent = cap
+      dec parent.levels
+      outer.add parent
+    elif cap.routine notin borrowed:
+      borrowed[cap.routine] = cap.view
+      queue.add cap.routine
+  if queue.len == 0: return
+  var deps = initTable[SymId, seq[SymId]]()
+  var uses: seq[Cursor] = @[]
+  collectClosureUses(body, NoSymId, deps, uses)
+  # Independent of declaration order, including mutually recursive calls.
+  var i = 0
+  while i < queue.len:
+    let src = queue[i]
+    inc i
+    if src in deps:
+      let view = borrowed.getOrQuit(src)
+      for dest in deps.getOrQuit(src):
+        if dest notin borrowed:
+          borrowed[dest] = view
+          queue.add dest
+  for use in uses:
+    if use.symId in borrowed:
+      buildErr c, use.info, "closure capturing borrowed view '" &
+        asNimCode(borrowed.getOrQuit(use.symId)) & "' may escape its scope"
+
 proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   var call = freshCall()
   let decl = n
@@ -7895,6 +7963,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     snapshotOlds c, ownEnsures, entry
     c.p.ownOlds = entry.olds
 
+  let body = n
   # Analyze body. Generic procs are only checked once instantiated. Extern
   # (importc/importcpp) procs satisfy their contract at the C level and have no
   # meaningful Nim body — and the lowered body of an extern func with a doc /
@@ -7934,6 +8003,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
           buildErr c, info, "cannot prove that " & asNimCode(sym) & " has been initialized"
   else:
     skip n
+  if c.p.captures.len > 0: checkClosureCaptures(c, body, outer.captures)
   n = procStart; skip n
   c.p = ensureMove outer
 
@@ -8077,7 +8147,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
       traverseLocal c, n, call
     of ProcS, FuncS, IteratorS, ConverterS, MethodS:
       # Nested routine - analyze and advance past it
-      c.typeCache.openScope()
+      c.typeCache.openScope(ProcScope)
       inc c.nestedProcs
       traverseProc c, n, true
       dec c.nestedProcs
@@ -8430,6 +8500,10 @@ proc analyzeFinalIr*(finalBuf: var TokenBuf; moduleSuffix: string; features: set
     c.root = fin
     var call = freshCall()
     traverseToplevel c, fin, call
+    if c.p.captures.len > 0:
+      var outer: seq[ViewCapture] = @[]
+      let body = c.root
+      checkClosureCaptures(c, body, outer)
     endRead(fin)
 
   c.typeCache.closeScope()
