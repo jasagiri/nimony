@@ -181,3 +181,16 @@ proc dynamic(i: int) =
   discard view.len
 
 dynamic(1)
+
+proc withinSlice(i: int) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  let tasks: array[2..4, Task] = [nop, grow, nop]
+  let view = toOpenArray(data)
+  let u = toOpenArray(tasks, 3, 4)
+  let w = u
+  w[i]()
+  discard view.len
+
+withinSlice(0)

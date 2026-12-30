@@ -182,3 +182,16 @@ proc dynamic(i: int) =
   assert view.len == 1
 
 dynamic(1)
+
+proc withinSlice(i: int) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  let tasks: array[2..4, Task] = [grow, nop, nop]
+  let view = toOpenArray(data)
+  let u = toOpenArray(tasks, 3, 4)
+  let w = u
+  w[i]()
+  assert view.len == 1
+
+withinSlice(0)

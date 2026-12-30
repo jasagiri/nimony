@@ -5492,7 +5492,7 @@ proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
 
 proc fixedArrayElement(c: var FirContext; view, key: Cursor;
                        storage: var Cursor; offset: var int64; reading = false;
-                       includeSeq = false): bool
+                       includeSeq = false; sliceBound = false): bool
 
 proc seqCallbackSlot(c: var FirContext; key: Cursor): BorrowSlot =
   result = BorrowSlot(index: -1)
@@ -5502,11 +5502,46 @@ proc seqCallbackSlot(c: var FirContext; key: Cursor): BorrowSlot =
     let pos = asSigned(index, err)
     if not err and pos >= 0: result.index = pos
 
+proc callbacksInSlice(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]): bool =
+  ## Resolve the two ends in the same index space as an individual read.
+  ## A dynamic index cannot reach a callback outside the resulting range.
+  var call = view
+  while call.isSymbol:
+    let local = getLocalInfo(c.typeCache, call.symId)
+    if local.kind != LetY or cursorIsNil(local.val) or not isArrayView(local.typ): return false
+    call = local.val
+  if call.exprKind notin CallKinds: return false
+  var key = call.childCursor
+  if systemInstanceName(getType(c.typeCache, key)) notin ["toOpenArray", "toMutOpenArray"]:
+    return false
+  skip key
+  let input = if key.exprKind == HaddrX: key.childCursor else: key
+  skip key
+  var storage = default(Cursor)
+  var lo, hi = -1'i64
+  if not key.hasMore or not fixedArrayElement(c, input, key, storage, lo,
+      reading = true, includeSeq = true, sliceBound = true): return false
+  skip key
+  if not key.hasMore or not fixedArrayElement(c, input, key, storage, hi,
+      reading = true, includeSeq = true, sliceBound = true): return false
+  let first = dest.len
+  closureBindings(c, storage, dest)
+  var keep = first
+  for i in first ..< dest.len:
+    if dest[i].slots.len > 0:
+      let pos = dest[i].slots[^1].index
+      if pos >= 0 and (pos < lo or pos > hi): continue
+    dest[keep] = dest[i]
+    inc keep
+  dest.setLen keep
+  result = true
+
 proc callbacksInStorage(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]): bool =
   ## A view can outlive an element overwrite. An unknown index can read
   ## any current element of any of its possible backing containers.
   result = false
   if not isArrayView(skipModifier(getType(c.typeCache, view))): return false
+  if callbacksInSlice(c, view, dest): return true
   for b in borrowsCarriedBy(c, view):
     if not borrowMode(c, b.loc).isTracked: continue
     let source = nextSelector(c, b.loc, true)
@@ -6940,7 +6975,7 @@ proc ownsViewStorage(typ: Cursor): bool =
 
 proc fixedArrayElement(c: var FirContext; view, key: Cursor;
                        storage: var Cursor; offset: var int64; reading = false;
-                       includeSeq = false): bool =
+                       includeSeq = false; sliceBound = false): bool =
   ## Walk constant indices back through immutable views. A slice names
   ## elements in its input's index space. A whole view starts at zero.
   var index = key
@@ -6950,7 +6985,7 @@ proc fixedArrayElement(c: var FirContext; view, key: Cursor;
   if index.kind notin {IntLit, UIntLit}: return false
   var value = zero()
   if not arrayBound(c, index, value): return false
-  var indexed = false
+  var indexed = sliceBound
   var a = view
   for depth in 0 ..< MaxViewSlots:
     if a.isSymbol:
