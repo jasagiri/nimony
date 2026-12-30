@@ -504,7 +504,15 @@ proc copiesSeqDescriptor*(collection, elem: Cursor): bool =
   let source = arrayDescriptor(seqViewElement(collection))
   if cursorIsNil(source): return false
   let target = arrayDescriptor(elem)
-  result = not cursorIsNil(target) and sameTrees(source, target)
+  if cursorIsNil(target): return false
+  if sameTrees(source, target): return true
+  # A read-only conversion of a MutOpenArray still points into the
+  # same storage. A view of the slots has a different element type.
+  var src, dst = default(Cursor)
+  result = matchesContainer(source, pool.symId(MutOpenArrayHeadName), false, src) and
+    matchesContainer(target, pool.symId(OpenArrayHeadName), false, dst) and
+    not cursorIsNil(src) and not cursorIsNil(dst) and src.hasMore and dst.hasMore and
+    sameTrees(src, dst)
 
 proc canBackSeqViews*(param, ret: Cursor): bool =
   ## An element of the returned seq can view storage inside the first

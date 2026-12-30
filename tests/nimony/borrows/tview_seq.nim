@@ -110,3 +110,16 @@ proc readSlice =
   assert addr(saved[0]) == addr(a[0])
 
 readSlice()
+
+type Writable = seq[MutOpenArray[int]]
+
+func readOnly(x: Writable): Windows = @[toOpenArray(x[0])]
+
+proc convert =
+  var a = @[6]
+  var x: Writable = @[toMutOpenArray(a)]
+  let saved = readOnly(x)
+  x = @[]
+  assert addr(saved[0][0]) == addr(a[0])
+
+convert()

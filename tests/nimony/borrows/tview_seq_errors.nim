@@ -224,3 +224,17 @@ proc readRow =
 
 readSlice()
 readRow()
+
+type Writable = seq[MutOpenArray[int]]
+
+func readOnly(x: Writable): openArray[int] = x[0]
+
+proc convert =
+  var a = @[1]
+  var x: Writable = @[toMutOpenArray(a)]
+  let saved = readOnly(x)
+  x = @[]
+  a.add 2
+  discard saved.len
+
+convert()
