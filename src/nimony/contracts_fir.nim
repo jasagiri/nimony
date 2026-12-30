@@ -5554,6 +5554,20 @@ proc callbacksInStorage(c: var FirContext; view: Cursor; dest: var seq[BorrowInf
       closureBindings(c, source, dest)
       result = true
 
+proc indexedCallbacks(c: var FirContext; arg, key: Cursor; dest: var seq[BorrowInfo]) =
+  var storage = default(Cursor)
+  var offset = -1'i64
+  let first = dest.len
+  if fixedArrayElement(c, arg, key, storage, offset, reading = true, includeSeq = true):
+    closureBindings(c, storage, dest)
+  else:
+    # A backwards index with an unknown length must not be interpreted
+    # as an index from the beginning.
+    offset = -1
+    if not callbacksInStorage(c, arg, dest): closureBindings(c, arg, dest)
+  if first < dest.len:
+    projectBorrows(dest, first, BorrowSlot(index: offset))
+
 proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo]) =
   ## A routine that forwards a callback can be called long before the
   ## resulting value is invoked. Snapshot the arguments at the first call.
@@ -5575,18 +5589,7 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
     var key = arg
     skip key
     if key.hasMore:
-      var storage = default(Cursor)
-      var offset = -1'i64
-      let first = dest.len
-      if fixedArrayElement(c, arg, key, storage, offset, reading = true, includeSeq = true):
-        closureBindings(c, storage, dest)
-      else:
-        # A backwards index with an unknown length must not be interpreted
-        # as an index from the beginning.
-        offset = -1
-        if not callbacksInStorage(c, arg, dest): closureBindings(c, arg, dest)
-      if first < dest.len:
-        projectBorrows(dest, first, BorrowSlot(index: offset))
+      indexedCallbacks(c, arg, key, dest)
       return
   if isRoutine(decl.symKind):
     let r = asRoutine(decl, SkipInclBody)
@@ -5731,13 +5734,8 @@ proc indexedArgument(c: var FirContext; access, params, args: Cursor;
     let param = takeLocal(formal, SkipFinalParRi)
     if param.name.symId == source:
       if arg.exprKind == HaddrX: arg = arg.childCursor
-      var storage = default(Cursor)
-      var offset = -1'i64
-      if not fixedArrayElement(c, arg, p, storage, offset, reading = true, includeSeq = true):
-        return false
-      let first = paths.len
-      closureBindings(c, storage, paths)
-      projectBorrows(paths, first, BorrowSlot(index: offset))
+      if p.kind notin {IntLit, UIntLit} and p.exprKind != DconvX: return false
+      indexedCallbacks(c, arg, p, paths)
       return true
     skip arg
   result = false
