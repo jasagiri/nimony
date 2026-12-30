@@ -7138,14 +7138,17 @@ proc borrowIteration(c: var FirContext; name: SymId; argument: Cursor;
   ## the descriptor. The loop reads a's storage on every iteration.
   let arg = if argument.exprKind == HaddrX: argument.childCursor else: argument
   let typ = skipModifier(getType(c.typeCache, arg))
-  let view = isViewType(typ)
+  let view = carriesViews(typ)
   if (loopOnly and not view) or borrowMode(c, argument) == HasAddr: return
   var sources = @[BorrowInfo(loc: argument)]
   if view:
     borrowsCarriedBy(c, arg, sources)
     # The iterator may reread the descriptor, but a copy of the yielded
     # view depends only on the storage the descriptor points to.
-    sources[0].loopOnly = sources.len > 1 and isArrayView(typ)
+    if sources.len > 1:
+      let item = skipModifier(getLocalInfo(c.typeCache, name).typ)
+      sources[0].loopOnly = isArrayView(typ) or
+        (isSeqOfViews(typ) and isSeqOfViews(item) and not canBackSeqViews(typ, item))
   for b in sources:
     let mode = borrowMode(c, b.loc)
     if mode != HasAddr and throughPointer(c, b.loc, {RefT}):
@@ -7182,7 +7185,7 @@ proc borrowIterArgs(c: var FirContext; firstArg: Cursor; binders: openArray[SymI
   var bound = false
   for name in binders:
     let typ = getLocalInfo(c.typeCache, name).typ
-    if typ.typeKind in {MutT, LentT} or isViewType(typ):
+    if typ.typeKind in {MutT, LentT} or carriesViews(typ):
       if typ.typeKind == MutT: c.p.mutableBinders[name] = firstArg
       borrowIteration(c, name, firstArg, false)
       bound = true
@@ -8066,7 +8069,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
           checkStoreNilMatch c, value, yieldType
           # The loop body can save a yielded view. Its binder tracks the
           # first argument, so check the same contract as a returned view.
-          if isViewType(skipModifier(yieldType)):
+          if carriesViews(skipModifier(yieldType)):
             let carried = borrowsForStore(c, value)
             checkBorrowOutlivesProc(c, value, carried)
             checkResultBorrow(c, value, carried)
