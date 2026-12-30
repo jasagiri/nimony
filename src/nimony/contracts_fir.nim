@@ -974,6 +974,21 @@ proc liftedSink(c: var FirContext): bool =
 proc followArrayElements(c: var FirContext; item: Cursor;
                          sources: var seq[BorrowInfo]; first: int; inLoop = false)
 
+iterator constructorItems(value: Cursor): tuple[val: Cursor, slot: BorrowSlot] {.sideEffect.} =
+  var n = value.childCursor
+  skip n # type
+  var index = 0'i64
+  while n.hasMore:
+    var v = n
+    var slot = BorrowSlot(index: index)
+    if v.substructureKind == KvU:
+      v = v.childCursor
+      if value.exprKind == OconstrX: slot = BorrowSlot(field: v.symId)
+      skip v # the field
+    yield (v, slot)
+    inc index
+    skip n
+
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
   ## The borrows `value` carries: the ones already held by the symbol
@@ -1088,22 +1103,11 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         if toUniqueId(dest[i].loc) == toUniqueId(base):
           dest[i].loc = value
     of OconstrX, TupconstrX, AconstrX:
-      var n = value.childCursor
-      skip n # type
-      var index = 0'i64
-      while n.hasMore:
-        var v = n
-        var slot = BorrowSlot(index: index)
-        if v.substructureKind == KvU:
-          v = v.childCursor
-          if value.exprKind == OconstrX: slot = BorrowSlot(field: v.symId)
-          skip v # the field
+      for v, slot in constructorItems(value):
         if canCarryBorrow(c, v):
           let start = dest.len
           borrowsCarriedBy(c, v, dest)
           for i in start ..< dest.len: dest[i].slots.add slot
-        inc index
-        skip n
     else:
       discard
     for i in first ..< dest.len: dest[i].info = value.info
@@ -5408,19 +5412,41 @@ proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
     if old.onCall == b.onCall and sameTrees(old.loc, b.loc) and old.slots == b.slots: return
   dest.add b
 
-proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+  if fn.isTagLit:
+    case fn.exprKind
+    of OconstrX, TupconstrX, AconstrX:
+      for item, slot in constructorItems(fn):
+        let first = dest.len
+        closureBindings(c, item, dest)
+        for i in first ..< dest.len: dest[i].slots.add slot
+    of DotX, TupatX, ArratX:
+      let first = dest.len
+      closureBindings(c, fn.childCursor, dest)
+      if first < dest.len: projectBorrows(dest, first, borrowSlot(c, fn))
+    of HconvX, ConvX, DconvX, BaseobjX:
+      closureBindings(c, locInner(c, fn, true), dest)
+    else: discard
   if not fn.isSymbol: return
   if c.p.nested and pool.symIsLocal(fn.symId):
     let local = getLocalInfo(c.typeCache, fn.symId)
     if local.crossedProc > 0 and local.kind == VarY and
         skipProcTypeToParams(local.typ).isParamsTag:
-      addClosureWrite(dest, BorrowInfo(loc: fn, onCall: CallsOnCall))
+      dest.add BorrowInfo(loc: fn, onCall: CallsOnCall)
   if fn.symId in c.p.closureWrites:
-    for b in c.p.closureWrites.getOrQuit(fn.symId):
-      addClosureWrite(dest, b)
+    for b in c.p.closureWrites.getOrQuit(fn.symId): dest.add b
   for b in c.p.flow.borrows:
-    if b.onCall != NoCallEffect and b.borrower == fn.symId:
-      addClosureWrite(dest, b)
+    if b.onCall != NoCallEffect and b.borrower == fn.symId: dest.add b
+
+proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+  # Once the value reaches the call, any of its remaining callbacks
+  # may run. Several fields can hold the same one.
+  var paths: seq[BorrowInfo] = @[]
+  closureBindings(c, fn, paths)
+  for path in paths:
+    var b = path
+    b.slots.setLen 0
+    addClosureWrite(dest, b)
 
 proc saveCapturedCalls(active: Borrows; b: BorrowInfo; dying: openArray[SymId];
                           dest: var seq[BorrowInfo]) =
@@ -5445,7 +5471,7 @@ proc saveCapturedCalls(active: Borrows; b: BorrowInfo; dying: openArray[SymId];
 proc bindClosure(c: var FirContext; name: SymId; value: Cursor; fixed: bool) =
   if not c.p.nested and c.p.closureWrites.len == 0: return
   var paths: seq[BorrowInfo] = @[]
-  closureWritesOf(c, value, paths)
+  closureBindings(c, value, paths)
   if fixed:
     if paths.len > 0: c.p.closureWrites[name] = move paths
   else:
