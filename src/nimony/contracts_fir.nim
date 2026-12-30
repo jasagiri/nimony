@@ -872,8 +872,8 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     let first = dest.len
     var arg = value.childCursor
     skip arg # fn
-    if arg.hasMore and isReadOnlyOpenArray(getType(c.typeCache, arg)):
-      # A read-only openArray is a descriptor passed by value. A slice of
+    if arg.hasMore and isArrayView(getType(c.typeCache, arg)):
+      # Both array views are descriptors passed by value. A slice of
       # it still points at the original storage even if the descriptor is
       # rebound or goes out of scope. Keep all possible origins at a join.
       borrowsCarriedBy(c, arg, dest)
