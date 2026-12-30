@@ -13,6 +13,8 @@ proc copyBase =
   let saved = Base(r)
   r.other = []
   b.add 3  # the base copy has no 'other'
+  assert saved.data.len == 1
+  assert addr(saved.data[0]) == addr(a[0])
   assert saved.data[0] == 1
 
 copyBase()
