@@ -891,36 +891,31 @@ proc borrowedName(c: var FirContext; root: SymId): string =
   if root in c.p.inlineVars: "a temporary"
   else: "'" & asNimCode(root) & "'"
 
-proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor) =
+proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
+                            carried: openArray[BorrowInfo]) =
   ## A borrow must not outlive what it borrows from. `g = toOpenArray(a)` for a
   ## local `a` leaves `g` pointing into a dead frame, which no amount of
   ## mutation checking downstream can catch — by then the owner is gone.
-  if not canCarryBorrow(c, value): return
-  for b in borrowsCarriedBy(c, value):
+  for b in carried:
     let root = locRootSym(c, b.loc)
     if borrowMode(c, b.loc) == IsBorrowable and diesWithProc(c, root):
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; it does not live long enough"
       break
 
-proc checkResultBorrow(c: var FirContext; value: Cursor) =
+proc checkResultBorrow(c: var FirContext; value: Cursor;
+                       carried: openArray[BorrowInfo]) =
   ## A view the routine returns may only borrow from its first parameter — the
   ## rule `var T` results follow, and the one parameter the calling convention
   ## guarantees to be the caller's own storage (`firstParamPassedByRef`). Any
   ## other parameter can be a copy that dies with the call: a short `string`
   ## keeps its characters inline (#2837).
-  if canCarryBorrow(c, value):
-    for b in borrowsCarriedBy(c, value):
-      let root = locRootSym(c, b.loc)
-      if root in c.p.laterParams and borrowMode(c, b.loc) == IsBorrowable:
-        buildErr c, value.info, "borrow of " & borrowedName(c, root) &
-          " escapes the proc; a returned view can only borrow from the first parameter"
-        break
-
-proc checkEscapingBorrow(c: var FirContext; value: Cursor; destRoot: SymId) =
-  if destRoot != NoSymId and outlivesProc(c, destRoot):
-    checkBorrowOutlivesProc(c, value)
-    if destRoot == c.p.resultSym: checkResultBorrow(c, value)
+  for b in carried:
+    let root = locRootSym(c, b.loc)
+    if root in c.p.laterParams and borrowMode(c, b.loc) == IsBorrowable:
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc; a returned view can only borrow from the first parameter"
+      break
 
 func endBorrow(c: var FirContext; sym: SymId) =
   c.p.flow.borrows.endBorrowsOf sym
@@ -5633,7 +5628,14 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
   c.p.writes.add n
-  checkEscapingBorrow(c, valueStart, locRootSym(c, n))
+  let canCarry = canCarryBorrow(c, valueStart)
+  var carried: seq[BorrowInfo] = @[]
+  if canCarry:
+    carried = borrowsCarriedBy(c, valueStart)
+    let root = locRootSym(c, n)
+    if root != NoSymId and outlivesProc(c, root):
+      checkBorrowOutlivesProc(c, valueStart, carried)
+      if root == c.p.resultSym: checkResultBorrow(c, valueStart, carried)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
   let written = writtenRootOf(c.typeCache, n, c.p.aliasInits)
@@ -5644,14 +5646,14 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
   # `let outer = toOpenArray(a)` form does in `traverseLocal`. `result` is
   # included: it is never `kill`ed, so the scope-exit check below cannot judge
-  # it (`checkEscapingBorrow` above has the final say on that), but the borrow
+  # it (the escape checks above have the final say on that), but the borrow
   # it holds lasts until the proc returns, and `result = toOpenArray(s); s.add x`
   # would hand the caller a view into reallocated storage. Globals and `var`
   # parameters stay out: a global is shared storage this analysis does not
   # follow, and a `var openArray` parameter cannot be replaced at all.
   var holder = destSymId
   var slots: seq[BorrowSlot] = @[]
-  if holder == NoSymId and n.exprKind in {DotX, TupatX, ArratX} and canCarryBorrow(c, valueStart):
+  if holder == NoSymId and n.exprKind in {DotX, TupatX, ArratX} and canCarry:
     # Only a by-value path into a local is a store to that local. Stop at
     # indirections, e.g. assigning to `p[].view` does not rebind `p`.
     var base = n
@@ -5659,13 +5661,11 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
       slots.add borrowSlot(c, base)
       base = base.childCursor
     if base.isSymbol: holder = base.symId
-  if holder != NoSymId and
-     (holder == c.p.resultSym or not outlivesProc(c, holder)) and
-     (slots.len > 0 or canCarryBorrow(c, valueStart)):
+  if canCarry and holder != NoSymId and
+     (holder == c.p.resultSym or not outlivesProc(c, holder)):
     # What the value carries is asked *before* the destination's own borrow
     # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
     # what it borrowed instead of ending up borrowing from itself.
-    let carried = borrowsCarriedBy(c, valueStart)
     var fromItself = false
     for b in carried:
       if overlaps(c, n, true, b.loc, true): fromItself = true
@@ -6680,8 +6680,10 @@ proc traverseRet(c: var FirContext; n: var Cursor; call: var CallContext) =
       if providesResult:
         # `return toOpenArray(a)` returns the value directly rather than storing
         # it into `result` first, so `traverseAsgn`'s escape check never sees it.
-        checkBorrowOutlivesProc(c, n)
-        checkResultBorrow(c, n)
+        if canCarryBorrow(c, n):
+          let carried = borrowsCarriedBy(c, n)
+          checkBorrowOutlivesProc(c, n, carried)
+          checkResultBorrow(c, n, carried)
       let value = n
       traverseExpr c, n, call
       if providesResult:
