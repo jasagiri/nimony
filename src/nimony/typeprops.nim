@@ -443,6 +443,15 @@ proc matchesContainer(n: Cursor; head: SymId; includeOpenArray: bool;
       else:
         n = decl.body # an alias, if a symbol
 
+proc systemInstanceName*(decl: Cursor): string =
+  ## Recognize compiler instantiations by their original system declaration.
+  if not isRoutine(decl.symKind): return ""
+  let origin = asRoutine(decl, SkipInclBody).typevars
+  if origin.typeKind != AtT or not origin.childCursor.isSymbol: return ""
+  let s = origin.childCursor.symId
+  if pool.symModule(s) != SystemModuleSuffix: return ""
+  result = pool.symBasename(s)
+
 proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): bool =
   var elem = default(Cursor)
   result = matchesContainer(n, pool.symId(MutOpenArrayHeadName), not mutableOnly, elem) and

@@ -973,14 +973,6 @@ proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
       inc keep
   dest.setLen keep
 
-proc systemInstanceName(decl: Cursor): string =
-  if not isRoutine(decl.symKind): return ""
-  let origin = asRoutine(decl, SkipInclBody).typevars
-  if origin.typeKind != AtT or not origin.childCursor.isSymbol: return ""
-  let s = origin.childCursor.symId
-  if pool.symModule(s) != SystemModuleSuffix: return ""
-  result = pool.symBasename(s)
-
 proc systemInstance(decl: Cursor; name: string): bool =
   result = systemInstanceName(decl) == name
 
