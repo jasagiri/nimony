@@ -1011,11 +1011,14 @@ func lastRune*(s: openArray[char]; last: int): (Rune, int) =
   ## Treating ``last`` as the inclusive byte index of the **final UTF-8 byte** of interest,
   ## finds that code unit's starting byte (walking backward through continuation bytes),
   ## decodes one ``Rune``, and returns `(rune, byteLength)` for that encoding.
+  ## A continuation byte that belongs to no rune counts as one of its own.
   if s[last] <= chr(127):
     result = (Rune(s[last]), 1)
   else:
     var L = 0
-    while last-L >= 0 and uint(s[last-L]) shr 6 == 0b10: inc(L)
+    while last-L > 0 and uint(s[last-L]) shr 6 == 0b10: inc(L)
+    let head = last - L
+    if head >= 0 and runeLenAt(s, head) <= L: L = 0
     var r: Rune
     fastRuneAt(s, last-L, r, false)
     result = (r, L+1)
@@ -1156,7 +1159,7 @@ func strip*(s: openArray[char], leading = true, trailing = true,
 
   var
     sI = 0          ## starting index into string ``s``
-    eI = len(s) - 1 ## ending index into ``s``, where the last ``Rune`` starts
+    eI = len(s) - 1 ## ending index into ``s``, where the last ``Rune`` ends
   if leading:
     var
       i = 0
@@ -1170,27 +1173,10 @@ func strip*(s: openArray[char], leading = true, trailing = true,
         sI = xI # Go back to where the current rune starts
         break
   if trailing:
-    var
-      i = eI
-      xI: int
-      rune: Rune
-    while i >= 0:
-      xI = i
-      fastRuneAt(s, xI, rune)
-      var yI = i - 1
-      while yI >= 0:
-        var
-          yIend = yI
-          pRune: Rune
-        fastRuneAt(s, yIend, pRune)
-        if yIend < xI: break
-        i = yI
-        rune = pRune
-        dec(yI)
-      if not runes.contains(rune):
-        eI = xI - 1
-        break
-      dec(i)
+    while eI >= sI:
+      let (rune, size) = lastRune(s, eI)
+      if not runes.contains(rune): break
+      dec eI, size
   let newLen = eI - sI + 1
   result = newStringOfCap(newLen)
   if newLen > 0:
