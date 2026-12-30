@@ -901,7 +901,9 @@ proc genEnvLocal(c: var Context; dest: var TokenBuf; owner: SymId; needsHeap: bo
     # Otherwise, we need to init the environment via the `=wasMoved` hooks:
     var fields: seq[SymId] = @[]
     for _, field in c.currentProc.localToEnv:
-      if field.objType == c.currentProc.env.typ:
+      # A captured alias is a pointer slot. The parameter binding
+      # initializes it directly. A hook for T would expect a T here.
+      if field.objType == c.currentProc.env.typ and field.typ.typeKind notin {MutT, OutT, LentT}:
         fields.add field.field
     if link.field != SymId(0): fields.add link.field
     for field in fields:
@@ -1441,7 +1443,7 @@ proc treParams(c: var Context; dest, init: var TokenBuf; n: var Cursor; doAddEnv
         # parameter might have been captured:
         let fld = c.currentProc.localToEnv.getOrDefault((c.envTypeForProc(routine), name))
         if fld.field != SymId(0):
-          # XXX Check here for memory safety violations: Cannot capture a `var T` parameter
+          # contracts_fir checks whether a borrowed parameter can escape.
           # We're emitting `<env>.<field> = <param>` into the
           # body-prologue (treProcBody splices `init` after the env-local
           # decl). `c.currentProc.env` isn't usable yet — it'll be set up by
