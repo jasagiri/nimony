@@ -2616,6 +2616,38 @@ In other words, the lifetime of what `result` points to is attached to the
 lifetime of the first parameter and that is enough knowledge to verify
 memory safety at the call site.
 
+A local `let` can hold an array view derived from the first parameter.
+The underlying element still belongs to the caller. The following
+routines use a slice of a nonempty array to return a field of that
+element.
+
+  ```nim
+  type Item = object
+    value: int
+
+  func valueAtStart(a: openArray[Item]): lent int =
+    let part = toOpenArray(a, 0, 0)
+    part[0].value
+
+  proc mvalueAtStart(a: var array[2, Item]): var int =
+    let part = toMutOpenArray(a, 0, 0)
+    part[0].value
+
+  var items = [Item(value: 1), Item(value: 2)]
+  mvalueAtStart(items) = 7
+  assert valueAtStart(items) == 7
+  ```
+
+A `lent` result permits reading the field. A `var` result also permits
+writing through it and needs a writable view. Making a local copy of
+the array before slicing it would leave the result pointing into a
+local variable and is rejected.
+
+A tuple can contain both `lent` and `var` fields. Each field keeps its
+own access mode. Saving the tuple keeps its borrow alive. For instance,
+if a field refers to an element of a sequence, the caller cannot resize
+that sequence while the tuple retains the borrow.
+
 A `ptr` or `ref` dereference keeps the compiler from enforcing this rule: when
 in `result = X` the `X` involves a `ptr` or `ref` access, the compiler cannot
 tell where the location lives and accepts it. Returning a location that is not
