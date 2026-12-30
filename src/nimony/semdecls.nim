@@ -2318,6 +2318,9 @@ proc holdsByValue(t: Cursor; target: SymId; visited: var HashSet[SymId]): bool =
   ## generic body a view is also an invocation of a `.view` generic, such as
   ## `openArray[T]`; a field of type `T` is decided per instance.
   result = false
+  # A seq owns its buffer, but a copy of its enclosing object also
+  # copies any view descriptors stored in that buffer.
+  if target == SymId(0) and isSeqOfViews(t): return true
   if t.kind == Symbol:
     let s = t.symId
     if s == target: return true

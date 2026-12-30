@@ -13,3 +13,14 @@ proc replace =
   assert x.views[0][0] == 2
 
 replace()
+
+type Pack[T] = object
+  item: T
+
+proc ordinary =
+  var a = @[1]
+  let x = Pack[seq[int]](item: a)
+  a.add 2
+  assert x.item.len == 1
+
+ordinary()
