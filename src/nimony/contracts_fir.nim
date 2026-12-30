@@ -878,6 +878,19 @@ proc markResultSlots(c: var FirContext; value: Cursor;
         dest.add extra
       dest[i].slots.add slots[0]
 
+proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
+  ## When a call forgets its argument's shape, the same borrow from
+  ## several slots becomes one. Otherwise successive calls returning
+  ## pairs would double the number of entries at every step.
+  if dest.len <= first + 1: return
+  var seen = initHashSet[(int, SymId)]()
+  var keep = first
+  for i in first ..< dest.len:
+    if not seen.containsOrIncl((toUniqueId(dest[i].loc), dest[i].borrower)):
+      if keep != i: dest[keep] = dest[i]
+      inc keep
+  dest.setLen keep
+
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
   ## The borrows `value` carries: the ones already held by the symbol
@@ -918,6 +931,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       # holder like `get(Reader(data: toOpenArray(s)))` has no variable
       # to borrow either. Follow the views it carries back to their owners.
       borrowsCarriedBy(c, arg, dest)
+      mergeViewSources(dest, first)
       for i in first ..< dest.len:
         dest[i].info = value.info
         dest[i].slots.setLen 0 # the result need not have the argument's shape

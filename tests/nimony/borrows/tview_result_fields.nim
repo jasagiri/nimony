@@ -21,3 +21,18 @@ proc main =
   assert pair[1][0] == 2
 
 main()
+
+type Pair = (openArray[int], openArray[int])
+func forward(p: Pair): Pair = p
+
+proc chained =
+  var a = @[1]
+  var p = forward(forward(forward(forward(both(a)))))
+  assert p[0][0] == 1
+  let empty: openArray[int] = []
+  p[0] = empty
+  assert p[1][0] == 1
+  p[1] = empty
+  a.add 2
+
+chained()
