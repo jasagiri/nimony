@@ -186,6 +186,7 @@ type
                                        # per-exit state accumulation (journaled).
     tries: seq[TryBorrows]
     captures: seq[ViewCapture]
+    closureWrites: Table[SymId, seq[Cursor]]  # writes through a closure environment
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
     cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
@@ -5548,6 +5549,12 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
     if needsBorrowCheck: borrowCheckForCall c, args, modes
+  if callCursor.isSymbol and callCursor.symId in c.p.closureWrites:
+    let paths = c.p.closureWrites.getOrQuit(callCursor.symId)
+    let temps = c.p.lentTemps
+    for path in paths:
+      checkBorrowConflict(c, path, callCursor.info, lentTemps = temps)
+      written.add path
   # A callee can copy a view within a mutable argument before raising.
   # Preserve those possible copies on both exits, before a normal return
   # can overwrite the holder or the following `unknown` is reached.
@@ -7899,6 +7906,28 @@ proc checkClosureCaptures(c: var FirContext; body: Cursor; outer: var seq[ViewCa
       buildErr c, use.info, "closure capturing borrowed " & kind & " '" &
         asNimCode(sym) & "' may escape its scope"
 
+proc capturedWrites(c: var FirContext): seq[Cursor] =
+  ## An enclosing routine can borrow a variable after declaring a
+  ## closure that writes to it. Check these writes when the closure runs.
+  result = @[]
+  for i in 0 ..< c.p.writes.len:
+    let w = c.p.writes[i]
+    if w.kind notin {DirectWrite, SinkArgument}: continue
+    let root = locRoot(c, w.loc, true)
+    if not root.isSymbol or getLocalInfo(c.typeCache, root.symId).crossedProc == 0: continue
+    # Keep field and array paths, but never let the closure's own
+    # inline temps appear in a caller's type cache.
+    var path = nextSelector(c, w.loc, true)
+    var base = path
+    while isSelector(base): base = base.childCursor
+    if not base.isSymbol or base.symId != root.symId: path = root
+    var seen = false
+    for old in result:
+      if sameTrees(old, path):
+        seen = true
+        break
+    if not seen: result.add path
+
 proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   var call = freshCall()
   let decl = n
@@ -7921,6 +7950,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     inheritInits(p.flow, c.p.flow)
     p.aliased = c.p.aliased
     p.aliasInits = c.p.aliasInits
+    p.closureWrites = c.p.closureWrites
   var outer = move c.p
   c.p = ensureMove p
   let procStart = n
@@ -8027,6 +8057,9 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
           buildErr c, info, "cannot prove that " & asNimCode(sym) & " has been initialized"
   else:
     skip n
+  if nested and c.p.writes.len > 0:
+    var captured = capturedWrites(c)
+    if captured.len > 0: outer.closureWrites[symId] = move captured
   if c.p.captures.len > 0: checkClosureCaptures(c, body, outer.captures)
   n = procStart; skip n
   c.p = ensureMove outer
