@@ -43,3 +43,17 @@ proc partial =
   discard small[1].len + large[99].len
 
 partial()
+
+type Inner = object
+  data: openArray[int]
+
+func nested(a: openArray[int]): array[2, Inner] = [Inner(data: a), Inner(data: a)]
+
+proc leaveOne =
+  var a = @[1]
+  var v = nested(a)
+  v[0].data = []
+  a.add 2
+  discard v[1].data.len
+
+leaveOne()

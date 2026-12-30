@@ -876,22 +876,43 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool
     inc index
   result = true
 
+proc addViewPaths(c: var FirContext; typ: Cursor;
+                  paths: var seq[seq[BorrowSlot]]; remaining: var int) =
+  ## A small nested holder can be fully rebound one leaf at a time.
+  ## Bound the whole walk, even for arrays of arrays. An unknown or
+  ## large subtree is represented by its enclosing field alone.
+  if remaining == 0: return
+  var fields: seq[ViewField] = @[]
+  if not viewFields(c, typ, fields) or fields.len > remaining: return
+  dec remaining, fields.len
+  for field in fields:
+    let first = paths.len
+    addViewPaths(c, field.typ, paths, remaining)
+    if paths.len == first:
+      paths.add @[field.slot]
+    else:
+      for i in first ..< paths.len: paths[i].add field.slot
+
+proc viewPaths(c: var FirContext; typ: Cursor): seq[seq[BorrowSlot]] =
+  result = @[]
+  var remaining = MaxViewSlots
+  addViewPaths(c, typ, result, remaining)
+
 proc markResultSlots(c: var FirContext; value: Cursor;
                      dest: var seq[BorrowInfo]; first: int) =
   ## The body of a view-returning routine is opaque. For an ordinary
   ## holder any of its view fields may carry the borrow. Replacing all of
   ## them releases it. Keep explicit borrows and unknown layouts opaque.
   if establishesBorrow(c, value): return
-  var slots: seq[ViewField] = @[]
-  if not viewFields(c, callValueType(c, value), slots): return
-  if slots.len > 0:
+  let paths = viewPaths(c, callValueType(c, value))
+  if paths.len > 0:
     let stop = dest.len
     for i in first ..< stop:
-      for j in 1 ..< slots.len:
+      for j in 1 ..< paths.len:
         var extra = dest[i]
-        extra.slots.add slots[j].slot
+        extra.slots = paths[j]
         dest.add extra
-      dest[i].slots.add slots[0].slot
+      dest[i].slots = paths[0]
 
 proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
   ## When a call forgets its argument's shape, the same borrow from

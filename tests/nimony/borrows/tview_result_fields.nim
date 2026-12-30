@@ -36,3 +36,21 @@ proc chained =
   a.add 2
 
 chained()
+
+type Nested = object
+  readers: array[2, Reader]
+
+func nested(a: openArray[int]): Nested =
+  Nested(readers: [reader(a), reader(a)])
+
+proc replaceNested =
+  var a = @[1]
+  var b = @[2]
+  var n = nested(a)
+  n.readers[0].data = toOpenArray(b)
+  assert n.readers[1].data[0] == 1
+  n.readers[1].data = toOpenArray(b)
+  a.add 3
+  assert n.readers[0].data[0] == 2
+
+replaceNested()
