@@ -100,3 +100,15 @@ proc viewOfSecondParamViaReturn(i: int; s: seq[int]): openArray[int] =
 discard viewOfSecondParamViaReturn(0, @[1])
 
 {.feature: "assumeSync".}  # test program: globals shared freely
+
+# A parameter can already be a view. Returning it (even through a copy)
+# must obey the same first-parameter rule as constructing a view of it.
+proc second(a, b: openArray[int]): openArray[int] =
+  return b
+
+proc copyOfSecond(a, b: openArray[int]): openArray[int] =
+  let v = b
+  result = v
+
+discard second([1], [2])
+discard copyOfSecond([1], [2])

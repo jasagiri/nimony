@@ -789,6 +789,10 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     if s in c.p.inlineVars:
       let init = c.p.inlineVars.getOrQuit(s)
       borrowsCarriedBy(c, init, dest)
+    elif s in c.p.laterParams and isViewType(getType(c.typeCache, value)):
+      # An incoming view has no local initializer. Keep its origin across
+      # copies so checkResultBorrow can enforce the first-parameter rule.
+      dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
     dest.add BorrowInfo(loc: value, info: value.info)
   elif value.isTagLit:

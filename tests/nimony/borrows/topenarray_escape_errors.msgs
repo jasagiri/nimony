@@ -10,3 +10,5 @@ tests/nimony/borrows/topenarray_escape_errors.nim(83, 13) Error: borrow of 'a' e
 tests/nimony/borrows/topenarray_escape_errors.nim(84, 11) Error: cannot prove that outer has been initialized [pass --verbose for the Final IR]
 tests/nimony/borrows/topenarray_escape_errors.nim(92, 64) Error: borrow of 's' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
 tests/nimony/borrows/topenarray_escape_errors.nim(98, 10) Error: borrow of 's' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/topenarray_escape_errors.nim(107, 10) Error: borrow of 'b' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/topenarray_escape_errors.nim(111, 12) Error: borrow of 'b' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
