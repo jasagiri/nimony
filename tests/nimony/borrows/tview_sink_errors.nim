@@ -10,3 +10,15 @@ proc use =
   discard field(0, Holder(data: toOpenArray(a)))
 
 use()
+
+type Owned = object
+  data: array[2, int]
+
+proc take(s: sink string): openArray[char] =
+  let chars = toOpenArray(s)
+  result = chars
+
+proc takeField(o: sink Owned): openArray[int] = toOpenArray(o.data)
+
+discard take("abc")
+discard takeField(Owned(data: [1, 2]))

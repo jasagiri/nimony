@@ -752,9 +752,15 @@ proc localInfoOf(c: var FirContext; s: SymId): LocalInfo =
       let l = asLocal(res.decl)
       result = LocalInfo(kind: l.kind, typ: l.typ, val: l.val)
 
-proc diesWithProc(c: var FirContext; s: SymId): bool =
-  ## Locals are gone once the proc returns; params, globals and consts are not.
-  result = localInfoOf(c, s).kind in {VarY, LetY, CursorY}
+proc diesWithProc(c: var FirContext; s: SymId; loc: Cursor): bool =
+  ## A sink parameter owns its storage like a local, even in first
+  ## position. Passing on a view it already carried is fine. Taking a
+  ## new view of the storage it owns would outlive that storage.
+  let x = localInfoOf(c, s)
+  result = x.kind in {VarY, LetY, CursorY}
+  if isParamLike(x.kind) and x.typ.typeKind == SinkT and loc.exprKind in CallKinds:
+    let source = nextSelector(c, loc, true)
+    result = not varIsTheView(skipModifier(getType(c.typeCache, source)))
 
 proc outlivesProc(c: var FirContext; s: SymId): bool =
   ## Storing here makes the value observable after the proc has returned:
@@ -971,7 +977,7 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
   for b in carried:
     let root = locRootSym(c, b.loc)
     if borrowMode(c, b.loc) != IsBorrowable: continue
-    if diesWithProc(c, root):
+    if diesWithProc(c, root, b.loc):
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; it does not live long enough"
       break
