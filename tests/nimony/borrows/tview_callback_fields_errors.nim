@@ -16,3 +16,15 @@ proc main =
   discard v.len
 
 main()
+
+proc replace =
+  var a = @[1]
+  var hooks = Hooks(left: noop, right: noop)
+  hooks.left = proc() {.closure.} = a.add 2
+  hooks.right = hooks.left
+  hooks.left = noop
+  let v = toOpenArray(a)
+  hooks.right()
+  discard v.len
+
+replace()

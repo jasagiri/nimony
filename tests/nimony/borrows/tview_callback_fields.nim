@@ -19,3 +19,16 @@ proc main =
   assert b.len == 3
 
 main()
+
+proc noop() = discard
+
+proc replace =
+  var a = @[1]
+  proc grow() {.closure.} = a.add 2
+  var hooks = Hooks(left: grow, right: noop)
+  hooks.left = noop
+  let v = toOpenArray(a)
+  hooks.left()
+  assert v.len == 1
+
+replace()

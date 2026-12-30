@@ -5468,18 +5468,14 @@ proc saveCapturedCalls(active: Borrows; b: BorrowInfo; dying: openArray[SymId];
         saved.slots = b.slots
         dest.add saved
 
-proc bindClosure(c: var FirContext; name: SymId; value: Cursor; fixed: bool) =
-  if not c.p.nested and c.p.closureWrites.len == 0: return
-  var paths: seq[BorrowInfo] = @[]
-  closureBindings(c, value, paths)
-  if fixed:
-    if paths.len > 0: c.p.closureWrites[name] = move paths
-  else:
-    c.p.flow.borrows.endBorrowsOf(name, callsOnly = true)
-    for path in paths:
-      var b = path
-      b.borrower = name
-      c.p.flow.borrows.incl b
+proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
+                 slots: openArray[BorrowSlot] = []) =
+  c.p.flow.borrows.endBorrowsOf(name, slots, callsOnly = true)
+  for path in paths:
+    var b = path
+    b.borrower = name
+    for slot in slots: b.slots.add slot
+    c.p.flow.borrows.incl b
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
@@ -6456,8 +6452,16 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
   c.p.writes.add (n, DirectWrite)
+  # Read callback fields too before rebinding any part of a holder:
+  # the RHS can be a copy of one of its other fields.
+  var callbacks: seq[BorrowInfo] = @[]
+  var target = NoSymId
+  var slots: seq[BorrowSlot] = @[]
+  if c.p.nested or c.p.closureWrites.len > 0:
+    target = borrowHolder(c, n, slots)
+    if target != NoSymId: closureBindings(c, valueStart, callbacks)
   if canCarry: storeBorrows(c, n, valueStart, carried, call)
-  if n.isSymbol: bindClosure(c, n.symId, valueStart, false)
+  if target != NoSymId: bindClosure(c, target, callbacks, slots)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
   let written = writtenRootOf(c.typeCache, n, c.p.aliasInits)
@@ -7870,7 +7874,13 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if not n.isDotToken:
     checkRangeAssign c, localType, n
   traverseExpr c, n, call
-  if kind in {VarY, LetY}: bindClosure(c, name, initStart, kind == LetY)
+  if kind in {VarY, LetY} and (c.p.nested or c.p.closureWrites.len > 0):
+    var paths: seq[BorrowInfo] = @[]
+    closureBindings(c, initStart, paths)
+    if kind == LetY:
+      if paths.len > 0: c.p.closureWrites[name] = move paths
+    else:
+      bindClosure(c, name, paths)
   if not initStart.isDotToken:
     let temps = c.p.lentTemps
     checkMovedOut c, initStart, "moved", temps, false
