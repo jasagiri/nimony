@@ -219,3 +219,21 @@ proc removeThenPop(flag: bool) =
   discard view.len
 
 removeThenPop(false)
+
+proc callAt(tasks: MutOpenArray[Task]; i: int) = tasks[i]()
+proc takeAt(tasks: openArray[Task]; i: int): Task = tasks[i]
+
+proc throughIndex(i: int) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop, nop]
+  let view = toOpenArray(data)
+  let u = toMutOpenArray(tasks)
+  u[1] = grow
+  let saved = takeAt(u, i)
+  saved()
+  callAt(u, i)
+  discard view.len
+
+throughIndex(1)

@@ -5715,6 +5715,17 @@ proc canInvokeCallback(decl: Cursor): bool =
   let body = callbackBody(decl)
   result = cursorIsNil(body) or containsInvocation(body)
 
+proc callbackActual(params, args: Cursor; name: SymId): Cursor =
+  var formal = params.childCursor
+  var arg = args
+  while formal.hasMore and arg.hasMore:
+    let param = takeLocal(formal, SkipFinalParRi)
+    if param.name.symId == name:
+      if arg.exprKind == HaddrX: return arg.childCursor
+      return arg
+    skip arg
+  result = default(Cursor)
+
 proc indexedArgument(c: var FirContext; access, params, args: Cursor;
                      paths: var seq[BorrowInfo]): bool =
   ## Substitute the actual container before resolving the system indexer.
@@ -5725,20 +5736,17 @@ proc indexedArgument(c: var FirContext; access, params, args: Cursor;
       not systemInstance(getType(c.typeCache, p), "[]"): return false
   skip p
   if not p.isSymbol: return false
-  let source = p.symId
+  let arg = callbackActual(params, args, p.symId)
+  if cursorIsNil(arg): return false
   skip p
   if not p.hasMore: return false
-  var formal = params.childCursor
-  var arg = args
-  while formal.hasMore and arg.hasMore:
-    let param = takeLocal(formal, SkipFinalParRi)
-    if param.name.symId == source:
-      if arg.exprKind == HaddrX: arg = arg.childCursor
-      if p.kind notin {IntLit, UIntLit} and p.exprKind != DconvX: return false
-      indexedCallbacks(c, arg, p, paths)
-      return true
-    skip arg
-  result = false
+  if p.isSymbol:
+    p = callbackActual(params, args, p.symId)
+    if cursorIsNil(p): return false
+  elif p.kind notin {IntLit, UIntLit} and p.exprKind != DconvX:
+    return false
+  indexedCallbacks(c, arg, p, paths)
+  result = true
 
 proc returnsElement(c: var FirContext; fn, decl, args: Cursor): bool =
   ## A getter returns the selected callback without invoking it. Accept
