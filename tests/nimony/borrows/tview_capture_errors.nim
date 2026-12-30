@@ -23,3 +23,16 @@ proc store(): int =
 discard local()
 discard indirect([1])
 discard store()
+
+proc fromLocal =
+  let a = @[1]
+  let v = toOpenArray(a)
+  proc hidden(): openArray[int] {.closure.} = v
+  discard hidden().len
+
+proc fromParam(v: openArray[int]) =
+  iterator hidden(): openArray[int] {.closure.} = yield v
+  for part in hidden(): discard part.len
+
+fromLocal()
+fromParam([2])

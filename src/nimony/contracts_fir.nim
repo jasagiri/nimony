@@ -983,6 +983,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     for b in c.p.flow.borrows:
       if b.borrower == s and not b.loopOnly:
         dest.add b
+    let local = getLocalInfo(c.typeCache, s)
     if s in c.p.inlineVars:
       let init = c.p.inlineVars.getOrQuit(s)
       let first = dest.len
@@ -991,10 +992,10 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       # have written its source before the call finally reads the temp.
       for i in first ..< dest.len:
         if dest[i].borrower == NoSymId: dest[i].borrower = s
-    elif isParamLike(getLocalInfo(c.typeCache, s).kind) or
+    elif isParamLike(local.kind) or local.crossedProc > 0 or
         (not pool.symIsLocal(s) and borrowMode(c, value) == IsBorrowableFromGlobal):
-      # Incoming views and views in mutable globals have no initializer
-      # here. A copy can still be sliced, returned or stored elsewhere.
+      # Parameters, captures and mutable globals have no initializer here.
+      # A copy can still be sliced, returned or stored elsewhere.
       let typ = skipModifier(getType(c.typeCache, value))
       # The generated sink moves dest into old, replaces dest, then
       # destroys old. The transfer does not create a borrow of dest.
@@ -1146,6 +1147,12 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
         " escapes the proc; cannot store a mutable global's borrow through a parameter"
       break
     if mode != IsBorrowable: continue
+    if getLocalInfo(c.typeCache, root).crossedProc > 0:
+      # Even a direct call cannot derive its result from a hidden capture:
+      # the caller attributes a returned view to the first argument.
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc through a closure's environment"
+      break
     if diesWithProc(c, root, b.loc):
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; it does not live long enough"

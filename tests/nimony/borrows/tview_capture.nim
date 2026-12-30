@@ -24,3 +24,15 @@ proc main =
   assert saved() == 7
 
 main()
+
+proc fromInput =
+  let data = @[3]
+  let limit = toOpenArray(data)
+  proc head(x: openArray[int]): openArray[int] {.closure.} =
+    assert x.len <= limit.len
+    result = x
+  var a = @[8]
+  let v = head(a)
+  assert addr(v[0]) == addr(a[0])
+
+fromInput()
