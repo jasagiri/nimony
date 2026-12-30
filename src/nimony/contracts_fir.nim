@@ -184,8 +184,10 @@ type
                                        # moved-from memory, so a `notnil` field
                                        # may legitimately be set to `nil` there.
     inlineVars: Table[SymId, Cursor] # var -> to its init expression
-    writes: seq[Cursor]                # every location written so far, in
-                                       # evaluation order, whatever the branch
+    writes: seq[tuple[loc: Cursor, sinkArg: bool]]
+      ## Writes and possible moves into sink arguments, in evaluation order.
+      ## Use possible moves to validate hoisted views. Reads through
+      ## `lent` temps already have their own move check.
     tempStart: Table[SymId, int]       # inline temp -> `writes.len` when it
                                        # was declared
     lentTemps: seq[SymId]              # inline `lent` temps not read yet: their
@@ -4991,7 +4993,7 @@ proc writtenSince(c: var FirContext; loc: Cursor; dest: var seq[Cursor]) =
   while not cursorIsNil(r):
     if r.isSymbol and r.symId in c.p.tempStart:
       for i in c.p.tempStart.getOrQuit(r.symId) ..< c.p.writes.len:
-        dest.add c.p.writes[i]
+        if not c.p.writes[i].sinkArg: dest.add c.p.writes[i].loc
       break
     r = locInner(c, r, false)
 
@@ -5002,9 +5004,10 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
     if b.borrower in c.p.tempStart and borrowMode(c, b.loc).isTracked:
       for i in c.p.tempStart.getOrQuit(b.borrower) ..< c.p.writes.len:
         let w = c.p.writes[i]
-        if overlaps(c, w, true, b.loc, true):
-          buildErr c, w.info, "'" & asNimCode(locRootSym(c, w)) &
-            "' is borrowed and cannot be mutated"
+        if overlaps(c, w.loc, true, b.loc, true):
+          let action = if w.sinkArg: "passed to a 'sink' parameter" else: "mutated"
+          buildErr c, w.loc.info, "'" & asNimCode(locRootSym(c, w.loc)) &
+            "' is borrowed and cannot be " & action
           return true
   result = false
 
@@ -5181,6 +5184,10 @@ proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
     let typ = getType(c.typeCache, value)
     if not isTrivial(c.lifter[], typ): # a bitwise copy moves nothing
       checkBorrowConflict(c, value, value.info, action, temps, held)
+      # A sink can destroy the storage before an earlier view argument
+      # is read, e.g. `show(toOpenArray(a), consume(a))`.
+      if held and not readsInlineTemp(c, value):
+        c.p.writes.add (value, true)
 
 proc forgetBorrowFields(c: var FirContext; n: Cursor)
 proc recordRaiseBorrows(c: var FirContext)
@@ -5346,7 +5353,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   # Preserve those possible copies on both exits, before a normal return
   # can overwrite the holder or the following `unknown` is reached.
   for w in written:
-    c.p.writes.add w
+    c.p.writes.add (w, false)
     if borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
   if c.p.tries.len > 0 and hasPragma(fnPragmas, RaisesP): recordRaiseBorrows(c)
   while fnType.hasMore: skip fnType
@@ -5971,7 +5978,7 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   checkStoreBorrowConflict(c, n, carried)
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
-  c.p.writes.add n
+  c.p.writes.add (n, false)
   if canCarry: storeBorrows(c, n, valueStart, carried, call)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
@@ -7229,7 +7236,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
       var written: seq[SymId] = @[]
       for i in firstWrite ..< c.p.writes.len:
         let location = c.p.writes[i]
-        writtenHolders(c, location, written)
+        if not location.sinkArg: writtenHolders(c, location.loc, written)
       for e in taken.mitems: passFinally(e[1], c.p.flow, written)
       if propagates: passFinally(pending, c.p.flow, written)
       if haveMerged:
