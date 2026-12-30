@@ -829,10 +829,9 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       let init = c.p.inlineVars.getOrQuit(s)
       borrowsCarriedBy(c, init, dest)
     elif isParamLike(getLocalInfo(c.typeCache, s).kind):
-      # An incoming view has no local initializer. A copy of the first
-      # openArray parameter can itself be sliced and returned.
-      let t = getType(c.typeCache, value)
-      if isReadOnlyOpenArray(t) or (s in c.p.laterParams and isViewType(t)):
+      # An incoming view has no local initializer. Even a copy of the first
+      # parameter can be sliced and returned, or escape into shared storage.
+      if isViewType(getType(c.typeCache, value)):
         dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
     let first = dest.len
@@ -860,6 +859,11 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     of DotX, TupatX, ArratX:
       borrowsCarriedBy(c, value.childCursor, dest)
       projectBorrows(dest, first, borrowSlot(c, value))
+      # A view selected directly from an incoming holder borrows that
+      # field. Other fields of a `var` parameter remain writable.
+      for i in first ..< dest.len:
+        if toUniqueId(dest[i].loc) == toUniqueId(value.childCursor):
+          dest[i].loc = value
     of OconstrX, TupconstrX, AconstrX:
       var n = value.childCursor
       skip n # type
