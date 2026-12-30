@@ -812,6 +812,41 @@ func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
       inc keep
   dest.setLen keep
 
+proc markResultSlots(c: var FirContext; value: Cursor;
+                     dest: var seq[BorrowInfo]; first: int) =
+  ## The body of a view-returning routine is opaque. For an ordinary
+  ## holder any of its view fields may carry the borrow. Replacing all of
+  ## them releases it. Keep explicit borrows and unknown layouts opaque.
+  if establishesBorrow(c, value): return
+  let typ = getType(c.typeCache, value)
+  if varIsTheView(typ): return
+  var t = default(Cursor)
+  if not typeBody(c, typ, t) or t.typeKind notin {ObjectT, TupleT}: return
+  var f = sub(t)
+  if t.typeKind == ObjectT:
+    if not f.isDotToken: return # inheritance
+    skip f
+  var slots: seq[BorrowSlot] = @[]
+  var index = 0'i64
+  while f.hasMore:
+    if t.typeKind == TupleT:
+      if isViewType(getTupleFieldType(f)): slots.add BorrowSlot(index: index)
+    elif isLocal(f.symKind):
+      let field = asLocal(f)
+      if isViewType(field.typ): slots.add BorrowSlot(field: field.name.symId)
+    else:
+      return # case or conditional fields
+    skip f
+    inc index
+  if slots.len > 0:
+    let stop = dest.len
+    for i in first ..< stop:
+      for j in 1 ..< slots.len:
+        var extra = dest[i]
+        extra.slots.add slots[j]
+        dest.add extra
+      dest[i].slots.add slots[0]
+
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
   ## The borrows `value` carries: the ones already held by the symbol
@@ -847,6 +882,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         dest[i].slots.setLen 0 # the result need not have the argument's shape
     if dest.len == first:
       dest.add BorrowInfo(loc: value, info: value.info)
+    markResultSlots(c, value, dest, first)
   elif value.isTagLit:
     # a borrow a part of the value carries is reported at the whole value,
     # like any other

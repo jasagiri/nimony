@@ -20,3 +20,15 @@ proc escape =
 
 rebind()
 escape()
+
+func both(a: openArray[int]): Box = Box(left: a, right: a)
+
+proc partial =
+  var a = @[1]
+  var b = @[2]
+  var box = both(a)
+  box.left = toOpenArray(b)
+  a.add 3  # right can still borrow a
+  discard box.right
+
+partial()
