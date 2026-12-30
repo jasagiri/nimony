@@ -5692,6 +5692,37 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
 
+func insideHolder(held, path: openArray[BorrowSlot]): bool =
+  ## A call on `x[i]` might change `x[0].field`. A call on `x[1]` cannot.
+  if held.len <= path.len: return false
+  let start = held.len - path.len
+  for i in 0 ..< path.len:
+    let slot = held[start + i]
+    if slot.index >= 0 and path[i].index >= 0 and slot != path[i]: return false
+  result = true
+
+proc forgetBorrowFields(c: var FirContext; n: Cursor) =
+  ## A `var` call may have copied a view to a different field of its
+  ## argument. Replacing just the original field no longer ends its borrow.
+  ## Retain the enclosing path, including any known array index.
+  var path: seq[BorrowSlot] = @[]
+  let holder = borrowHolder(c, n, path)
+  if holder == NoSymId: return
+  var affected: seq[BorrowInfo] = @[]
+  for b in c.p.flow.borrows:
+    if b.borrower == holder and insideHolder(b.slots, path): affected.add b
+  if affected.len == 0: return
+  var fields: seq[BorrowSlot] = @[]
+  if not viewFields(c, getType(c.typeCache, n), fields): fields.setLen 0
+  for b in affected:
+    let start = b.slots.len - path.len
+    for i in 0 ..< max(1, fields.len):
+      var extra = b
+      extra.slots.setLen 0
+      if fields.len > 0: extra.slots.add fields[i]
+      for j in start ..< b.slots.len: extra.slots.add b.slots[j]
+      c.p.flow.borrows.incl extra
+
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
   if n.exprKind == TupconstrX:
@@ -7423,6 +7454,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     n.into:
       if borrowMode(c, n).isTracked:
         checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
+        forgetBorrowFields(c, n)
       # The location's contents are now unknown: every fact we knew about it is
       # stale. Dropping them is what makes e.g. `move(a)` correctly forget the
       # `a != nil` proof — `a` was passed by `haddr` and reset to a moved-from
