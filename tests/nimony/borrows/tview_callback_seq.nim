@@ -73,3 +73,16 @@ proc takeLast() =
   assert view.len == 1
 
 takeLast()
+
+proc readSlice() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  let h = @[nop, grow]
+  let view = toOpenArray(data)
+  h[^2]()
+  let slice = toOpenArray(h, 0, 0)
+  slice[0]()
+  assert view.len == 1
+
+readSlice()

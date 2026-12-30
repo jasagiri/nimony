@@ -5490,6 +5490,10 @@ proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
     else: discard
   result = false
 
+proc fixedArrayElement(c: var FirContext; view, key: Cursor;
+                       storage: var Cursor; offset: var int64; reading = false;
+                       includeSeq = false): bool
+
 proc seqCallbackSlot(c: var FirContext; key: Cursor): BorrowSlot =
   result = BorrowSlot(index: -1)
   var index = zero()
@@ -5515,13 +5519,23 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
   if systemInstance(decl, "@"):
     closureBindings(c, arg, dest)
     return
-  if systemInstance(decl, "[]") and isSeqContainer(skipModifier(getType(c.typeCache, arg))):
-    let first = dest.len
-    closureBindings(c, arg, dest)
-    skip arg
-    if first < dest.len and arg.hasMore:
-      projectBorrows(dest, first, seqCallbackSlot(c, arg))
-    return
+  if systemInstance(decl, "[]") and getType(c.typeCache, call).typeKind in {MutT, LentT}:
+    var key = arg
+    skip key
+    if key.hasMore:
+      var storage = default(Cursor)
+      var offset = -1'i64
+      let first = dest.len
+      if fixedArrayElement(c, arg, key, storage, offset, reading = true, includeSeq = true):
+        closureBindings(c, storage, dest)
+      else:
+        # A backwards index with an unknown length must not be interpreted
+        # as an index from the beginning.
+        offset = -1
+        closureBindings(c, arg, dest)
+      if first < dest.len:
+        projectBorrows(dest, first, BorrowSlot(index: offset))
+      return
   if isRoutine(decl.symKind):
     let r = asRoutine(decl, SkipInclBody)
     var value = default(Cursor)
@@ -6447,9 +6461,10 @@ proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArr
   ## executing them. Other mutations can change the positions of elements.
   if not args.hasMore: return false
   let op = systemInstanceName(decl)
-  if op == "@": return true
-  if op in ["[]", "len"] and isSeqContainer(skipModifier(getType(c.typeCache, args))):
-    return true
+  if op in ["@", "toOpenArray", "toMutOpenArray"]: return true
+  if op in ["[]", "len"]:
+    let typ = skipModifier(getType(c.typeCache, args))
+    if isSeqContainer(typ) or isArrayView(typ) or typ.typeKind == ArrayT: return true
   if op in ["add", "[]="] and mutated.len == 1:
     let x = if args.exprKind == HaddrX: args.childCursor else: args
     if isSeqContainer(skipModifier(getType(c.typeCache, x))):
@@ -6781,7 +6796,8 @@ proc ownsViewStorage(typ: Cursor): bool =
   (isViewType(typ) and not varIsTheView(typ)) or isSeqOfViews(typ)
 
 proc fixedArrayElement(c: var FirContext; view, key: Cursor;
-                       storage: var Cursor; offset: var int64; reading = false): bool =
+                       storage: var Cursor; offset: var int64; reading = false;
+                       includeSeq = false): bool =
   ## Walk constant indices back through immutable views. A slice names
   ## elements in its input's index space. A whole view starts at zero.
   var index = key
@@ -6818,8 +6834,19 @@ proc fixedArrayElement(c: var FirContext; view, key: Cursor;
         if value < lo or value > hi: return false
         backwards = false
     else: break
+  let baseType = skipModifier(getType(c.typeCache, a))
+  if includeSeq and isSeqContainer(baseType):
+    if backwards:
+      let count = initialSeqLength(c, a)
+      if count < 0: return false
+      value = createXint(count) - value
+    var err = false
+    offset = asSigned(value, err)
+    if err or offset < 0: return false
+    storage = a
+    return true
   var typ = default(Cursor)
-  if not typeBody(c, skipModifier(getType(c.typeCache, a)), typ) or typ.typeKind != ArrayT:
+  if not typeBody(c, baseType, typ) or typ.typeKind != ArrayT:
     return false
   let count = getArrayLen(typ)
   if indexed:
@@ -8541,7 +8568,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     checkRangeAssign c, localType, n
   traverseExpr c, n, call
   if kind in {VarY, LetY} and (c.p.nested or c.p.closureWrites.len > 0):
-    if kind == VarY and isSeqContainer(localType):
+    if isSeqContainer(localType):
       noteInitialSeqLength(c, name, initStart)
     var paths: seq[BorrowInfo] = @[]
     closureBindings(c, initStart, paths)

@@ -72,3 +72,16 @@ proc takeLast() =
   discard view.len
 
 takeLast()
+
+proc readSlice() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  let h = @[nop, grow]
+  let view = toOpenArray(data)
+  h[^1]()
+  let slice = toOpenArray(h, 1, 1)
+  slice[0]()
+  discard view.len
+
+readSlice()
