@@ -202,3 +202,25 @@ proc nestedStore =
 transfer()
 failedTransfer()
 nestedStore()
+
+proc readSlice =
+  var a = @[1]
+  var x: Windows = @[toOpenArray(a)]
+  var saved: openArray[int] = []
+  block:
+    let slice = toMutOpenArray(x)
+    saved = slice[0]
+  x = @[]
+  a.add 2
+  discard saved.len
+
+proc readRow =
+  var a = @[1]
+  var x = @[@[toOpenArray(a)]]
+  let row = toOpenArray(x)[0]
+  x = @[]
+  a.add 2
+  discard row.len
+
+readSlice()
+readRow()

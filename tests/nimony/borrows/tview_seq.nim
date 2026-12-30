@@ -99,3 +99,14 @@ proc transfer =
   a.add 6
 
 transfer()
+
+proc readSlice =
+  var a = @[8]
+  var saved: openArray[int] = []
+  block:
+    var x: Windows = @[toOpenArray(a)]
+    let slice = toOpenArray(x)
+    saved = slice[0]
+  assert addr(saved[0]) == addr(a[0])
+
+readSlice()

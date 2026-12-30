@@ -962,6 +962,9 @@ proc liftedSink(c: var FirContext): bool =
   let decl = asRoutine(c.p.currentProcStart)
   result = hasPragma(decl.pragmas, LiftedP) and pool.symBasename(decl.name.symId).startsWith("=sink")
 
+proc followSeqElements(c: var FirContext; item: Cursor;
+                       sources: var seq[BorrowInfo]; first: int; inLoop = false)
+
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
   ## The borrows `value` carries: the ones already held by the symbol
@@ -1013,6 +1016,9 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       # holder like `get(Reader(data: toOpenArray(s)))` has no variable
       # to borrow either. Follow the views it carries back to their owners.
       borrowsCarriedBy(c, arg, dest)
+      if isArrayView(skipModifier(getType(c.typeCache, arg)), viewElementsOnly = true) and
+          not establishesBorrow(c, value):
+        followSeqElements(c, callValueType(c, value), dest, first)
       mergeViewSources(dest, first)
       for i in first ..< dest.len:
         dest[i].info = value.info
@@ -1038,7 +1044,11 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         while arg.hasMore:
           # A var argument passes the address of the collection.
           let source = if arg.exprKind == HaddrX: arg.childCursor else: arg
-          if canCarryBorrow(c, source): borrowsCarriedBy(c, source, dest)
+          if canCarryBorrow(c, source):
+            let start = dest.len
+            borrowsCarriedBy(c, source, dest)
+            if isArrayView(skipModifier(getType(c.typeCache, source)), viewElementsOnly = true):
+              followSeqElements(c, callValueType(c, value), dest, start)
           skip arg
         mergeViewSources(dest, first)
         for i in first ..< dest.len: dest[i].slots.setLen 0
@@ -1087,6 +1097,22 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     else:
       discard
     for i in first ..< dest.len: dest[i].info = value.info
+
+proc followSeqElements(c: var FirContext; item: Cursor;
+                       sources: var seq[BorrowInfo]; first: int; inLoop = false) =
+  ## Reading a descriptor through a slice of a seq copies the descriptor.
+  ## The result keeps its referent. The iterator also needs the original
+  ## slice until it finishes traversing the buffer.
+  let stop = sources.len
+  for i in first ..< stop:
+    let storage = nextSelector(c, sources[i].loc, true)
+    if (storage.isSymbol or isSelector(storage)) and
+        copiesSeqDescriptor(skipModifier(getType(c.typeCache, storage)), item):
+      let start = sources.len
+      borrowsCarriedBy(c, storage, sources)
+      if sources.len > start:
+        if inLoop: sources[i].loopOnly = true
+        else: sources[i] = sources.pop()
 
 proc borrowsCarriedBy(c: var FirContext; value: Cursor): seq[BorrowInfo] =
   result = @[]
@@ -7148,17 +7174,8 @@ proc borrowIteration(c: var FirContext; name: SymId; argument: Cursor;
     if not loopOnly and sources.len > 1:
       let item = skipModifier(getLocalInfo(c.typeCache, name).typ)
       sources[0].loopOnly = isArrayView(typ) or copiesSeqDescriptor(typ, item)
-      if isArrayView(typ) and carriesViews(item):
-        # items and mitems take a slice of the seq. Keep its buffer live
-        # throughout the loop, and follow the copied elements past it.
-        let stop = sources.len
-        for i in 1 ..< stop:
-          let storage = nextSelector(c, sources[i].loc, true)
-          if (storage.isSymbol or isSelector(storage)) and
-              copiesSeqDescriptor(skipModifier(getType(c.typeCache, storage)), item):
-            let start = sources.len
-            borrowsCarriedBy(c, storage, sources)
-            if sources.len > start: sources[i].loopOnly = true
+      if isArrayView(typ, viewElementsOnly = true) and carriesViews(item):
+        followSeqElements(c, item, sources, 1, inLoop = true)
   for b in sources:
     let mode = borrowMode(c, b.loc)
     if mode != HasAddr and throughPointer(c, b.loc, {RefT}):

@@ -22,3 +22,5 @@ tests/nimony/borrows/tview_seq_errors.nim(164, 3) Error: 'a' is borrowed and can
 tests/nimony/borrows/tview_seq_errors.nim(177, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_errors.nim(189, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_errors.nim(199, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_errors.nim(214, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_errors.nim(222, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
