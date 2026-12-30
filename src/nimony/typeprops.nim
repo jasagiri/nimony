@@ -418,7 +418,7 @@ proc isViewType*(n: Cursor): bool =
       else:
         break
 
-proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): bool =
+proc matchesContainer(n: Cursor; head: SymId; includeOpenArray, viewElementsOnly: bool): bool =
   result = false
   var counter = 20
   var n = n
@@ -431,8 +431,7 @@ proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): boo
         elem = n
         skip elem # head
     if not n.isSymbol: break
-    if n.symId == pool.symId(MutOpenArrayHeadName) or
-        (not mutableOnly and n.symId == pool.symId(OpenArrayHeadName)):
+    if n.symId == head or (includeOpenArray and n.symId == pool.symId(OpenArrayHeadName)):
       return not viewElementsOnly or
         (not cursorIsNil(elem) and elem.hasMore and isViewType(elem))
     else:
@@ -443,6 +442,14 @@ proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): boo
         n = decl.typevars # keep the element type of an instance
       else:
         n = decl.body # an alias, if a symbol
+
+proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): bool =
+  matchesContainer(n, pool.symId(MutOpenArrayHeadName), not mutableOnly, viewElementsOnly)
+
+proc isSeqOfViews*(n: Cursor): bool =
+  ## A seq owns its allocation even when its elements carry borrows.
+  ## Keep this separate from the view type and parameter passing rules.
+  matchesContainer(n, pool.symId(SeqHeadName), false, true)
 
 proc isMutOpenArray*(n: Cursor): bool =
   ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable

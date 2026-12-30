@@ -452,21 +452,23 @@ proc establishesBorrow(c: var FirContext; n: Cursor): bool =
   skip fnType # return type
   result = hasPragma(fnType, EstablishesBorrowP)
 
-proc canCarryBorrow(c: var FirContext; n: Cursor): bool =
+proc canCarryBorrow(c: var FirContext; n: Cursor; includeSequences = true): bool =
   ## Only a reference-like value can carry a borrow past the expression that
   ## produced it. `for x in s: return x` reads through an iteration borrow but
   ## hands back a copy, and a case-of temp holding a plain field value is no
   ## different — in both the borrow ends at the load, so the type is what
   ## decides, not the path.
   let t = getType(c.typeCache, n)
-  result = t.typeKind in {MutT, LentT, OutT} or isViewType(skipModifier(t))
+  let value = skipModifier(t)
+  result = t.typeKind in {MutT, LentT, OutT} or isViewType(value) or
+    (includeSequences and isSeqOfViews(value))
 
 proc isFreshCall(c: var FirContext; n: Cursor): bool =
   ## A call whose result is a new value owned by the caller: not `var`/`lent`,
   ## not a view and not `.establishesBorrow.`, so it aliases none of its
   ## arguments.
   result = n.isTagLit and n.exprKind in CallKinds and
-    not canCarryBorrow(c, n) and not establishesBorrow(c, n)
+    not canCarryBorrow(c, n, includeSequences = false) and not establishesBorrow(c, n)
 
 # A location is the expression the lowered module writes for it: `(dot (at s
 # i) f)` already says everything a borrow or a write needs — the variable it
@@ -5461,7 +5463,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     for arg in mutatedArgs:
       let view = if arg.exprKind == HaddrX: arg.childCursor else: arg
       let typ = skipModifier(getType(c.typeCache, view))
-      if isArrayView(typ, mutableOnly = true, viewElementsOnly = true):
+      if isArrayView(typ, mutableOnly = true, viewElementsOnly = true) or isSeqOfViews(typ):
         for value in viewSinks:
           storeThroughElements(c, view, value, borrowsCarriedBy(c, value))
   if c.p.tries.len > 0 and hasPragma(fnPragmas, RaisesP): recordRaiseBorrows(c)
@@ -6060,6 +6062,15 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
   ## A local descriptor can die while the original array still holds
   ## the new view. A slice or a branch can have several possible owners.
   if carried.len == 0: return
+  if isSeqOfViews(skipModifier(getType(c.typeCache, view))):
+    # A seq owns its elements. Keep all possible borrows until the
+    # whole sequence is replaced, including across a copy of the seq.
+    let root = locRootSym(c, view)
+    if root != NoSymId and outlivesProc(c, root):
+      checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
+      if root == c.p.resultSym: checkResultBorrow(c, value, carried)
+    storeThroughVarResult(c, view, carried)
+    return
   for b in borrowsCarriedBy(c, view):
     if not borrowMode(c, b.loc).isTracked: continue
     let storage = nextSelector(c, b.loc, true)
