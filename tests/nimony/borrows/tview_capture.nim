@@ -45,3 +45,20 @@ proc clearCaptured =
   assert v.len == 0
 
 clearCaptured()
+
+proc updateNow(x: var int) =
+  proc update() {.closure.} = x = x + 1
+  update()
+
+proc keepCopy(x: var int): Reader =
+  let copy = x
+  result = proc(): int {.closure.} = copy
+
+proc run =
+  var a = 5
+  let saved = keepCopy(a)
+  updateNow(a)
+  assert a == 6
+  assert saved() == 5
+
+run()

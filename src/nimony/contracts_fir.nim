@@ -4999,6 +4999,15 @@ proc checkHoistedCondition(c: var FirContext; n: Cursor) =
       checkHoistedCondition c, r
       skip r
 
+func borrowedParameter(x: LocalInfo): bool =
+  isParamLike(x.kind) and x.typ.typeKind in {MutT, OutT, LentT, VarargsT}
+
+proc noteBorrowCapture(c: var FirContext; symId: SymId; x: LocalInfo) =
+  if x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY, ParamY} and
+      (borrowedParameter(x) or carriesViews(skipModifier(x.typ))):
+    c.p.captures.add ViewCapture(routine: c.p.currentProcStart.childCursor.symId,
+                                 view: symId, levels: x.crossedProc)
+
 proc traverseExpr(c: var FirContext; pc: var Cursor; call: var CallContext) =
   let start = pc
   case pc.kind
@@ -5006,10 +5015,7 @@ proc traverseExpr(c: var FirContext; pc: var Cursor; call: var CallContext) =
     checkSharedAccess c, pc
     let symId = pc.symId
     let x = getLocalInfo(c.typeCache, symId)
-    if x.crossedProc > 0 and x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY, ParamY} and
-        carriesViews(skipModifier(x.typ)):
-      c.p.captures.add ViewCapture(routine: c.p.currentProcStart.childCursor.symId,
-                                   view: symId, levels: x.crossedProc)
+    if x.crossedProc > 0: noteBorrowCapture(c, symId, x)
     if x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY}:
       if c.p.tr.live and not isInitialized(c, symId):
         buildErr(c, pc.info, "cannot prove that " & asNimCode(pc) & " has been initialized")
@@ -6333,6 +6339,8 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
     if n.kind == Symbol: checkSharedAccess c, n
     checkLetStore(c, symId, n.info)
     let x = getLocalInfo(c.typeCache, symId)
+    # A write-only use still captures the address of a var parameter.
+    if x.crossedProc > 0: noteBorrowCapture(c, symId, x)
     if isParamLike(x.kind) and isElementView(c, x.typ):
       c.buildErr n.info, "a `var openArray` parameter cannot be replaced; only its elements can change"
 
@@ -7886,8 +7894,10 @@ proc checkClosureCaptures(c: var FirContext; body: Cursor; outer: var seq[ViewCa
           queue.add dest
   for use in uses:
     if use.symId in borrowed:
-      buildErr c, use.info, "closure capturing borrowed view '" &
-        asNimCode(borrowed.getOrQuit(use.symId)) & "' may escape its scope"
+      let sym = borrowed.getOrQuit(use.symId)
+      let kind = if borrowedParameter(getLocalInfo(c.typeCache, sym)): "parameter" else: "view"
+      buildErr c, use.info, "closure capturing borrowed " & kind & " '" &
+        asNimCode(sym) & "' may escape its scope"
 
 proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   var call = freshCall()

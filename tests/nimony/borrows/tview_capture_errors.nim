@@ -49,3 +49,20 @@ proc leaveBorrow =
   discard v.len + saved.len
 
 leaveBorrow()
+
+proc delayedUpdate(x: var int): Reader =
+  result = proc(): int {.closure.} =
+    x = 2
+    result = 0
+
+proc delayedRead(x: out int): Reader =
+  x = 1
+  result = proc(): int {.closure.} = x
+
+proc delayedArgs(x: varargs[int]): Reader =
+  result = proc(): int {.closure.} = x[0]
+
+var n = 1
+discard delayedUpdate(n)
+discard delayedRead(n)
+discard delayedArgs(1)

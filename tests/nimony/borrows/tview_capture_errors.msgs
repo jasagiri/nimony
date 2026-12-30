@@ -5,3 +5,6 @@ tests/nimony/borrows/tview_capture_errors.nim(30, 47) Error: borrow of 'v' escap
 tests/nimony/borrows/tview_capture_errors.nim(34, 57) Error: borrow of 'v' escapes the proc through a closure's environment [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_capture_errors.nim(44, 9) Error: cannot store a borrow of 'x' in captured variable 'v' [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_capture_errors.nim(45, 15) Error: cannot store a borrow of 'x' in captured variable 'saved' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_capture_errors.nim(54, 16) Error: closure capturing borrowed parameter 'x' may escape its scope [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_capture_errors.nim(60, 16) Error: closure capturing borrowed parameter 'x' may escape its scope [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_capture_errors.nim(63, 16) Error: closure capturing borrowed parameter 'x' may escape its scope [pass --verbose for the Final IR]
