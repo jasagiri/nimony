@@ -35,3 +35,20 @@ proc inTuple =
   assert x[1][0].len == 0
 
 inTuple()
+
+type Both = object
+  source: openArray[int]
+  saved: seq[openArray[int]]
+
+proc spread(x: var Both) = x.saved.add x.source
+
+proc clearFields =
+  var a = @[1]
+  var x = Both(source: toOpenArray(a), saved: @[])
+  spread(x)
+  x.source = []
+  assert x.saved[0][0] == 1
+  x.saved = @[]
+  a.add 2
+
+clearFields()

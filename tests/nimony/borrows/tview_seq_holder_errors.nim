@@ -62,3 +62,19 @@ proc nestedArray =
 discard arrayResult()
 tupleCopy()
 nestedArray()
+
+type Both = object
+  source: openArray[int]
+  saved: Windows
+
+proc spread(x: var Both) = x.saved.add x.source
+
+proc keepField =
+  var a = @[1]
+  var x = Both(source: toOpenArray(a), saved: @[])
+  spread(x)
+  x.source = []
+  a.add 2
+  discard x.saved.len
+
+keepField()

@@ -871,7 +871,9 @@ type ViewField = tuple[slot: BorrowSlot, typ: Cursor]
 proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool =
   ## Collect possible view fields, including those of a base object. If a
   ## layout is unknown, the caller must ignore even the fields found so far.
-  if varIsTheView(typ): return false
+  # The element storage of a seq is opaque. A field that holds the
+  # sequence is nevertheless a distinct slot of the enclosing value.
+  if varIsTheView(typ) or isSeqOfViews(typ): return false
   var t = default(Cursor)
   if not typeBody(c, typ, t): return false
   if t.typeKind == DistinctT: return viewFields(c, t.childCursor, slots)
@@ -882,7 +884,7 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool
     let count = asSigned(getArrayLen(t), err)
     if err or count < 0 or count > MaxViewSlots: return false
     let elem = t.childCursor
-    if isViewType(elem):
+    if carriesViews(elem):
       for i in 0'i64 ..< count: slots.add (BorrowSlot(index: i), elem)
     return true
   if t.typeKind notin {ObjectT, TupleT}: return false
@@ -894,10 +896,10 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool
   while f.hasMore:
     if t.typeKind == TupleT:
       let elem = getTupleFieldType(f)
-      if isViewType(elem): slots.add (BorrowSlot(index: index), elem)
+      if carriesViews(elem): slots.add (BorrowSlot(index: index), elem)
     elif isLocal(f.symKind):
       let field = asLocal(f)
-      if isViewType(field.typ): slots.add (BorrowSlot(field: field.name.symId), field.typ)
+      if carriesViews(field.typ): slots.add (BorrowSlot(field: field.name.symId), field.typ)
     else:
       return false # case or conditional fields
     skip f
