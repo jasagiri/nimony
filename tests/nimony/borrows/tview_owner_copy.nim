@@ -64,3 +64,31 @@ proc cursors =
 
 assign()
 cursors()
+
+type Both = object
+  view: openArray[int]
+  owner: Box
+
+proc constructed =
+  var a = @[1]
+  var b = @[2]
+  var pair = (toOpenArray(a), [a])
+  pair[1][0][0] = 3
+  assert pair[0][0] == 1
+  var both = Both(view: [], owner: Box(data: @[]))
+  both = Both(view: toOpenArray(b), owner: Box(data: b))
+  both.owner.data[0] = 4
+  assert both.view[0] == 2
+
+proc check(v: openArray[int]; box: sink Box) =
+  var other = box
+  other.data[0] = 6
+  assert v[0] == 5
+
+proc arguments =
+  var a = @[5]
+  let view = toOpenArray(a)
+  check(view, Box(data: a))
+
+constructed()
+arguments()

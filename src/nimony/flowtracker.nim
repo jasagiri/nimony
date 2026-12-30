@@ -166,6 +166,8 @@ func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
 iterator items*(x: Borrows): BorrowInfo =
   for b in x.s: yield b
 
+func len*(x: Borrows): int {.inline.} = x.s.len
+
 func incl*(x: var Borrows; b: BorrowInfo) =
   if x.s.find(b) < 0:
     x.s.add b

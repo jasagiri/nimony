@@ -5159,6 +5159,11 @@ proc passedByPointer(c: var FirContext; param: Local; forced: bool): bool =
             passByConstRef(t, param.pragmas, c.bits div 8) or
             not ownsNoHeap(c, t, 0))
 
+proc cursorField(c: var FirContext; typ, field: Cursor): bool =
+  if not field.isSymbol: return false
+  let decl = lookupFieldDecl(c.typeCache, typ, field.symId)
+  result = not cursorIsNil(decl.typ) and hasPragma(decl.pragmas, CursorP)
+
 proc cursorTarget(c: var FirContext; dest: Cursor): bool =
   ## A cursor assignment is a non-owning bit copy, even for a type
   ## which normally has a destructor.
@@ -5168,18 +5173,34 @@ proc cursorTarget(c: var FirContext; dest: Cursor): bool =
     let obj = dest.childCursor
     var field = obj
     skip field
-    if field.isSymbol:
-      let decl = lookupFieldDecl(c.typeCache, getType(c.typeCache, obj), field.symId)
-      return not cursorIsNil(decl.typ) and hasPragma(decl.pragmas, CursorP)
+    return cursorField(c, getType(c.typeCache, obj), field)
   result = false
+
+const OwnerConstructors = {OconstrX, NewobjX, NewrefX, AconstrX, TupconstrX}
 
 proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Cursor)) =
   ## The last direct read of a sequence need not be the last read of its
   ## elements. Moving it into a new owner would let that owner invalidate
   ## a live view. Make this particular copy explicit for the duplifier.
-  if c.p.noDestroy: return
+  if c.p.noDestroy or c.p.flow.borrows.len == 0: return
   var base = value
   while base.exprKind in {DotX, TupatX, ArratX}: base = base.childCursor
+  if base.exprKind in OwnerConstructors:
+    # Constructing a value can take ownership of any of its elements,
+    # even when the constructor is only an argument to another call.
+    let typ = base.childCursor
+    var e = typ
+    skip e
+    while e.hasMore:
+      if e.substructureKind == KvU:
+        var v = e.childCursor
+        if base.exprKind == TupconstrX or not cursorField(c, typ, v):
+          skip v
+          preserveBorrowedOwner(c, v)
+      else:
+        preserveBorrowedOwner(c, e)
+      skip e
+    return
   if not base.isSymbol: return
   for b in c.p.flow.borrows:
     if overlaps(c, value, true, b.loc, true):
@@ -5201,7 +5222,7 @@ proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
   ## but not reads through a hoisted temp.
   if temps.len == 0 and not held:
     discard "nothing is borrowed by a hoisted call"
-  elif value.exprKind in {OconstrX, NewobjX, NewrefX, AconstrX, TupconstrX}:
+  elif value.exprKind in OwnerConstructors:
     var e = value.childCursor
     skip e # the type
     while e.hasMore:
@@ -5212,8 +5233,8 @@ proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
       else:
         checkMovedOut c, e, action, temps, false
       skip e
-  elif value.exprKind in {DotX, TupatX, ArratX} and value.childCursor.exprKind in
-      {OconstrX, NewobjX, NewrefX, AconstrX, TupconstrX}: # `W(r: x).r`
+  elif value.exprKind in {DotX, TupatX, ArratX} and
+      value.childCursor.exprKind in OwnerConstructors: # `W(r: x).r`
     checkMovedOut c, value.childCursor, action, temps, false
   elif borrowMode(c, value).isTracked:
     let typ = getType(c.typeCache, value)
@@ -5369,6 +5390,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       # The callee may free what it is given, like an assignment to `n` would,
       # under a borrow or a `lent` temp not read yet or passed on before.
       checkMovedOut c, n, "passed to a 'sink' parameter", heldTemps & c.p.lentTemps, true
+    if n.exprKind in OwnerConstructors: preserveBorrowedOwner(c, n)
     checkNilMatch c, n, param.typ
     # Binding an argument to a `range[lo..hi]` parameter is the same narrowing
     # as an assignment to one; the callee is proven from the declared type, so
@@ -6109,8 +6131,10 @@ proc traverseAsgn(c: var FirContext; n: var Cursor; call: var CallContext) =
   traverseExpr c, value, call
   let temps = c.p.lentTemps
   checkMovedOut c, valueStart, "moved", temps, false
-  preserveBorrowedOwner(c, valueStart, n)
+  let dest = n
   storeValue c, n, valueStart, normalizedArith(c, valueStart), valueStart, call
+  # Include any view the same assignment just stored, e.g. (view(a), a).
+  preserveBorrowedOwner(c, valueStart, dest)
   n = asgnStart; skip n
 
 proc traverseIncDec(c: var FirContext; n: var Cursor; call: var CallContext) =
