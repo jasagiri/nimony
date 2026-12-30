@@ -107,3 +107,28 @@ proc hoisted =
     x[0]))
 
 hoisted()
+
+type
+  Alias = distinct Box
+  Base = object of RootObj
+    items: seq[int]
+  Child = object of Base
+
+proc converted =
+  var a = @[1]
+  var b = Alias(Box(data: @[2]))
+  var c = Child(items: @[3])
+  let x = toOpenArray(a)
+  let y = toOpenArray(Box(b).data)
+  let z = toOpenArray(c.items)
+  var p = Alias(Box(data: a))
+  var q = Box(b).data
+  var r = Base(c)
+  Box(p).data[0] = 4
+  q[0] = 5
+  r.items[0] = 6
+  assert x[0] == 1
+  assert y[0] == 2
+  assert z[0] == 3
+
+converted()

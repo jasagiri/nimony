@@ -5193,7 +5193,10 @@ proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Curs
   ## a live view. Make this particular copy explicit for the duplifier.
   if c.p.noDestroy or (not c.p.hasViewTemp and c.p.flow.borrows.len == 0): return
   var base = value
-  while base.exprKind in {DotX, TupatX, ArratX}: base = base.childCursor
+  # Conversions can hide the last read of the same storage, including
+  # beneath a selection such as Box(alias).data. Copy only the result.
+  while base.exprKind in {DotX, TupatX, ArratX, DconvX, HconvX, ConvX, BaseobjX}:
+    base = locInner(c, base, false)
   if base.exprKind in OwnerConstructors:
     # Constructing a value can take ownership of any of its elements,
     # even when the constructor is only an argument to another call.
