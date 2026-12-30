@@ -967,12 +967,16 @@ proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
       inc keep
   dest.setLen keep
 
-proc systemInstance(decl: Cursor; name: string): bool =
-  if not isRoutine(decl.symKind): return false
+proc systemInstanceName(decl: Cursor): string =
+  if not isRoutine(decl.symKind): return ""
   let origin = asRoutine(decl, SkipInclBody).typevars
-  if origin.typeKind != AtT or not origin.childCursor.isSymbol: return false
+  if origin.typeKind != AtT or not origin.childCursor.isSymbol: return ""
   let s = origin.childCursor.symId
-  result = pool.symModule(s) == SystemModuleSuffix and pool.symBasename(s) == name
+  if pool.symModule(s) != SystemModuleSuffix: return ""
+  result = pool.symBasename(s)
+
+proc systemInstance(decl: Cursor; name: string): bool =
+  result = systemInstanceName(decl) == name
 
 proc isSystemSwap(typ: Cursor): bool =
   if typ.typeKind != FuncT: return false
@@ -5484,6 +5488,14 @@ proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
     else: discard
   result = false
 
+proc seqCallbackSlot(c: var FirContext; key: Cursor): BorrowSlot =
+  result = BorrowSlot(index: -1)
+  var index = zero()
+  if arrayBound(c, key, index):
+    var err = false
+    let pos = asSigned(index, err)
+    if not err and pos >= 0: result.index = pos
+
 proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo]) =
   ## A routine that forwards a callback can be called long before the
   ## resulting value is invoked. Snapshot the arguments at the first call.
@@ -5495,6 +5507,16 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
   if typ.typeKind notin {ProctypeT, ItertypeT, TupleT, ArrayT, ObjectT, DistinctT} and
       not typ.isSymbol: return
   let decl = getType(c.typeCache, fn)
+  if systemInstance(decl, "@"):
+    closureBindings(c, arg, dest)
+    return
+  if systemInstance(decl, "[]") and isSeqContainer(skipModifier(getType(c.typeCache, arg))):
+    let first = dest.len
+    closureBindings(c, arg, dest)
+    skip arg
+    if first < dest.len and arg.hasMore:
+      projectBorrows(dest, first, seqCallbackSlot(c, arg))
+    return
   if isRoutine(decl.symKind):
     let r = asRoutine(decl, SkipInclBody)
     var value = default(Cursor)
@@ -5533,6 +5555,9 @@ proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
       let first = dest.len
       closureBindings(c, fn.childCursor, dest)
       if first < dest.len: projectBorrows(dest, first, borrowSlot(c, fn))
+    of HderefX:
+      # The compiler can put a var result of [] in an inline temporary.
+      closureBindings(c, fn.childCursor, dest)
     of HconvX, ConvX, DconvX, BaseobjX:
       closureBindings(c, locInner(c, fn, true), dest)
     of CallKinds:
@@ -5591,6 +5616,7 @@ proc forwardsSwap(decl: Cursor): bool
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
 proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool
 proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
+proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[Cursor]): bool
 
 func containsInvocation(n: Cursor): bool =
   if not n.isTagLit or isRoutine(n.symKind): return false
@@ -5811,7 +5837,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   if not exchanged and trackCalls:
     var effects: seq[BorrowInfo] = @[]
     closureWritesOf(c, callCursor, effects)
-    if not (args.hasMore and invokesArgument(c, knownDecl, args, effects)):
+    if not seqCallbackCall(c, knownDecl, args, mutatedArgs) and
+        not (args.hasMore and invokesArgument(c, knownDecl, args, effects)):
       let direct = effects.len
       var arg = args
       while arg.hasMore:
@@ -6366,6 +6393,28 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       if base.exprKind in {DotX, TupatX, ArratX}: slots.add borrowSlot(c, base)
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
+
+proc seqCallbackCall(c: var FirContext; decl, args: Cursor; mutated: openArray[Cursor]): bool =
+  ## Constructing or indexing a sequence preserves the callbacks without
+  ## executing them. Other mutations can change the positions of elements.
+  if not args.hasMore: return false
+  let op = systemInstanceName(decl)
+  if op == "@": return true
+  if op in ["[]", "len"] and isSeqContainer(skipModifier(getType(c.typeCache, args))):
+    return true
+  for arg in mutated:
+    let x = if arg.exprKind == HaddrX: arg.childCursor else: arg
+    if not isSeqContainer(skipModifier(getType(c.typeCache, x))): continue
+    var paths: seq[BorrowInfo] = @[]
+    closureBindings(c, x, paths)
+    if paths.len == 0: continue
+    var slots: seq[BorrowSlot] = @[]
+    let holder = borrowHolder(c, x, slots)
+    if holder == NoSymId: continue
+    for i in 0 ..< paths.len:
+      if paths[i].slots.len > 0: paths[i].slots[^1] = BorrowSlot(index: -1)
+    bindClosure(c, holder, paths, slots)
+  result = false
 
 proc singleOperation(body: Cursor): Cursor =
   ## A conditional arm can have both a scope and a statement list.
