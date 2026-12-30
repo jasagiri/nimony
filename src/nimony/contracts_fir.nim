@@ -5797,9 +5797,13 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   # A callee can copy a view within a mutable argument before raising.
   # Preserve those possible copies on both exits, before a normal return
   # can overwrite the holder or the following `unknown` is reached.
+  # Creating the standard mutable view takes an address but does not
+  # move a descriptor to another element of the array.
+  let sharedElements = mutatedArgs.len == 1 and systemInstance(tt, "toMutOpenArray")
   for w in written:
     c.p.writes.add (w, DirectWrite)
-    if not exchanged and borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
+    if not exchanged and not sharedElements and borrowMode(c, w).isTracked:
+      forgetBorrowFields(c, w)
   if canExchange:
     exchangeViewBorrows(c, mutatedArgs[0], mutatedArgs[1], exchanged)
   # A sink can transfer a view into a mutable element, as in v[i] = x.

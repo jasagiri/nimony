@@ -1,3 +1,4 @@
 tests/nimony/borrows/tview_array_slots_errors.nim(9, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_array_slots_errors.nim(19, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_array_slots_errors.nim(32, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_array_slots_errors.nim(44, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]

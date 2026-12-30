@@ -33,3 +33,15 @@ proc fields() =
   discard items
 
 fields()
+
+proc previous() =
+  var a = @[1]
+  var b = @[2]
+  var items = [Window(data: toOpenArray(a)), Window(data: toOpenArray(b))]
+  block:
+    let v = toMutOpenArray(items)
+    v[0].data = []
+  b.add 3
+  discard items
+
+previous()

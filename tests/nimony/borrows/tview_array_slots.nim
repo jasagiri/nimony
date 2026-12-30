@@ -40,3 +40,15 @@ proc fields() =
   assert first.len == 0
 
 fields()
+
+proc previous() =
+  var a = @[1]
+  var b = @[2]
+  var items = [Window(data: toOpenArray(a)), Window(data: toOpenArray(b))]
+  block:
+    let v = toMutOpenArray(items)
+    v[0].data = []
+  a.add 3
+  assert items[1].data[0] == 2
+
+previous()
