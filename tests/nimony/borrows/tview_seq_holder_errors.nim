@@ -35,3 +35,30 @@ copyBag()
 nested()
 discard escape()
 throughCall()
+
+type Batch = array[1, Windows]
+
+proc arrayResult(): Batch =
+  var a = @[1]
+  result = [@[toOpenArray(a)]]
+
+proc tupleCopy =
+  var a = @[1]
+  var x = (1, @[toOpenArray(a)])
+  let y = x
+  let empty: Windows = @[]
+  x[1] = empty
+  a.add 2
+  discard y[1].len
+
+func group(v: openArray[int]): Batch = [@[v]]
+
+proc nestedArray =
+  var a = @[1]
+  let x = (1, group(a))
+  a.add 2
+  discard x[1][0].len
+
+discard arrayResult()
+tupleCopy()
+nestedArray()

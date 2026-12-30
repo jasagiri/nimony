@@ -383,6 +383,8 @@ proc typeHasPragma*(n: Cursor; pragma: NimonyPragma; bodyKindRestriction = NoTyp
         break
   return false
 
+proc carriesViews*(n: Cursor): bool
+
 proc isViewType*(n: Cursor): bool =
   ## A type that borrows: a `.view` type, a nominal type that holds a view by
   ## value (`.hasView`), an alias of one, or a tuple or array that holds one by
@@ -395,10 +397,10 @@ proc isViewType*(n: Cursor): bool =
     result = false
     var f = sub(n)
     while f.hasMore and not result:
-      result = isViewType(getTupleFieldType(f))
+      result = carriesViews(getTupleFieldType(f))
       skip f
   of ArrayT:
-    result = isViewType(n.childCursor)
+    result = carriesViews(n.childCursor)
   else:
     result = false
     var counter = 20
@@ -457,6 +459,11 @@ proc isSeqOfViews*(n: Cursor): bool =
   ## A seq owns its allocation even when its elements carry borrows.
   ## Keep this separate from the view type and parameter passing rules.
   result = not cursorIsNil(seqViewElement(n))
+
+proc carriesViews*(n: Cursor): bool =
+  ## A tuple or array can hold a seq of views just as an object can.
+  ## The seq itself still owns its allocation.
+  result = isViewType(n) or isSeqOfViews(n)
 
 proc isMutOpenArray*(n: Cursor): bool =
   ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable

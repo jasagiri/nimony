@@ -24,3 +24,14 @@ proc ordinary =
   assert x.item.len == 1
 
 ordinary()
+
+proc inTuple =
+  var a = @[1]
+  var x = (1, [@[toOpenArray(a)]])
+  assert x[1][0][0][0] == 1
+  let empty: seq[openArray[int]] = @[]
+  x[1][0] = empty
+  a.add 2
+  assert x[1][0].len == 0
+
+inTuple()
