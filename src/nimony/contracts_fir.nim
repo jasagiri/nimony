@@ -4954,7 +4954,7 @@ proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode]) =
   ## already a location and so carries no `(haddr …)`: it is just as mutable
   ## as one that does. An argument past the formals counts as by pointer.
   var muts: seq[Cursor] = @[]
-  var imms: seq[Cursor] = @[]
+  var imms: seq[tuple[loc: Cursor, follow: bool]] = @[]
   var n = args
   var i = 0
   while n.hasMore:
@@ -4971,18 +4971,22 @@ proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode]) =
           "': path is not borrowable; use 'addr' to override or a temporary move"
       else:
         muts.add inner
-    elif mode == amByPointer:
-      # An inline temp passed by value is the callee's own copy, not the
-      # location it was hoisted from.
-      if borrowMode(c, n, follow = false).isTracked:
-        imms.add n
+    else:
+      if mode == amByPointer and borrowMode(c, n, follow = false).isTracked:
+        imms.add (n, false)
+      # A constructor or a hoisted result can carry views even when the
+      # argument itself is copied. Named locals already hold their borrows.
+      if (n.isTagLit or (n.isSymbol and n.symId in c.p.inlineVars)) and
+          isViewType(skipModifier(getType(c.typeCache, n))):
+        for b in borrowsCarriedBy(c, n):
+          if borrowMode(c, b.loc).isTracked: imms.add (b.loc, true)
 
     skip n
     inc i
   # Check aliasing: a mutable argument must not overlap with any other argument:
   for i in 0 ..< muts.len:
-    for j in 0 ..< imms.len:
-      if overlaps(c, muts[i], true, imms[j], false):
+    for arg in imms:
+      if overlaps(c, muts[i], true, arg.loc, arg.follow):
         buildErr c, muts[i].info, "mutable argument aliases with immutable parameter"
         break
   # Mutable argument must not overlap with any other mutable argument:
