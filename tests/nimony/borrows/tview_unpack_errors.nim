@@ -21,3 +21,13 @@ proc outer =
 
 unpack()
 outer()
+
+# Assigning several destinations at once still writes the borrowed one.
+proc overwrite =
+  var a = @[1]
+  let v = toOpenArray(a)
+  var count = 0
+  (a, count) = (@[2], 1)
+  discard v[count - 1]
+
+overwrite()

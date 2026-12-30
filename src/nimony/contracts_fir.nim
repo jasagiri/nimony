@@ -5662,6 +5662,16 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
           for slot in slots: b.slots.add slot
           c.p.flow.borrows.incl b
 
+proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor) =
+  if dest.exprKind == TupconstrX:
+    var e = dest.childCursor
+    skip e # tuple type
+    while e.hasMore:
+      checkStoreBorrowConflict(c, e)
+      skip e
+  elif borrowMode(c, dest).isTracked:
+    checkBorrowConflict(c, dest, dest.info)
+
 proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: Cursor;
                 call: var CallContext) =
   ## The store half of an assignment, after its value has been analysed: `n`
@@ -5678,9 +5688,7 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
       let v = peelExpr(c, valueFacts)
       if v.exprKind in {AddX, SubX} and not noWrap(c, v): c.brokenSteps.incl destLoc
 
-  # Check borrow conflicts for the destination
-  if borrowMode(c, n).isTracked:
-    checkBorrowConflict(c, n, n.info)
+  checkStoreBorrowConflict(c, n)
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
   c.p.writes.add n
