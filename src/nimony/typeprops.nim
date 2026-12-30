@@ -491,17 +491,26 @@ proc varIsTheView*(n: Cursor): bool =
     if hasPragma(impl.pragmas, ViewP): return true
     n = impl.body # an alias, if a symbol
 
+proc toTypeImpl*(n: Cursor): Cursor
+
+proc descriptorElement(n: Cursor): Cursor =
+  ## An array or a seq can store a copy of a descriptor. Do not cross
+  ## objects or tuples: another field may own the storage it points to.
+  result = seqViewElement(n)
+  if cursorIsNil(result):
+    let t = toTypeImpl(n)
+    if t.typeKind == ArrayT: result = t.childCursor
+
 proc arrayDescriptor(n: Cursor): Cursor =
-  ## A sequence may wrap a descriptor in more than one owning buffer.
   ## Stop at the descriptor, including when it views other descriptors.
   result = n
   while not cursorIsNil(result) and not isArrayView(result):
-    result = seqViewElement(result)
+    result = descriptorElement(result)
 
-proc copiesSeqDescriptor*(collection, elem: Cursor): bool =
+proc copiesArrayDescriptor*(collection, elem: Cursor): bool =
   ## Copying an openArray descriptor keeps its referent, not the slot
   ## that held it. A view of the slots themselves has a different type.
-  let source = arrayDescriptor(seqViewElement(collection))
+  let source = arrayDescriptor(descriptorElement(collection))
   if cursorIsNil(source): return false
   let target = arrayDescriptor(elem)
   if cursorIsNil(target): return false
@@ -521,7 +530,7 @@ proc canBackSeqViews*(param, ret: Cursor): bool =
   if param.typeKind in {SinkT, StaticT}: return false
   let t = skipModifier(param)
   let elem = seqViewElement(ret)
-  if not cursorIsNil(elem) and copiesSeqDescriptor(t, elem): return false
+  if not cursorIsNil(elem) and copiesArrayDescriptor(t, elem): return false
   result = (t.isSymbol or t.typeKind in {ArrayT, TupleT, ObjectT, DistinctT, InvokeT}) and
     not varIsTheView(t)
 
