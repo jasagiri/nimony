@@ -94,3 +94,15 @@ proc readField() =
   assert fromField(r) == 8
 
 readField()
+
+proc parts(a: var array[2, int]): tuple[left: lent int, right: var int] =
+  result = (left: a[0], right: a[1])
+
+proc mixedFields() =
+  var a = [3, 5]
+  parts(a).right = 6
+  inc parts(a).right
+  assert parts(a).left == 3
+  assert a[1] == 7
+
+mixedFields()

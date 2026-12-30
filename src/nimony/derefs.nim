@@ -430,8 +430,8 @@ proc pointsToWritable(c: var Context; n: Cursor): bool =
   result = getType(c.typeCache, n, {SkipAliases}).typeKind in {PtrT, RefT, PointerT} or
     isMutOpenArray(skipModifier(getType(c.typeCache, n)))
 
-proc isLentCall(c: var Context; n: Cursor): bool =
-  n.exprKind in CallKinds and getType(c.typeCache, n, {SkipAliases}).typeKind == LentT
+proc isLentLocation(c: var Context; n: Cursor): bool =
+  n.exprKind in CallKinds + {TupatX} and getType(c.typeCache, n, {SkipAliases}).typeKind == LentT
 
 proc skipToRoot(c: var Context; n: Cursor): Cursor =
   ## The location a path is rooted in. A call that returns a temporary is the
@@ -439,7 +439,12 @@ proc skipToRoot(c: var Context; n: Cursor): Cursor =
   var n = n
   while true:
     case n.exprKind
-    of DotX, AtX, ArratX, TupatX, ParX:
+    of DotX, AtX, ArratX, ParX:
+      inc n
+    of TupatX:
+      # A tuple may mix lent and var fields. Check the selected field
+      # before following the result back to its (possibly writable) owner.
+      if isLentLocation(c, n): break
       inc n
     of DconvX, HconvX, ConvX, CastX:
       inc n
@@ -462,7 +467,7 @@ proc skipToRoot(c: var Context; n: Cursor): Cursor =
       # #3483): the call is the root then.
       # A lent result is read-only even if the object it comes from is a
       # var. A projection must stop here before reaching that object.
-      if isLentCall(c, n) or pointsToWritable(c, arg):
+      if isLentLocation(c, n) or pointsToWritable(c, arg):
         break
       n = arg
     else:
@@ -568,8 +573,8 @@ proc borrowsFromReadonly(c: var Context; n: Cursor; allowLet = false): bool =
       result = false
   elif n.hasMore and (n.kind in {StrLit, IntLit, UIntLit, FloatLit, CharLit} or
        n.exprKind in {SufX, OconstrX, NewobjX, AconstrX} + ValueExprs or
-       (n.exprKind in CallKinds and
-        (not callReturnsLocation(c, n) or isLentCall(c, n)))):
+       isLentLocation(c, n) or
+       (n.exprKind in CallKinds and not callReturnsLocation(c, n))):
     result = true
   else:
     result = false
@@ -1469,7 +1474,7 @@ proc trLocation(c: var Context; n: var Cursor; e: Expects) =
       else:
         trSonsLocation c, n, WantT
   elif e.wantMutable:
-    if e == WantVarTResult and wantWritable(c, e) and isLentCall(c, skipToRoot(c, n)):
+    if e == WantVarTResult and wantWritable(c, e) and isLentLocation(c, skipToRoot(c, n)):
       # Taking the address of a field of a lent result must not turn
       # that read-only location into a writable result.
       cannotPassToVar c.dest, n.info, n

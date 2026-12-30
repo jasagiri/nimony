@@ -57,3 +57,10 @@ type Reader = object
 func otherField(a, b: var Reader): lent int {.used.} =
   let u = b.items
   u[0].count
+
+proc parts(a: var array[2, int]): tuple[left: lent int, right: var int] =
+  result = (left: a[0], right: a[1])
+
+proc readOnlyField(a: var array[2, int]) {.used.} =
+  parts(a).left = 5
+  inc parts(a).left
