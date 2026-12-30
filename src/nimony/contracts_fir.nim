@@ -5264,6 +5264,8 @@ proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
 
 proc forgetBorrowFields(c: var FirContext; n: Cursor)
 proc recordRaiseBorrows(c: var FirContext)
+proc storeThroughElements(c: var FirContext; view, value: Cursor;
+                          carried: openArray[BorrowInfo])
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
@@ -5300,6 +5302,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var viewRoots: seq[SymId] = @[]
   var linearRoots: seq[SymId] = @[]
   var mutatedArgs: seq[Cursor] = @[]
+  var viewSinks: seq[Cursor] = @[]
   var mutatesUnknown = false
   var heldTemps: seq[SymId] = @[] # `lent` temps an earlier argument passes on
   while n.hasMore:
@@ -5404,6 +5407,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
         else:
           mutatesUnknown = true
     elif pk == SinkT:
+      if isViewType(skipModifier(param.typ)): viewSinks.add n
       # The callee may free what it is given, like an assignment to `n` would,
       # under a borrow or a `lent` temp not read yet or passed on before.
       checkMovedOut c, n, "passed to a 'sink' parameter", heldTemps & c.p.lentTemps, true
@@ -5431,6 +5435,15 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   for w in written:
     c.p.writes.add (w, DirectWrite)
     if borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
+  # A sink can transfer a view into a mutable element, as in v[i] = x.
+  # Track the transfer in the caller, where both lifetimes are known.
+  if viewSinks.len > 0:
+    for arg in mutatedArgs:
+      let view = if arg.exprKind == HaddrX: arg.childCursor else: arg
+      let typ = skipModifier(getType(c.typeCache, view))
+      if isArrayView(typ, mutableOnly = true, viewElementsOnly = true):
+        for value in viewSinks:
+          storeThroughElements(c, view, value, borrowsCarriedBy(c, value))
   if c.p.tries.len > 0 and hasPragma(fnPragmas, RaisesP): recordRaiseBorrows(c)
   while fnType.hasMore: skip fnType
   fnType = paramsStart; skip fnType

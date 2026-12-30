@@ -16,3 +16,18 @@ proc main =
   a.add 2
 
 main()
+
+proc copyOne(v: MutOpenArray[int]; data: sink openArray[int]) =
+  v[0] = data[0]
+
+proc writeInt(v: MutOpenArray[int]) =
+  var a = @[1]
+  copyOne(v, toOpenArray(a))
+  a.add 2  # the element is an int, it cannot store data's borrow
+
+proc control =
+  var a = [3]
+  writeInt(toMutOpenArray(a))
+  assert a[0] == 1
+
+control()

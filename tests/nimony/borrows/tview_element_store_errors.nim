@@ -40,3 +40,30 @@ proc cleanup =
   discard x[0].data.len
 
 cleanup()
+
+proc localElement =
+  var x: array[1, openArray[int]] = [[]]
+  block:
+    var a = @[1]
+    let v = toMutOpenArray(x)
+    v[0] = toOpenArray(a)
+  discard x[0].len
+
+type Window = MutOpenArray[Reader]
+proc store(v: Window; item: sink Reader) {.raises.} =
+  v[0] = item
+  raise IOError
+
+proc onRaise =
+  var a = @[1]
+  var x = [Reader(data: [])]
+  try:
+    store(toMutOpenArray(x), Reader(data: toOpenArray(a)))
+    x[0].data = []
+  except:
+    a.add 2
+  x[0].data = []
+  a.add 3
+
+localElement()
+onRaise()

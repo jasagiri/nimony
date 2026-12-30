@@ -418,24 +418,29 @@ proc isViewType*(n: Cursor): bool =
       else:
         break
 
-proc isArrayView*(n: Cursor; mutableOnly = false): bool =
+proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): bool =
   result = false
   var counter = 20
   var n = n
-  while counter > 0 and not result:
+  var elem = default(Cursor)
+  while counter > 0:
     dec counter
     if n.typeKind == InvokeT:
       n = n.childCursor
+      if viewElementsOnly:
+        elem = n
+        skip elem # head
     if not n.isSymbol: break
     if n.symId == pool.symId(MutOpenArrayHeadName) or
         (not mutableOnly and n.symId == pool.symId(OpenArrayHeadName)):
-      result = true
+      return not viewElementsOnly or
+        (not cursorIsNil(elem) and elem.hasMore and isViewType(elem))
     else:
       let res = tryLoadSym(n.symId)
       if res.status != LacksNothing or res.decl.symKind != TypeY: break
       let decl = asTypeDecl(res.decl)
       if decl.typevars.typeKind == InvokeT:
-        n = decl.typevars.childCursor # the head of an instance
+        n = decl.typevars # keep the element type of an instance
       else:
         n = decl.body # an alias, if a symbol
 
