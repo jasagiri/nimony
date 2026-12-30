@@ -5182,6 +5182,9 @@ proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
     if not isTrivial(c.lifter[], typ): # a bitwise copy moves nothing
       checkBorrowConflict(c, value, value.info, action, temps, held)
 
+proc forgetBorrowFields(c: var FirContext; n: Cursor)
+proc recordRaiseBorrows(c: var FirContext)
+
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
   ## `named`: the variables the call writes by name (`isBarrierCall`).
@@ -5339,7 +5342,13 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
     if needsBorrowCheck: borrowCheckForCall c, args, modes
-  for w in written: c.p.writes.add w
+  # A callee can copy a view within a mutable argument before raising.
+  # Preserve those possible copies on both exits, before a normal return
+  # can overwrite the holder or the following `unknown` is reached.
+  for w in written:
+    c.p.writes.add w
+    if borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
+  if c.p.tries.len > 0 and hasPragma(fnPragmas, RaisesP): recordRaiseBorrows(c)
   while fnType.hasMore: skip fnType
   fnType = paramsStart; skip fnType
   skip fnType # skip return type
@@ -5454,7 +5463,6 @@ proc analyseCall(c: var FirContext; n: var Cursor; call: var CallContext) =
         skip pragmas # params
         skip pragmas # return type
         isNoReturn = hasPragma(pragmas, NoreturnP)
-        if c.p.tries.len > 0 and hasPragma(pragmas, RaisesP): recordRaiseBorrows(c)
     analyseCallArgs(c, n, call, named)
   if barrier and not c.rereading: forgetShared(c, named)
   if isNoReturn:
@@ -7651,7 +7659,6 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     n.into:
       if borrowMode(c, n).isTracked:
         checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
-        forgetBorrowFields(c, n)
       # The location's contents are now unknown: every fact we knew about it is
       # stale. Dropping them is what makes e.g. `move(a)` correctly forget the
       # `a != nil` proof — `a` was passed by `haddr` and reset to a moved-from

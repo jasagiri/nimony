@@ -35,3 +35,26 @@ proc cleanup(flag: bool) =
 
 cleanup(true)
 cleanup(false)
+
+type Pair = object
+  left, right: openArray[int]
+
+proc copy(p: var Pair; flag: bool) {.raises.} =
+  p.right = p.left
+  if flag: raise IOError
+
+proc reset(flag: bool) =
+  var a = @[1]
+  var p = Pair(left: toOpenArray(a), right: [])
+  try:
+    copy(p, flag)
+    p = Pair(left: [], right: [])
+  except:
+    p.left = []
+    assert p.right[0] == 1
+    p.right = []
+  a.add 2
+  assert a.len == 2
+
+reset(true)
+reset(false)

@@ -52,3 +52,27 @@ proc nested(flag: bool) =
   discard v.len
 
 nested(true)
+
+type Pair = object
+  left, right: openArray[int]
+
+proc copy(p: var Pair; flag: bool) {.raises.} =
+  p.right = p.left
+  if flag: raise IOError
+
+proc copiedBeforeRaise(flag: bool) =
+  var a = @[1]
+  var b = @[2]
+  var p = (Pair(left: toOpenArray(a), right: []),
+           Pair(left: toOpenArray(b), right: []))
+  try:
+    copy(p[0], flag)
+    p[0] = Pair(left: [], right: [])
+  except:
+    p[0].left = []
+    p[1].left = []
+    b.add 3  # the callee could only change p[0]
+    a.add 3  # p[0].right may still borrow a
+    discard p[0].right.len
+
+copiedBeforeRaise(true)
