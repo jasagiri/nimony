@@ -18,3 +18,5 @@ tests/nimony/borrows/tview_lent_projection_errors.nim(65, 11) Error: cannot muta
 tests/nimony/borrows/tview_lent_projection_errors.nim(66, 15) Error: cannot pass parts(a)[0] to var/out T parameter
 tests/nimony/borrows/tview_lent_projection_errors.nim(72, 15) Error: cannot mutate expression readTuple(a)[0]
 tests/nimony/borrows/tview_lent_projection_errors.nim(76, 17) Error: cannot borrow from x[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(80, 17) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(84, 19) Error: cannot borrow from u[0]

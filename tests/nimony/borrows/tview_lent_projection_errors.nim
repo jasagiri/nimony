@@ -74,3 +74,11 @@ proc writeTuple(a: var array[1, int]) {.used.} =
 func localTuple(a: openArray[int]): tuple[item: lent int] {.used.} =
   let x = [1]
   return (item: x[0])
+
+func wrongTuple(a, b: openArray[int]): tuple[item: lent int] {.used.} =
+  let u = toOpenArray(b, 0, 0)
+  return (item: u[0])
+
+proc readonlyTuple(a: var array[1, int]): tuple[item: var int] {.used.} =
+  let u = toOpenArray(a)
+  result = (item: u[0])

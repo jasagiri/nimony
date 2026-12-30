@@ -111,3 +111,18 @@ func readTuple(a: openArray[int]): tuple[item: lent int] =
   result = (item: a[0])
 
 assert readTuple([6]).item == 6
+
+func readPart(a: openArray[int]): tuple[item: lent int] =
+  let u = toOpenArray(a, 0, 0)
+  return (item: u[0])
+
+proc writePart(a: var array[1, int]): tuple[item: var int] =
+  let u = toMutOpenArray(a)
+  result = (item: u[0])
+
+proc tupleField() =
+  var a = [4]
+  writePart(a).item = 5
+  assert readPart(a).item == 5
+
+tupleField()

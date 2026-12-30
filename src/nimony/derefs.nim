@@ -276,7 +276,7 @@ proc firstParamIsCallers(params: Cursor): bool =
   let t = asLocal(p).typ
   result = t.typeKind in {MutT, OutT, LentT} or firstParamPassedByRef(params)
 
-proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
+proc indexesCallerView(c: var Context; fn, receiver: Cursor; resultKind: TypeKind): bool =
   ## Follow let-bound descriptors, never a copy of the array. Returning
   ## an element borrows its storage, not the local descriptor itself.
   if not receiver.isSymbol or c.r.firstParam == NoSymId: return false
@@ -285,9 +285,9 @@ proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
   # belong to the caller, including when the descriptor is copied.
   let owner = c.typeCache.getLocalInfo(c.r.firstParam).typ
   if not c.r.firstParamIsCallers and not isArrayView(owner): return false
-  if not c.r.resultIsLent:
+  if resultKind != LentT:
     # A writable result needs both a writable owner and a writable view.
-    if c.r.returnType.typeKind != MutT or
+    if resultKind notin {MutT, OutT} or
         (owner.typeKind notin {MutT, OutT} and not isMutOpenArray(owner)) or
         not isMutOpenArray(c.typeCache.getLocalInfo(receiver.symId).typ):
       return false
@@ -315,7 +315,7 @@ proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
       source = arg
   result = source.isSymbol and source.symId == c.r.firstParam
 
-proc validBorrowsFrom(c: var Context; n: Cursor): bool =
+proc validBorrowsFrom(c: var Context; n: Cursor; resultKind: TypeKind): bool =
   # --------------------------------------------------------------------------
   # We need to borrow from a location that is derived from the proc's
   # first parameter.
@@ -365,7 +365,7 @@ proc validBorrowsFrom(c: var Context; n: Cursor): bool =
       let fn = n
       skip n # skip the `fn`
       if n.hasMore:
-        if indexesCallerView(c, fn, n): return true
+        if indexesCallerView(c, fn, n, resultKind): return true
         var fnType = skipProcTypeToParams(getType(c.typeCache, fn))
         assert fnType.isParamsTag
         let params = fnType
@@ -603,7 +603,7 @@ proc checkTupleConstrBorrowing(c: var Context; n: Cursor): LvalueStatus =
       kvStart = n; n = sub(n)
       skip n # skip key
     if fieldType.typeKind in {MutT, LentT, OutT}:
-      if not validBorrowsFrom(c, n):
+      if not validBorrowsFrom(c, n, fieldType.typeKind):
         buildLocalErr(c.dest, n.info, "cannot borrow from " & asNimCode(n))
         return InvalidBorrow
 
@@ -622,7 +622,8 @@ proc trReturn(c: var Context; n: var Cursor) =
     if isResultUsage(c, n):
       takeTree c.dest, n
     else:
-      var err = c.r.returnExpects == WantVarTResult and not validBorrowsFrom(c, n)
+      var err = c.r.returnExpects == WantVarTResult and
+        not validBorrowsFrom(c, n, c.r.returnType.typeKind)
       if err:
         buildLocalErr(c.dest, n.info, "cannot borrow from " & asNimCode(n))
         skip n
@@ -1401,7 +1402,7 @@ proc trAsgn(c: var Context; n: var Cursor) =
       e = c.r.returnExpects
       if e == WantVarTResult:
         tr c, n, e
-        if not validBorrowsFrom(c, n):
+        if not validBorrowsFrom(c, n, c.r.returnType.typeKind):
           err = InvalidBorrow
         elif varResultThroughPointer(c, n):
           errAlreadyEmitted = true
