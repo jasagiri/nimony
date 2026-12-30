@@ -964,9 +964,10 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       # have written its source before the call finally reads the temp.
       for i in first ..< dest.len:
         if dest[i].borrower == NoSymId: dest[i].borrower = s
-    elif isParamLike(getLocalInfo(c.typeCache, s).kind):
-      # An incoming view has no local initializer. Even a copy of the first
-      # parameter can be sliced and returned, or escape into shared storage.
+    elif isParamLike(getLocalInfo(c.typeCache, s).kind) or
+        (not pool.symIsLocal(s) and borrowMode(c, value) == IsBorrowableFromGlobal):
+      # Incoming views and views in mutable globals have no initializer
+      # here. A copy can still be sliced, returned or stored elsewhere.
       if isViewType(skipModifier(getType(c.typeCache, value))):
         dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
@@ -1092,7 +1093,11 @@ proc checkResultBorrow(c: var FirContext; value: Cursor;
   ## keeps its characters inline (#2837).
   for b in carried:
     let root = locRootSym(c, b.loc)
-    if root in c.p.laterParams and borrowMode(c, b.loc) == IsBorrowable:
+    let mode = borrowMode(c, b.loc)
+    # A mutable global outlives this proc, but the caller cannot tell
+    # that reassigning it would invalidate a returned view.
+    if mode == IsBorrowableFromGlobal or
+        (root in c.p.laterParams and mode == IsBorrowable):
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; a returned view can only borrow from the first parameter"
       break
