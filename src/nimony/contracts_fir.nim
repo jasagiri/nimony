@@ -889,10 +889,11 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     let first = dest.len
     var arg = value.childCursor
     skip arg # fn
-    if arg.hasMore and isArrayView(getType(c.typeCache, arg)):
-      # Both array views are descriptors passed by value. A slice of
-      # it still points at the original storage even if the descriptor is
-      # rebound or goes out of scope. Keep all possible origins at a join.
+    if arg.hasMore and (isArrayView(getType(c.typeCache, arg)) or
+        locRoot(c, arg, true).exprKind in {OconstrX, TupconstrX, AconstrX}):
+      # Re-slicing a descriptor keeps its backing storage. An anonymous
+      # holder like `get(Reader(data: toOpenArray(s)))` has no variable
+      # to borrow either. Follow the views it carries back to their owners.
       borrowsCarriedBy(c, arg, dest)
       for i in first ..< dest.len:
         dest[i].info = value.info
