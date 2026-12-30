@@ -21,3 +21,22 @@ type Owner = ref object
 proc indirect(r: Owner) =
   for x in wrap(r.data).data:
     discard x
+
+iterator views(a: openArray[int]): openArray[int] =
+  yield a
+iterator readers(a: openArray[int]): Reader =
+  yield wrap(a)
+
+proc mutate =
+  var a = @[1]
+  var b = @[2]
+  for v in views(a): a.add v.len
+  for r in readers(b): b.add r.data.len
+
+proc escape(): openArray[int] =
+  var a = @[1]
+  for r in readers(a): return r.data
+  result = []
+
+mutate()
+discard escape()

@@ -15,3 +15,19 @@ proc main =
   assert b[2] == 2
 
 main()
+
+iterator views(a: openArray[int]): openArray[int] =
+  yield a
+
+func first(a: openArray[int]): openArray[int] =
+  for v in views(a): return v
+  result = []
+
+proc consume =
+  var a = @[1]
+  for v in views(a):
+    assert v[0] == 1
+  a.add 2
+  assert first(a)[1] == 2
+
+consume()

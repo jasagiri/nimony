@@ -6844,8 +6844,8 @@ proc borrowIteration(c: var FirContext; name: SymId; firstArg: Cursor) =
 proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
                     binders: var seq[SymId]) =
   ## Nothing in the Final IR assigns a `for`'s loop variables (the iterator is
-  ## inlined later), so they are declared and initialized here. A `var T` or
-  ## `lent T` binder borrows from the iterator's first argument.
+  ## inlined later), so they are declared and initialized here. A `var T`,
+  ## `lent T` or view binder borrows from the iterator's first argument.
   var vars = vars
   if vars.substructureKind in {UnpackflatU, UnpacktupU}:
     vars = sub(vars) # peek only, never left
@@ -6860,7 +6860,8 @@ proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
     markInit c, name
     c.forBinders.incl name
     binders.add name
-    if local.typ.typeKind in {MutT, LentT} and not cursorIsNil(firstArg):
+    if not cursorIsNil(firstArg) and
+        (local.typ.typeKind in {MutT, LentT} or isViewType(local.typ)):
       borrowIteration(c, name, firstArg)
 
 proc traverseFor(c: var FirContext; n: var Cursor) =
