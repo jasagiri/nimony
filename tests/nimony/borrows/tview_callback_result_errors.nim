@@ -22,3 +22,21 @@ proc main() =
   discard view.len
 
 main()
+
+type Hooks = object
+  before, after: Task
+
+proc pair(p, q: Task): Hooks = Hooks(before: p, after: q)
+proc select(h: Hooks): Task = h.after
+
+proc fields() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let h = pair(idle, grow)
+  let f = select(h)
+  let view = toOpenArray(data)
+  h.after()
+  f()
+  discard view.len
+
+fields()

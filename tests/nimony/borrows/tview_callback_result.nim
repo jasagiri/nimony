@@ -19,3 +19,21 @@ proc main() =
   assert data.len == 2
 
 main()
+
+type Hooks = object
+  before, after: Task
+
+proc pair(p, q: Task): Hooks = Hooks(before: p, after: q)
+proc select(h: Hooks): Task = h.after
+
+proc fields() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let h = pair(grow, idle)
+  let f = select(h)
+  let view = toOpenArray(data)
+  h.after()
+  f()
+  assert view[0] == 1
+
+fields()

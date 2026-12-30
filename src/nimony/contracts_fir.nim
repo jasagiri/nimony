@@ -5428,6 +5428,38 @@ proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
 
 proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo])
 
+proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
+                        dest: var seq[BorrowInfo]): bool =
+  ## Substitute actual callbacks into a simple result, preserving selectors
+  ## on either side of the call. Never look up a callee local in the caller.
+  if value.isSymbol:
+    var p = params.childCursor
+    var a = args
+    while p.hasMore and a.hasMore:
+      let param = takeLocal(p, SkipFinalParRi)
+      if param.name.symId == value.symId:
+        closureBindings(c, a, dest)
+        return true
+      skip a
+  elif not value.isTagLit:
+    return true
+  else:
+    case value.exprKind
+    of ToClosureX, NilX: return true
+    of OconstrX, TupconstrX, AconstrX:
+      for item, slot in constructorItems(value):
+        let first = dest.len
+        if not forwardedCallbacks(c, item, params, args, dest): return false
+        for i in first ..< dest.len: dest[i].slots.add slot
+      return true
+    of DotX, TupatX, ArratX:
+      let first = dest.len
+      if not forwardedCallbacks(c, value.childCursor, params, args, dest): return false
+      if first < dest.len: projectBorrows(dest, first, borrowSlot(c, value))
+      return true
+    else: discard
+  result = false
+
 proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo]) =
   ## A routine that forwards a callback can be called long before the
   ## resulting value is invoked. Snapshot the arguments at the first call.
@@ -5443,17 +5475,10 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
     let r = asRoutine(decl, SkipInclBody)
     var value = default(Cursor)
     var temps: seq[(SymId, Cursor)] = @[]
-    if resultExpression(r.body, value, temps) and temps.len == 0:
-      if value.exprKind in {ToClosureX, NilX}: return
-      if value.isSymbol and r.params.isParamsTag:
-        var p = r.params.childCursor
-        var a = arg
-        while p.hasMore and a.hasMore:
-          let param = takeLocal(p, SkipFinalParRi)
-          if param.name.symId == value.symId:
-            closureBindings(c, a, dest)
-            return
-          skip a
+    if r.params.isParamsTag and resultExpression(r.body, value, temps) and temps.len == 0:
+      let first = dest.len
+      if forwardedCallbacks(c, value, r.params, arg, dest): return
+      dest.setLen first
   # An opaque result may keep any of the callbacks, including in a
   # newly constructed closure. Don't assume it preserves field order.
   let first = dest.len
