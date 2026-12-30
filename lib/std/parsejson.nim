@@ -345,31 +345,40 @@ proc skip(my: var JsonParser) =
       break
   my.bufpos = pos
 
-func parseNumber(my: var JsonParser): bool =
-  ## Scans a number into `my.a`; true when it has a fraction or an exponent.
-  ## A leading `.` is spelled `0.`.
+func parseNumber(my: var JsonParser): TokKind =
+  ## Scans a number into `my.a`; `tkFloat` when it has a fraction or an exponent,
+  ## `tkError` when digits are missing. A leading `.` is spelled `0.`.
   var pos = my.bufpos
   var start = pos
-  result = false
+  var hasDigits = false
+  result = tkInt
   if charAt(my.buf, pos) == '-': inc(pos)
   if charAt(my.buf, pos) == '.':
     if pos > start: add(my.a, '-')
     add(my.a, "0.")
     inc(pos)
     start = pos
-    result = true
+    result = tkFloat
   else:
-    while charAt(my.buf, pos) in Digits: inc(pos)
+    while charAt(my.buf, pos) in Digits:
+      hasDigits = true
+      inc(pos)
     if charAt(my.buf, pos) == '.':
       inc(pos)
-      result = true
+      result = tkFloat
   # digits after the dot:
-  while charAt(my.buf, pos) in Digits: inc(pos)
+  while charAt(my.buf, pos) in Digits:
+    hasDigits = true
+    inc(pos)
   if charAt(my.buf, pos) in {'E', 'e'}:
     inc(pos)
-    result = true
+    result = tkFloat
     if charAt(my.buf, pos) in {'+', '-'}: inc(pos)
+    if charAt(my.buf, pos) notin Digits: hasDigits = false
     while charAt(my.buf, pos) in Digits: inc(pos)
+  if not hasDigits:
+    my.err = errInvalidToken
+    result = tkError
   if pos > start: add(my.a, toOpenArray(my.buf, start, pos - 1))
   my.bufpos = pos
 
@@ -386,7 +395,7 @@ proc getTok*(my: var JsonParser): TokKind =
   skip(my) # skip whitespace, comments
   case charAt(my.buf, my.bufpos)
   of '-', '.', '0'..'9':
-    result = if parseNumber(my): tkFloat else: tkInt
+    result = parseNumber(my)
   of '"':
     result = parseString(my)
   of '[':

@@ -318,10 +318,10 @@ proc main() {.raises.} =
     # Input that is not JSON must never parse as a clean (shorter) document.
     for bad in ["""{"a": 1 "b": 2}""", "[1 2]", """[{"a": 1 "b": 2}, 3]""",
                 "[1] [2]", "{} x", "1 2", """{"a" 1}""", """{"a": 1, 2: 3}""",
-                "[1, 2"]:
+                "[1, 2", "-", "[1e]", "[-.e1]", "[1e+, 2]"]:
       var t = parseJson(bad)
       if not hasError(t): echo "accepted silently: ", bad
-    for good in ["{}", "[]", """{"a": [1, {"b": null}], "c": "d"}""", " 1 "]:
+    for good in ["{}", "[]", """{"a": [1, {"b": null}], "c": "d"}""", " 1 ", "[-1, 1e5, 1.5E-2]"]:
       var t = parseJson(good)
       if hasError(t): echo "rejected: ", good, " ", errorMsg(t)
 
