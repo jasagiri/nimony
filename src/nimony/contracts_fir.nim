@@ -5662,14 +5662,24 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
           for slot in slots: b.slots.add slot
           c.p.flow.borrows.incl b
 
-proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor) =
+proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor;
+                              carried: openArray[BorrowInfo]) =
   if dest.exprKind == TupconstrX:
     var e = dest.childCursor
     skip e # tuple type
     while e.hasMore:
-      checkStoreBorrowConflict(c, e)
+      checkStoreBorrowConflict(c, e, carried)
       skip e
   elif borrowMode(c, dest).isTracked:
+    # A store can destroy the very storage the RHS just borrowed, e.g.
+    # (s, view) = (other, toOpenArray(s)). Rebinding a view descriptor
+    # itself, as in v = v.toOpenArray(1, 2), leaves its storage in place.
+    for b in carried:
+      if overlaps(c, dest, true, b.loc, true) and borrowMode(c, b.loc).isTracked and
+          not varIsTheView(getType(c.typeCache, nextSelector(c, b.loc, true))):
+        buildErr c, dest.info, "'" & asNimCode(locRootSym(c, dest)) &
+          "' is borrowed by the right-hand side and cannot be overwritten"
+        return
     checkBorrowConflict(c, dest, dest.info)
 
 proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: Cursor;
@@ -5688,13 +5698,14 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
       let v = peelExpr(c, valueFacts)
       if v.exprKind in {AddX, SubX} and not noWrap(c, v): c.brokenSteps.incl destLoc
 
-  checkStoreBorrowConflict(c, n)
+  let canCarry = canCarryBorrow(c, valueStart)
+  var carried: seq[BorrowInfo] = @[]
+  if canCarry: carried = borrowsCarriedBy(c, valueStart)
+  checkStoreBorrowConflict(c, n, carried)
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
   c.p.writes.add n
-  if canCarryBorrow(c, valueStart):
-    let carried = borrowsCarriedBy(c, valueStart)
-    storeBorrows(c, n, valueStart, carried, call)
+  if canCarry: storeBorrows(c, n, valueStart, carried, call)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
   let written = writtenRootOf(c.typeCache, n, c.p.aliasInits)
