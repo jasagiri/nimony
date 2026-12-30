@@ -7252,7 +7252,11 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       skip e
     return
   let root = locRootSym(c, n)
-  if root != NoSymId and outlivesProc(c, root):
+  # A by-value parameter is local, but a write through one of its refs
+  # reaches an object the caller can still observe after the call.
+  if root != NoSymId and carried.len > 0 and
+      (outlivesProc(c, root) or
+       (isParamLike(localInfoOf(c, root).kind) and throughPointer(c, n, {RefT}))):
     checkBorrowOutlivesProc(c, value, carried, root, throughPointer(c, n, {PtrT}))
     if root == c.p.resultSym: checkResultBorrow(c, value, carried)
 
