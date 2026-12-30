@@ -1,0 +1,2 @@
+tests/nimony/borrows/tview_holder_byref_errors.nim(8, 49) Error: borrow of a temporary escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_holder_byref_errors.nim(9, 60) Error: borrow of a temporary escapes the proc; it does not live long enough [pass --verbose for the Final IR]

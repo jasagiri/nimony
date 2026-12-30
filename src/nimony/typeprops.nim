@@ -472,8 +472,10 @@ proc firstParamPassedByRef*(params: Cursor): bool =
   ## write through a `var T` would never reach the caller. So such a parameter
   ## is passed by reference, exactly as if it were `{.byref.}` (which
   ## `system.toOpenArray` spells out by hand). A first parameter of a view
-  ## type keeps the classical by-size passing all value parameters get (#3187);
-  ## so do the other exemptions below, which the view-result rule had first.
+  ## type keeps the classical by-size passing all value parameters get (#3187).
+  ## A holder can own storage alongside its views, e.g. an inline array.
+  ## Returning a view of that array needs the caller's holder. The same goes
+  ## for a view of an array of descriptors.
   ## `params` is the `(params …)` of a routine or proc type; its return type
   ## follows it. Every pass that decides how a parameter of a call is passed
   ## has to ask this, or the callee and its callers disagree on the calling
@@ -490,7 +492,7 @@ proc firstParamPassedByRef*(params: Cursor): bool =
     # runtime existence, or that is a view.
     result = t.typeKind notin {SinkT, MutT, OutT, LentT, PtrT, RefT, VarargsT,
                                TypekindT, UntypedT, TypedT, TypedescT, StaticT} and
-             not isViewType(t)
+             not varIsTheView(t)
   else:
     result = false
 

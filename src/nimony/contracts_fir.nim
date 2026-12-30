@@ -898,8 +898,11 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     let first = dest.len
     var arg = value.childCursor
     skip arg # fn
+    let root = if arg.hasMore: locRoot(c, arg, true) else: arg
+    let temporary = root.isSymbol and root.symId in c.p.inlineVars and
+      c.p.inlineVars.getOrQuit(root.symId).exprKind in {OconstrX, TupconstrX, AconstrX}
     if arg.hasMore and (isArrayView(skipModifier(getType(c.typeCache, arg))) or
-        locRoot(c, arg, true).exprKind in {OconstrX, TupconstrX, AconstrX}):
+        temporary or root.exprKind in {OconstrX, TupconstrX, AconstrX}):
       # Re-slicing a descriptor keeps its backing storage. An anonymous
       # holder like `get(Reader(data: toOpenArray(s)))` has no variable
       # to borrow either. Follow the views it carries back to their owners.
@@ -907,7 +910,9 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       for i in first ..< dest.len:
         dest[i].info = value.info
         dest[i].slots.setLen 0 # the result need not have the argument's shape
-    if dest.len == first:
+    # The callee may also borrow the temporary's own storage. It can
+    # die before any of the views it carries.
+    if dest.len == first or temporary:
       dest.add BorrowInfo(loc: value, info: value.info)
     markResultSlots(c, value, dest, first)
   elif value.isTagLit:
