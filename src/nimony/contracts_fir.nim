@@ -4949,6 +4949,14 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
           return true
   result = false
 
+proc borrowsForStore(c: var FirContext; value: Cursor): seq[BorrowInfo] =
+  ## In a constructor like `(wrap(a), push(a))` the first element
+  ## can be invalidated before the tuple is stored. Calls already check
+  ## their arguments in `checkHoistedArgs`.
+  result = borrowsCarriedBy(c, value)
+  if value.exprKind notin CallKinds and LenientAliasingFeature notin c.features:
+    discard invalidatedView(c, result)
+
 proc checkHoistedArgs(c: var FirContext; args: Cursor) =
   ## `show(s[0], clear(s))` is lowered to `x = s[0]; y = clear(s); show(x[], y)`:
   ## nothing evaluated between the declaration of `x` and the call that reads it
@@ -5890,7 +5898,7 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
 
   let canCarry = canCarryBorrow(c, valueStart)
   var carried: seq[BorrowInfo] = @[]
-  if canCarry: carried = borrowsCarriedBy(c, valueStart)
+  if canCarry: carried = borrowsForStore(c, valueStart)
   checkStoreBorrowConflict(c, n, carried)
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
@@ -6907,7 +6915,7 @@ proc traverseRet(c: var FirContext; n: var Cursor; call: var CallContext) =
         # `return toOpenArray(a)` returns the value directly rather than storing
         # it into `result` first, so `traverseAsgn`'s escape check never sees it.
         if canCarryBorrow(c, n):
-          let carried = borrowsCarriedBy(c, n)
+          let carried = borrowsForStore(c, n)
           checkBorrowOutlivesProc(c, n, carried)
           checkResultBorrow(c, n, carried)
       let value = n
@@ -7245,7 +7253,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     # `b`'s borrow. Otherwise `b = toOpenArray(r)` would release the only borrow
     # on `b`'s old source while `a` still points into it. A constructor or a
     # conversion carries the borrows of the views it stores.
-    for b in borrowsCarriedBy(c, n):
+    for b in borrowsForStore(c, n):
       if borrowMode(c, b.loc).isTracked:
         var b = b
         b.borrower = name

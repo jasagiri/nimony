@@ -34,3 +34,20 @@ proc ordered =
   view(pass(a), push(a))
 
 ordered()
+
+type Mixed = object
+  data: openArray[int]
+  count: int
+
+proc construct =
+  var a = @[1]
+  var b = @[2]
+  var r: Mixed
+  r = Mixed(data: toOpenArray(a), count: push(a))
+  let pair = (wrap(b), push(b))
+  discard r.count + pair[1]
+
+proc direct(a: var seq[int]): (openArray[int], int) =
+  return (toOpenArray(a), push(a))
+
+construct()

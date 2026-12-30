@@ -31,3 +31,13 @@ proc ordered =
   after((wrap(b), wrap(a))[0], push(a))
 
 ordered()
+
+proc tupleOrder =
+  var a = @[1]
+  var b = @[2]
+  let pair = (push(a), wrap(a))
+  assert pair[0] == pair[1].data.len
+  let other = (wrap(a), push(b))
+  assert other[0].data[0] == 1
+
+tupleOrder()
