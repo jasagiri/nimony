@@ -82,3 +82,21 @@ func wrongTuple(a, b: openArray[int]): tuple[item: lent int] {.used.} =
 proc readonlyTuple(a: var array[1, int]): tuple[item: var int] {.used.} =
   let u = toOpenArray(a)
   result = (item: u[0])
+
+func fromTemporary(a: var seq[int]): lent int {.used.} =
+  let u = toOpenArray(@[a[0]])
+  u[0]
+
+func fromSink(a: sink seq[int]): lent int {.used.} =
+  let u = toOpenArray(a)
+  u[0]
+
+proc rebound(a, b: var seq[int]): var int {.used.} =
+  var u = toMutOpenArray(a)
+  u = toMutOpenArray(b)
+  let part = toMutOpenArray(u, 0, 0)
+  part[0]
+
+func uncertain(a, b: var seq[int]; pick: bool): lent int {.used.} =
+  let u = if pick: toOpenArray(a) else: toOpenArray(b)
+  u[0]

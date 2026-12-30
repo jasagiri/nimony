@@ -20,3 +20,7 @@ tests/nimony/borrows/tview_lent_projection_errors.nim(72, 15) Error: cannot muta
 tests/nimony/borrows/tview_lent_projection_errors.nim(76, 17) Error: cannot borrow from x[0]
 tests/nimony/borrows/tview_lent_projection_errors.nim(80, 17) Error: cannot borrow from u[0]
 tests/nimony/borrows/tview_lent_projection_errors.nim(84, 19) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(88, 3) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(92, 3) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(98, 3) Error: cannot borrow from part[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(102, 3) Error: cannot borrow from u[0]
