@@ -6112,11 +6112,18 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
   if isSeqOfViews(skipModifier(getType(c.typeCache, view))):
     # A seq owns its elements. Keep all possible borrows until the
     # whole sequence is replaced, including across a copy of the seq.
-    let root = locRootSym(c, view)
+    # A nested seq can be a var result or a mutable iterator binder.
+    # Its temporary disappears before the stored descriptor does.
+    let arg = varResultArgument(c, view)
+    if not cursorIsNil(arg) and isMutOpenArray(skipModifier(getType(c.typeCache, arg))):
+      storeThroughElements(c, arg, value, carried)
+      return
+    let storage = if cursorIsNil(arg): view else: arg
+    let root = locRootSym(c, storage)
     if root != NoSymId and outlivesProc(c, root):
       checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
       if root == c.p.resultSym: checkResultBorrow(c, value, carried)
-    storeThroughVarResult(c, view, carried)
+    storeThroughVarResult(c, storage, carried)
     return
   for b in borrowsCarriedBy(c, view):
     if not borrowMode(c, b.loc).isTracked: continue
