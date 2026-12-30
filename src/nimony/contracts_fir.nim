@@ -5426,6 +5426,42 @@ proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
     if old.onCall == b.onCall and sameTrees(old.loc, b.loc) and old.slots == b.slots: return
   dest.add b
 
+proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo])
+
+proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo]) =
+  ## A routine that forwards a callback can be called long before the
+  ## resulting value is invoked. Snapshot the arguments at the first call.
+  let fn = call.childCursor
+  var arg = fn
+  skip arg
+  if not arg.hasMore: return
+  let typ = callValueType(c, call)
+  if typ.typeKind notin {ProctypeT, ItertypeT, TupleT, ArrayT, ObjectT, DistinctT} and
+      not typ.isSymbol: return
+  let decl = getType(c.typeCache, fn)
+  if isRoutine(decl.symKind):
+    let r = asRoutine(decl, SkipInclBody)
+    var value = default(Cursor)
+    var temps: seq[(SymId, Cursor)] = @[]
+    if resultExpression(r.body, value, temps) and temps.len == 0:
+      if value.exprKind in {ToClosureX, NilX}: return
+      if value.isSymbol and r.params.isParamsTag:
+        var p = r.params.childCursor
+        var a = arg
+        while p.hasMore and a.hasMore:
+          let param = takeLocal(p, SkipFinalParRi)
+          if param.name.symId == value.symId:
+            closureBindings(c, a, dest)
+            return
+          skip a
+  # An opaque result may keep any of the callbacks, including in a
+  # newly constructed closure. Don't assume it preserves field order.
+  let first = dest.len
+  while arg.hasMore:
+    closureBindings(c, arg, dest)
+    skip arg
+  for i in first ..< dest.len: dest[i].slots.setLen 0
+
 proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
   if c.p.nested and (fn.isSymbol or fn.exprKind in {DotX, TupatX, ArratX}):
     # Capture the selected location, not the current callback. A later
@@ -5450,6 +5486,8 @@ proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
       if first < dest.len: projectBorrows(dest, first, borrowSlot(c, fn))
     of HconvX, ConvX, DconvX, BaseobjX:
       closureBindings(c, locInner(c, fn, true), dest)
+    of CallKinds:
+      returnedCallbacks(c, fn, dest)
     else: discard
   if not fn.isSymbol: return
   if fn.symId in c.p.closureWrites:
