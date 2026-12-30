@@ -397,7 +397,10 @@ proc isViewType*(n: Cursor): bool =
     result = false
     var f = sub(n)
     while f.hasMore and not result:
-      result = carriesViews(getTupleFieldType(f))
+      # A lent or var field stores a reference to caller storage. Passing
+      # its owner by value would leave an inline element in the callee.
+      let field = getTupleFieldType(f)
+      result = field.typeKind in {LentT, MutT, OutT} or carriesViews(field)
       skip f
   of ArrayT:
     result = carriesViews(n.childCursor)
