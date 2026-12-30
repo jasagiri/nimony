@@ -418,22 +418,20 @@ proc isViewType*(n: Cursor): bool =
       else:
         break
 
-proc matchesContainer(n: Cursor; head: SymId; includeOpenArray, viewElementsOnly: bool): bool =
+proc matchesContainer(n: Cursor; head: SymId; includeOpenArray: bool;
+                      elem: var Cursor): bool =
   result = false
   var counter = 20
   var n = n
-  var elem = default(Cursor)
   while counter > 0:
     dec counter
     if n.typeKind == InvokeT:
       n = n.childCursor
-      if viewElementsOnly:
-        elem = n
-        skip elem # head
+      elem = n
+      skip elem # head
     if not n.isSymbol: break
     if n.symId == head or (includeOpenArray and n.symId == pool.symId(OpenArrayHeadName)):
-      return not viewElementsOnly or
-        (not cursorIsNil(elem) and elem.hasMore and isViewType(elem))
+      return true
     else:
       let res = tryLoadSym(n.symId)
       if res.status != LacksNothing or res.decl.symKind != TypeY: break
@@ -444,12 +442,21 @@ proc matchesContainer(n: Cursor; head: SymId; includeOpenArray, viewElementsOnly
         n = decl.body # an alias, if a symbol
 
 proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): bool =
-  matchesContainer(n, pool.symId(MutOpenArrayHeadName), not mutableOnly, viewElementsOnly)
+  var elem = default(Cursor)
+  result = matchesContainer(n, pool.symId(MutOpenArrayHeadName), not mutableOnly, elem) and
+    (not viewElementsOnly or (not cursorIsNil(elem) and elem.hasMore and isViewType(elem)))
+
+proc seqViewElement(n: Cursor): Cursor =
+  var elem = default(Cursor)
+  if matchesContainer(n, pool.symId(SeqHeadName), false, elem) and
+      not cursorIsNil(elem) and elem.hasMore and isViewType(elem):
+    return elem
+  result = default(Cursor)
 
 proc isSeqOfViews*(n: Cursor): bool =
   ## A seq owns its allocation even when its elements carry borrows.
   ## Keep this separate from the view type and parameter passing rules.
-  matchesContainer(n, pool.symId(SeqHeadName), false, true)
+  result = not cursorIsNil(seqViewElement(n))
 
 proc isMutOpenArray*(n: Cursor): bool =
   ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable
@@ -475,12 +482,20 @@ proc varIsTheView*(n: Cursor): bool =
     if hasPragma(impl.pragmas, ViewP): return true
     n = impl.body # an alias, if a symbol
 
-proc canBackSeqViews*(param: Cursor): bool =
+proc copiesSeqDescriptor*(collection, elem: Cursor): bool =
+  ## Copying an openArray descriptor keeps its referent, not the slot
+  ## that held it. A view of the slots themselves has a different type.
+  let source = seqViewElement(collection)
+  result = not cursorIsNil(source) and sameTrees(source, elem) and isArrayView(source)
+
+proc canBackSeqViews*(param, ret: Cursor): bool =
   ## An element of the returned seq can view storage inside the first
   ## argument. A sink gives up that storage, a view only passes it on,
   ## and a scalar like the size in newSeqOf(size, v) owns no elements.
   if param.typeKind in {SinkT, StaticT}: return false
   let t = skipModifier(param)
+  let elem = seqViewElement(ret)
+  if not cursorIsNil(elem) and copiesSeqDescriptor(t, elem): return false
   result = (t.isSymbol or t.typeKind in {ArrayT, TupleT, ObjectT, DistinctT, InvokeT}) and
     not varIsTheView(t)
 
@@ -509,7 +524,7 @@ proc firstParamPassedByRef*(params: Cursor): bool =
   let returnsView = ret.typeKind in {MutT, LentT} or isViewType(ret)
   if p.hasMore and (returnsView or isSeqOfViews(ret)):
     let t = takeLocal(p, SkipFinalParRi).typ
-    if not returnsView and not canBackSeqViews(t): return false
+    if not returnsView and not canBackSeqViews(t, ret): return false
     # Nothing to fix for a parameter that already is an address (`var`,
     # `lent`, `ptr`, `ref`), that the callee owns (`sink`), that has no
     # runtime existence, or that is a view.

@@ -473,11 +473,12 @@ proc isFreshCall(c: var FirContext; n: Cursor): bool =
 proc seqViewsBorrowFirst(c: var FirContext; n: Cursor): bool =
   ## A returned seq owns its buffer, but its elements can refer to the
   ## caller's storage. Use the same formal parameter as the ABI decision.
-  if not isSeqOfViews(getType(c.typeCache, n)): return false
+  let ret = getType(c.typeCache, n)
+  if not isSeqOfViews(ret): return false
   let params = skipProcTypeToParams(getType(c.typeCache, n.childCursor))
   if not params.isParamsTag: return false
   var p = sub(params)
-  result = p.hasMore and canBackSeqViews(takeLocal(p, SkipFinalParRi).typ)
+  result = p.hasMore and canBackSeqViews(takeLocal(p, SkipFinalParRi).typ, ret)
 
 # A location is the expression the lowered module writes for it: `(dot (at s
 # i) f)` already says everything a borrow or a write needs — the variable it
@@ -1019,7 +1020,9 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         if arg.hasMore and seqViewsBorrowFirst(c, value):
           dest.add BorrowInfo(loc: value, info: value.info)
         while arg.hasMore:
-          if canCarryBorrow(c, arg): borrowsCarriedBy(c, arg, dest)
+          # A var argument passes the address of the collection.
+          let source = if arg.exprKind == HaddrX: arg.childCursor else: arg
+          if canCarryBorrow(c, source): borrowsCarriedBy(c, source, dest)
           skip arg
         mergeViewSources(dest, first)
         for i in first ..< dest.len: dest[i].slots.setLen 0

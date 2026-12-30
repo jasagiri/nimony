@@ -121,3 +121,37 @@ mutateArray()
 saveArray()
 discard temporary()
 discard fromSink([3])
+
+func duplicate(x: Windows): Windows = x
+func wrap(x: Windows): seq[openArray[openArray[int]]] =
+  result = @[toOpenArray(x)]
+
+proc copiedView =
+  var a = @[1]
+  var x: Windows = @[toOpenArray(a)]
+  let y = duplicate(x)
+  x = @[]
+  a.add 2
+  discard y.len
+
+proc descriptorSlots =
+  var a = @[1]
+  var x: Windows = @[toOpenArray(a)]
+  let y = wrap(x)
+  x = @[]
+  discard y.len
+
+copiedView()
+descriptorSlots()
+
+proc throughVar(x: var Windows): Windows = x
+
+proc copiedThroughVar =
+  var a = @[1]
+  var x: Windows = @[toOpenArray(a)]
+  let y = throughVar(x)
+  x = @[]
+  a.add 2
+  discard y.len
+
+copiedThroughVar()

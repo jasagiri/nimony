@@ -56,3 +56,19 @@ proc throughField =
   a.add 8
 
 throughField()
+
+func duplicate(x: Windows): Windows = x
+
+proc surviveCopy =
+  var a = @[3]
+  var saved: Windows = @[]
+  block:
+    var x: Windows = @[toOpenArray(a)]
+    saved = duplicate(x)
+    x = @[]
+  assert saved[0][0] == 3
+  assert addr(saved[0][0]) == addr(a[0])
+  saved = @[]
+  a.add 4
+
+surviveCopy()
