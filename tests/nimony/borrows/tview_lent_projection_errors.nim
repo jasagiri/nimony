@@ -64,3 +64,13 @@ proc parts(a: var array[2, int]): tuple[left: lent int, right: var int] =
 proc readOnlyField(a: var array[2, int]) {.used.} =
   parts(a).left = 5
   inc parts(a).left
+
+func readTuple(a: openArray[int]): tuple[item: lent int] =
+  result = (item: a[0])
+
+proc writeTuple(a: var array[1, int]) {.used.} =
+  readTuple(a).item = 1
+
+func localTuple(a: openArray[int]): tuple[item: lent int] {.used.} =
+  let x = [1]
+  return (item: x[0])

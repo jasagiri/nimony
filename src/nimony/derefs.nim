@@ -1594,10 +1594,13 @@ proc trTupleConstr(c: var Context; n: var Cursor; outerE: Expects) =
     while n.hasMore:
       let fieldType = getTupleFieldType(typ)
       skip typ
-      let e = fieldMode(fieldType.typeKind, outerE)
-      # a `lent` field only borrows, like the result of a `lent` routine
+      # Forwarding a lent field borrows a read-only location. Treat it
+      # like a lent return, including for an explicit tuple constructor.
       let oldResultIsLent = c.r.resultIsLent
-      if fieldType.typeKind == LentT: c.r.resultIsLent = true
+      var e = fieldMode(fieldType.typeKind, outerE)
+      if fieldType.typeKind == LentT:
+        c.r.resultIsLent = true
+        e = WantVarTResult
       if n.substructureKind == KvU:
         takeInto c.dest, n:
           takeTree c.dest, n # skip key

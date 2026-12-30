@@ -106,3 +106,8 @@ proc mixedFields() =
   assert a[1] == 7
 
 mixedFields()
+
+func readTuple(a: openArray[int]): tuple[item: lent int] =
+  result = (item: a[0])
+
+assert readTuple([6]).item == 6
