@@ -824,14 +824,20 @@ proc borrowSlot(c: var FirContext; n: Cursor): BorrowSlot =
     # for arrays with a different lower bound.
     result = BorrowSlot(index: -1)
     var index = zero()
-    if arrayBound(c, key, index):
-      skip key
-      if key.hasMore: skip key # hi
-      var lo = zero()
-      if not key.hasMore or arrayBound(c, key, lo):
+    let known = arrayBound(c, key, index)
+    skip key
+    var hi = zero()
+    let bounded = not known and key.hasMore and arrayBound(c, key, hi)
+    if key.hasMore: skip key
+    var lo = zero()
+    if not key.hasMore or arrayBound(c, key, lo):
+      if known:
         var err = false
         let offset = asSigned(index - lo, err)
         if not err and offset >= 0: result.index = offset
+      elif bounded and hi == lo:
+        # A successful store into a singleton replaces its only element.
+        result.index = 0
 
 func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
   ## Selecting a field keeps just that field's borrows. A view holder from

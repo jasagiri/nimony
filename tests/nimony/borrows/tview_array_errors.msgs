@@ -6,3 +6,4 @@ tests/nimony/borrows/tview_array_errors.nim(41, 3) Error: 'a' is borrowed and ca
 tests/nimony/borrows/tview_array_errors.nim(42, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_array_errors.nim(56, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_array_errors.nim(68, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_array_errors.nim(80, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]

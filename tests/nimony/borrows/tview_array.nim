@@ -38,3 +38,13 @@ proc dynamic(i: range[-2 .. -1]) =
 
 dynamic(-2)
 dynamic(-1)
+
+proc singleton(i: range[4..4]) =
+  var a = @[1]
+  var b = @[2]
+  var v: array[4..4, openArray[int]] = [toOpenArray(a)]
+  v[i] = toOpenArray(b)
+  a.add 3
+  assert v[4][0] == 2
+
+singleton(4)

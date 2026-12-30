@@ -70,3 +70,14 @@ proc dynamic(i, j: int) =
   a.add 3
 
 dynamic(1, 0)
+
+proc singleton(i: int) =
+  var a = @[1]
+  var b = @[2]
+  var v = [toOpenArray(a)]
+  v[i] = toOpenArray(b)
+  a.add 3
+  b.add 4
+  discard v[0].len
+
+singleton(0)
