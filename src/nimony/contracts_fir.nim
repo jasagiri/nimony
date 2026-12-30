@@ -166,7 +166,7 @@ type
   TryBorrows = object
     locals: HashSet[SymId]  # holders that die before the handler runs
     raised: Borrows         # borrows reaching the handler or finally
-    catchesAll: bool
+    mayRaise: bool          # the fin may start a borrow on the way out
 
   ProcCon = object
     ## What is known inside the routine being analysed. `traverseProc` swaps
@@ -5309,22 +5309,21 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       for root in mutatedRoots: call.ensured.add root
   call.olds = rd.olds
 
+proc recordRaiseBorrow(c: var FirContext; b: BorrowInfo) =
+  ## Only holders outside the protected scope survive into its handlers.
+  if b.borrower in c.p.tries[^1].locals: return
+  let root = locRootSym(c, b.loc)
+  if root in c.p.tries[^1].locals:
+    buildErr c, b.info, "borrow of " & borrowedName(c, root) &
+      " escapes its scope; it does not live long enough"
+  else:
+    c.p.tries[^1].raised.incl b
+
 proc recordRaiseBorrows(c: var FirContext) =
   ## A raise may skip the assignment that would have ended a borrow.
-  ## Only holders outside the protected scope survive into its handlers.
   if not c.p.tr.live or c.rereading or c.p.tries.len == 0: return
-  for b in c.p.flow.borrows:
-    let root = locRootSym(c, b.loc)
-    var i = c.p.tries.len
-    while i > 0:
-      dec i
-      if b.borrower in c.p.tries[i].locals: break
-      if root in c.p.tries[i].locals:
-        buildErr c, b.info, "borrow of " & borrowedName(c, root) &
-          " escapes its scope; it does not live long enough"
-        break
-      c.p.tries[i].raised.incl b
-      if c.p.tries[i].catchesAll: break
+  c.p.tries[^1].mayRaise = true
+  for b in c.p.flow.borrows: recordRaiseBorrow(c, b)
 
 proc analyseCall(c: var FirContext; n: var Cursor; call: var CallContext) =
   # A `{.noreturn.}` callee (e.g. `quit`, an out-of-range raiser) does not fall
@@ -7018,7 +7017,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   while fin.substructureKind == ExceptU:
     if fin.childCursor.isDotToken: catchesAll = true
     skip fin
-  c.p.tries.add TryBorrows(locals: initHashSet[SymId](), catchesAll: catchesAll)
+  c.p.tries.add TryBorrows(locals: initHashSet[SymId]())
   if fin.substructureKind == FinU: c.p.fins.add fin
 
   traverseStmt c, n, call # try body
@@ -7028,9 +7027,11 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   for b in c.p.flow.borrows:
     if b.borrower notin c.p.tries[^1].locals: bodyBorrows.add b
   for b in c.p.tries[^1].raised: bodyBorrows.add b
-  # Raises from a handler bypass its siblings and pass through the fin.
-  c.p.tries[^1].catchesAll = false
-  c.p.tries[^1].raised = default(Borrows)
+  # A catch-all consumes the raises seen so far. Raises from a handler
+  # bypass its siblings and still pass through the fin.
+  if catchesAll:
+    c.p.tries[^1].mayRaise = false
+    c.p.tries[^1].raised = default(Borrows)
 
   var merged = default(FlowSnap)   # join of the fall-through of body + handlers
   var haveMerged = false
@@ -7065,8 +7066,10 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
         haveMerged = true
 
   let protected = c.p.tries.pop()
+  var propagates = protected.mayRaise
+  var pending: seq[BorrowInfo] = @[]
+  for b in protected.raised: pending.add b
   if n.substructureKind == FinU:
-    for b in protected.raised: bodyBorrows.add b
     discard c.p.fins.pop()
     var entry = merged
     var haveEntry = haveMerged
@@ -7080,7 +7083,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
       forgetWritesOf(c, n)
       e[1] = snapshot(c.p.flow)
       c.p.flow.rollbackTo here
-    enterAfterRaise(c, cp, baseLive, wAll, bodyBorrows)
+    enterAfterRaise(c, cp, baseLive, wAll, pending)
     if haveEntry:
       c.p.flow.inclInits entry
       for b in borrowsOf(entry):
@@ -7094,6 +7097,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
         let location = c.p.writes[i]
         writtenHolders(c, location, written)
       for e in taken.mitems: passFinally(e[1], c.p.flow, written)
+      if propagates: passFinally(pending, c.p.flow, written)
       if haveMerged:
         # Past the fin only fall-through goes on, with its own inits.
         c.p.flow.inclInits merged
@@ -7101,6 +7105,8 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
         c.p.flow.restoreBorrows merged
       else:
         c.p.tr.live = false
+    else:
+      propagates = false
     restoreExits(c.p.tr, taken)
   elif haveMerged:
     c.p.tr.live = true
@@ -7108,6 +7114,10 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   else:
     c.p.tr.live = false
     c.p.flow.rollbackTo cp
+  # Only now can an enclosing handler see what survived this fin.
+  if propagates and c.p.tries.len > 0:
+    c.p.tries[^1].mayRaise = true
+    for b in pending: recordRaiseBorrow(c, b)
   restoreExits(c.p.tr, outerExits)
   n = tryStart; skip n # close 'try'
 

@@ -19,3 +19,19 @@ proc recover(flag: bool) =
 
 recover(false)
 recover(true)
+
+proc cleanup(flag: bool) =
+  var a = @[1]
+  var v: openArray[int] = []
+  try:
+    try:
+      v = toOpenArray(a)
+      risk(flag)
+    finally:
+      v = []
+  except:
+    a.add 2  # the inner finally already ran
+  assert v.len == 0
+
+cleanup(true)
+cleanup(false)
