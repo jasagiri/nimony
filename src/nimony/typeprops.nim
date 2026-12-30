@@ -449,9 +449,11 @@ proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): boo
     (not viewElementsOnly or (not cursorIsNil(elem) and elem.hasMore and carriesViews(elem)))
 
 proc seqViewElement(n: Cursor): Cursor =
+  # Like tuples and arrays, the elements of an owning sequence may
+  # themselves be sequences holding view descriptors.
   var elem = default(Cursor)
   if matchesContainer(n, pool.symId(SeqHeadName), false, elem) and
-      not cursorIsNil(elem) and elem.hasMore and isViewType(elem):
+      not cursorIsNil(elem) and elem.hasMore and carriesViews(elem):
     return elem
   result = default(Cursor)
 
