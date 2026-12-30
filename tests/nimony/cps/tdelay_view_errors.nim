@@ -20,3 +20,18 @@ proc spawn[T](x: seq[T]) {.passive.} =
 
 driver()
 spawn(@[1])
+
+type
+  Reader = proc (x: openArray[int]) {.passive, nimcall.}
+  Handler = object
+    run: Reader
+
+proc getReader(): Reader = read
+
+proc indirect() {.passive.} =
+  let h = Handler(run: read)
+  let a = @[1]
+  discard delay(h.run(a))
+  discard delay(getReader()(a))
+
+indirect()
