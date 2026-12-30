@@ -1961,27 +1961,13 @@ proc routineSplits(c: var FirContext; s: SymId): bool =
     if result: c.splitRoutines.incl s
     else: c.notSplit.incl s
 
-proc matchAccessor(decl: Cursor; param: var SymId; value: var Cursor;
-                   temps: var seq[(SymId, Cursor)]): bool =
-  ## Recognize a *transparent accessor*: a one-parameter routine whose body is
-  ## nothing but `result = <expr>`, which is exactly what sem produces for
-  ## `func len[T](s: seq[T]): int = s.len`. The same `(asgn dest value)` shape
-  ## is read from the Final IR and, for an imported routine, from the module's
-  ## interface.
-  result = false
-  if not isRoutine(decl.symKind): return false
-  let r = asRoutine(decl, SkipInclBody)
-  if cursorIsNil(r.params) or not r.params.isParamsTag: return false
-  var p = r.params
-  p = sub(p)
-  if not p.hasMore: return false
-  let first = takeLocal(p, SkipFinalParRi)
-  if p.hasMore: return false          # more than one parameter
-  if first.typ.typeKind in {OutT, MutT}: return false
-  if cursorIsNil(r.body) or r.body.stmtKind != StmtsS: return false
+proc resultExpression(body: Cursor; value: var Cursor;
+                      temps: var seq[(SymId, Cursor)]): bool =
+  ## Read a single assignment to the result, with optional inline temps.
+  if cursorIsNil(body) or body.stmtKind != StmtsS: return false
   var resultSym = NoSymId
   var val = default(Cursor)
-  var b = r.body
+  var b = body
   b = sub(b)
   while b.hasMore:
     if b.symKind == ResultY:
@@ -2013,9 +1999,28 @@ proc matchAccessor(decl: Cursor; param: var SymId; value: var Cursor;
     else:
       return false
   if cursorIsNil(val): return false
-  param = first.name.symId
   value = val
   result = true
+
+proc matchAccessor(decl: Cursor; param: var SymId; value: var Cursor;
+                   temps: var seq[(SymId, Cursor)]): bool =
+  ## Recognize a *transparent accessor*: a one-parameter routine whose body is
+  ## nothing but `result = <expr>`, which is exactly what sem produces for
+  ## `func len[T](s: seq[T]): int = s.len`. The same `(asgn dest value)` shape
+  ## is read from the Final IR and, for an imported routine, from the module's
+  ## interface.
+  result = false
+  if not isRoutine(decl.symKind): return false
+  let r = asRoutine(decl, SkipInclBody)
+  if cursorIsNil(r.params) or not r.params.isParamsTag: return false
+  var p = r.params
+  p = sub(p)
+  if not p.hasMore: return false
+  let first = takeLocal(p, SkipFinalParRi)
+  if p.hasMore: return false          # more than one parameter
+  if first.typ.typeKind in {OutT, MutT}: return false
+  result = resultExpression(r.body, value, temps)
+  if result: param = first.name.symId
 
 proc accessorValue(a: AccessorInfo; buf: var TokenBuf): Cursor =
   ## `a.value` in terms of `a.param` alone: every temp it names, and every temp
