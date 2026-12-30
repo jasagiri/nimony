@@ -163,6 +163,11 @@ type
                           ## itself is that call's own doing, not a second,
                           ## unclassified write
 
+  TryBorrows = object
+    locals: HashSet[SymId]  # holders that die before the handler runs
+    raised: Borrows         # borrows reaching the handler or finally
+    catchesAll: bool
+
   ProcCon = object
     ## What is known inside the routine being analysed. `traverseProc` swaps
     ## in a fresh one and restores the enclosing routine's on the way out; the
@@ -172,6 +177,7 @@ type
                                        # `inferle` facts, mutated in place.
     tr: FlowTracker                    # control flow: fall-through liveness +
                                        # per-exit state accumulation (journaled).
+    tries: seq[TryBorrows]
     procCanRaise: bool
     inHook: bool                       # inside a `=destroy`/`=wasMoved`/… body:
                                        # hooks operate on raw, possibly
@@ -5303,6 +5309,23 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       for root in mutatedRoots: call.ensured.add root
   call.olds = rd.olds
 
+proc recordRaiseBorrows(c: var FirContext) =
+  ## A raise may skip the assignment that would have ended a borrow.
+  ## Only holders outside the protected scope survive into its handlers.
+  if not c.p.tr.live or c.rereading or c.p.tries.len == 0: return
+  for b in c.p.flow.borrows:
+    let root = locRootSym(c, b.loc)
+    var i = c.p.tries.len
+    while i > 0:
+      dec i
+      if b.borrower in c.p.tries[i].locals: break
+      if root in c.p.tries[i].locals:
+        buildErr c, b.info, "borrow of " & borrowedName(c, root) &
+          " escapes its scope; it does not live long enough"
+        break
+      c.p.tries[i].raised.incl b
+      if c.p.tries[i].catchesAll: break
+
 proc analyseCall(c: var FirContext; n: var Cursor; call: var CallContext) =
   # A `{.noreturn.}` callee (e.g. `quit`, an out-of-range raiser) does not fall
   # through. Mark the path dead after it, so a sibling branch that assigns
@@ -5319,6 +5342,7 @@ proc analyseCall(c: var FirContext; n: var Cursor; call: var CallContext) =
         skip pragmas # params
         skip pragmas # return type
         isNoReturn = hasPragma(pragmas, NoreturnP)
+        if c.p.tries.len > 0 and hasPragma(pragmas, RaisesP): recordRaiseBorrows(c)
     analyseCallArgs(c, n, call, named)
   if barrier and not c.rereading: forgetShared(c, named)
   if isNoReturn:
@@ -6699,6 +6723,7 @@ proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
     let local = asLocal(vars)
     let name = local.name.symId
     c.typeCache.registerLocal(name, vars.symKind, local.typ)
+    for frame in c.p.tries.mitems: frame.locals.incl name
     markInit c, name
     c.forBinders.incl name
     binders.add name
@@ -6860,6 +6885,7 @@ proc traverseRaise(c: var FirContext; n: var Cursor; call: var CallContext) =
       inc n # bare re-raise
     else:
       traverseExpr c, n, call
+  recordRaiseBorrows(c)
   leaveToRaise(c)
 
 func addCaseFacts(c: var FirContext; selSym: SymId; ranges: Cursor) =
@@ -6977,14 +7003,22 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   scanWrites(c, n, w)
   var fin = n
   skip fin
-  while fin.substructureKind == ExceptU: skip fin
+  var catchesAll = false
+  while fin.substructureKind == ExceptU:
+    if fin.childCursor.isDotToken: catchesAll = true
+    skip fin
+  c.p.tries.add TryBorrows(locals: initHashSet[SymId](), catchesAll: catchesAll)
   if fin.substructureKind == FinU: c.p.fins.add fin
 
   traverseStmt c, n, call # try body
-  # A handler may run after any point of the body, so it starts with what was
-  # borrowed before the `try` or is borrowed where the body ended.
+  # Include intermediate states at calls that may raise and at explicit
+  # raises, even if a later assignment clears the view on normal return.
   var bodyBorrows: seq[BorrowInfo] = @[]
   for b in c.p.flow.borrows: bodyBorrows.add b
+  for b in c.p.tries[^1].raised: bodyBorrows.add b
+  # Raises from a handler bypass its siblings and pass through the fin.
+  c.p.tries[^1].catchesAll = false
+  c.p.tries[^1].raised = default(Borrows)
 
   var merged = default(FlowSnap)   # join of the fall-through of body + handlers
   var haveMerged = false
@@ -7003,6 +7037,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
         if isLocal(n.symKind):
           let local = asLocal(n)
           c.typeCache.registerLocal(local.name.symId, n.symKind, local.typ)
+          for frame in c.p.tries.mitems: frame.locals.incl local.name.symId
           boundExc = local.name.symId
         skip n
       enterAfterRaise(c, cp, baseLive, w, bodyBorrows)
@@ -7017,7 +7052,9 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
         merged = if haveMerged: joinSnap(merged, snapshot(c.p.flow)) else: snapshot(c.p.flow)
         haveMerged = true
 
+  let protected = c.p.tries.pop()
   if n.substructureKind == FinU:
+    for b in protected.raised: bodyBorrows.add b
     discard c.p.fins.pop()
     var entry = merged
     var haveEntry = haveMerged
@@ -7068,6 +7105,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   let isInline = hasPragma(n, InlineP)
   skip n # pragmas
   c.typeCache.registerLocal(name, kind, n)
+  for frame in c.p.tries.mitems: frame.locals.incl name
   let localType = n
   if destroyIsBarrier(c, kind, localType): c.p.destroysAtExit = true
   skip n # type
