@@ -36,3 +36,16 @@ proc fromParam(v: openArray[int]) =
 
 fromLocal()
 fromParam([2])
+
+proc leaveBorrow =
+  var v: openArray[int] = []
+  var saved: seq[openArray[int]] = @[]
+  proc store(x: openArray[int]) {.closure.} =
+    v = x
+    saved.add x
+  var a = @[1]
+  store(a)
+  a.add 2
+  discard v.len + saved.len
+
+leaveBorrow()

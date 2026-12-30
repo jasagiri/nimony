@@ -36,3 +36,12 @@ proc fromInput =
   assert addr(v[0]) == addr(a[0])
 
 fromInput()
+
+proc clearCaptured =
+  var a = @[2]
+  var v = toOpenArray(a)
+  proc reset() {.closure.} = v = []
+  reset()
+  assert v.len == 0
+
+clearCaptured()

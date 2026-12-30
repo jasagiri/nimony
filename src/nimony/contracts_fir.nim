@@ -798,7 +798,8 @@ proc outlivesProc(c: var FirContext; s: SymId): bool =
   ## `var`/`out` param writes through to a location the caller owns.
   if s == c.p.resultSym: return true
   let x = localInfoOf(c, s)
-  result = x.kind in {GvarY, TvarY, GletY, TletY} or
+  # A closure can also leave a view in its enclosing routine.
+  result = x.crossedProc > 0 or x.kind in {GvarY, TvarY, GletY, TletY} or
            (isParamLike(x.kind) and x.typ.typeKind in {MutT, OutT})
 
 proc callValueType(c: var FirContext; n: Cursor): Cursor =
@@ -1139,6 +1140,12 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
   for b in carried:
     let root = locRootSym(c, b.loc)
     let mode = borrowMode(c, b.loc)
+    if mode.isTracked and target != NoSymId and getLocalInfo(c.typeCache, target).crossedProc > 0:
+      # The hidden environment argument cannot tell the caller which
+      # owner the closure transferred to a captured variable.
+      buildErr c, value.info, "cannot store a borrow of " & borrowedName(c, root) &
+        " in captured variable " & borrowedName(c, target)
+      break
     if mode == IsBorrowableFromGlobal and target != NoSymId and
         isParamLike(localInfoOf(c, target).kind):
       # As with a result, the caller would get a view without knowing
