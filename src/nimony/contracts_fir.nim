@@ -5928,26 +5928,31 @@ func insideHolder(held, path: openArray[BorrowSlot]): bool =
     if slot.index >= 0 and path[i].index >= 0 and slot != path[i]: return false
   result = true
 
-proc forgetBorrowFields(c: var FirContext; n: Cursor) =
-  ## A `var` call may have copied a view to a different field of its
-  ## argument. Replacing just the original field no longer ends its borrow.
-  ## Retain the enclosing path, including any known array index.
-  var path: seq[BorrowSlot] = @[]
-  let holder = borrowHolder(c, n, path)
-  if holder == NoSymId: return
-  var affected: seq[BorrowInfo] = @[]
-  for b in c.p.flow.borrows:
-    if b.borrower == holder and insideHolder(b.slots, path): affected.add b
+proc includeViewFields(c: var FirContext; n: Cursor; depth: int;
+                       affected: openArray[BorrowInfo]) =
+  ## Any view field of n can hold these borrows. Retain the enclosing
+  ## path of each one, including any known array index.
   if affected.len == 0: return
   let paths = viewPaths(c, getType(c.typeCache, n))
   for b in affected:
-    let start = b.slots.len - path.len
+    let start = b.slots.len - depth
     for i in 0 ..< max(1, paths.len):
       var extra = b
       if paths.len > 0: extra.slots = paths[i]
       else: extra.slots.setLen 0
       for j in start ..< b.slots.len: extra.slots.add b.slots[j]
       c.p.flow.borrows.incl extra
+
+proc forgetBorrowFields(c: var FirContext; n: Cursor) =
+  ## A `var` call may have copied a view to a different field of its
+  ## argument. Replacing just the original field no longer ends its borrow.
+  var path: seq[BorrowSlot] = @[]
+  let holder = borrowHolder(c, n, path)
+  if holder == NoSymId: return
+  var affected: seq[BorrowInfo] = @[]
+  for b in c.p.flow.borrows:
+    if b.borrower == holder and insideHolder(b.slots, path): affected.add b
+  includeViewFields(c, n, path.len, affected)
 
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
