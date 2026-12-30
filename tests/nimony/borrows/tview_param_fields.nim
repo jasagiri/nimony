@@ -48,3 +48,27 @@ proc releaseNested =
   a.add 2
 
 releaseNested()
+
+type
+  Base = object of RootObj
+    a, b: openArray[int]
+  Derived = object of Base
+    pos: int
+  Wrapped = distinct Holder
+
+proc viaBase(x: var Derived) =
+  Base(x).b = Base(x).a
+
+proc viaDistinct(x: var Wrapped) =
+  Holder(x).right = Holder(x).left
+
+proc converted =
+  var a = @[1]
+  var d = Derived(a: toOpenArray(a), b: [], pos: 0)
+  var w = Wrapped(Holder(left: toOpenArray(a), right: [], pos: 0))
+  viaBase(d)
+  viaDistinct(w)
+  assert d.b[0] == 1
+  assert Holder(w).right[0] == 1
+
+converted()

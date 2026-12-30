@@ -1001,8 +1001,10 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       projectBorrows(dest, first, borrowSlot(c, value))
       # A view selected directly from an incoming holder borrows that
       # field. Other fields of a `var` parameter remain writable.
+      var base = value.childCursor
+      while base.exprKind in {BaseobjX, DconvX}: base = locInner(c, base, true)
       for i in first ..< dest.len:
-        if toUniqueId(dest[i].loc) == toUniqueId(value.childCursor):
+        if toUniqueId(dest[i].loc) == toUniqueId(base):
           dest[i].loc = value
     of OconstrX, TupconstrX, AconstrX:
       var n = value.childCursor
