@@ -5491,7 +5491,7 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
     for slot in slots: b.slots.add slot
     c.p.flow.borrows.incl b
 
-proc exchangeCallbacks(c: var FirContext; a, b: Cursor)
+proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
 proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
@@ -5655,10 +5655,11 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     firstArg = false
   var captured: seq[Cursor] = @[]
   let exchanged = mutatedArgs.len == 2 and isSystemSwap(tt)
-  if exchanged:
-    if c.p.nested or c.p.closureWrites.len > 0:
-      exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1])
-  elif c.p.nested or c.p.closureWrites.len > 0:
+  let canExchange = exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2)
+  let trackCalls = c.p.nested or c.p.closureWrites.len > 0
+  if canExchange and trackCalls:
+    exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1], exchanged)
+  if not exchanged and trackCalls:
     # The callee can invoke any callback argument before it returns.
     var effects: seq[BorrowInfo] = @[]
     var fn = callCursor
@@ -5693,7 +5694,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   for w in written:
     c.p.writes.add (w, DirectWrite)
     if not exchanged and borrowMode(c, w).isTracked: forgetBorrowFields(c, w)
-  if exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2):
+  if canExchange:
     exchangeViewBorrows(c, mutatedArgs[0], mutatedArgs[1], exchanged)
   # A sink can transfer a view into a mutable element, as in v[i] = x.
   # Track the transfer in the caller, where both lifetimes are known.
@@ -6201,7 +6202,7 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
 
-proc exchangeCallbacks(c: var FirContext; a, b: Cursor) =
+proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool) =
   # system.swap exchanges the values without invoking either one.
   # Read both paths before replacing any slot, including in the same object.
   let x = if a.exprKind == HaddrX: a.childCursor else: a
@@ -6210,6 +6211,12 @@ proc exchangeCallbacks(c: var FirContext; a, b: Cursor) =
   closureBindings(c, x, left)
   closureBindings(c, y, right)
   if left.len == 0 and right.len == 0: return
+  if not exact:
+    if not sameTrees(skipModifier(getType(c.typeCache, x)),
+                     skipModifier(getType(c.typeCache, y))): return
+    # An indirect call may leave the callbacks in place instead.
+    for path in left: addClosureWrite(right, path)
+    left = right
   var xs, ys: seq[BorrowSlot] = @[]
   let xRoot = borrowHolder(c, x, xs)
   let yRoot = borrowHolder(c, y, ys)

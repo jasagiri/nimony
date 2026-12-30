@@ -33,3 +33,17 @@ proc indirect() =
 rebind()
 escape()
 indirect()
+
+proc callbacks() =
+  type Task = proc() {.closure.}
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var first: Task = grow
+  var second: Task = proc() = discard
+  let exchange = swap[Task]
+  exchange(first, second)
+  let view = toOpenArray(data)
+  second()
+  discard view.len
+
+callbacks()
