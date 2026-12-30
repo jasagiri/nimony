@@ -4,3 +4,5 @@ tests/nimony/borrows/tview_raise_errors.nim(30, 9) Error: borrow of 'a' escapes 
 tests/nimony/borrows/tview_raise_errors.nim(51, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_raise_errors.nim(75, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_raise_errors.nim(88, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_raise_errors.nim(103, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_raise_errors.nim(104, 5) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]

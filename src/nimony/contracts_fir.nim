@@ -7624,13 +7624,14 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   if fin.substructureKind == FinU: c.p.fins.add fin
 
   traverseStmt c, n, call # try body
-  # Include intermediate states at calls that may raise and at explicit
-  # raises, even if a later assignment clears the view on normal return.
+  # A store after the last possible raise reaches only normal return.
   let bodyMayRaise = c.p.tries[^1].mayRaise
   var bodyBorrows: seq[BorrowInfo] = @[]
-  for b in c.p.flow.borrows:
-    if b.borrower notin c.p.tries[^1].locals: bodyBorrows.add b
-  for b in c.p.tries[^1].raised: bodyBorrows.add b
+  if bodyMayRaise:
+    for b in c.p.tries[^1].raised: bodyBorrows.add b
+  else:
+    for b in c.p.flow.borrows:
+      if b.borrower notin c.p.tries[^1].locals: bodyBorrows.add b
   # A catch-all consumes the raises seen so far. Raises from a handler
   # bypass its siblings and still pass through the fin.
   if catchesAll:

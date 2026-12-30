@@ -89,3 +89,19 @@ proc afterCall(flag: bool) =
   discard v.len
 
 afterCall(true)
+
+proc twoCalls(flag: bool) =
+  var a = @[1]
+  var b = @[2]
+  var v = toOpenArray(a)
+  try:
+    risk(flag)
+    v = toOpenArray(b)
+    risk(not flag)
+    v = []
+  except:
+    a.add 3
+    b.add 4
+  discard v.len
+
+twoCalls(true)

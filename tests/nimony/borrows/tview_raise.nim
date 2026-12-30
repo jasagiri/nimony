@@ -74,3 +74,18 @@ proc beforeCall(flag: bool) =
 
 beforeCall(true)
 beforeCall(false)
+
+proc onSuccess(flag: bool) =
+  var a = @[1]
+  var b = @[2]
+  var v = toOpenArray(a)
+  try:
+    risk(flag)
+    v = toOpenArray(b)
+  except:
+    b.add 3
+  if flag: assert addr(v[0]) == addr(a[0])
+  else: assert addr(v[0]) == addr(b[0])
+
+onSuccess(true)
+onSuccess(false)
