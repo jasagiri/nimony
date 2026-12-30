@@ -180,6 +180,7 @@ type
     tries: seq[TryBorrows]
     procCanRaise: bool
     noDestroy: bool                    # suppress implicit ownership hooks
+    cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
     inHook: bool                       # inside a `=destroy`/`=wasMoved`/… body:
                                        # hooks operate on raw, possibly
                                        # moved-from memory, so a `notnil` field
@@ -5158,7 +5159,21 @@ proc passedByPointer(c: var FirContext; param: Local; forced: bool): bool =
             passByConstRef(t, param.pragmas, c.bits div 8) or
             not ownsNoHeap(c, t, 0))
 
-proc preserveBorrowedOwner(c: var FirContext; value: Cursor) =
+proc cursorTarget(c: var FirContext; dest: Cursor): bool =
+  ## A cursor assignment is a non-owning bit copy, even for a type
+  ## which normally has a destructor.
+  if dest.isSymbol:
+    return dest.symId in c.p.cursorLocals
+  if dest.exprKind == DotX:
+    let obj = dest.childCursor
+    var field = obj
+    skip field
+    if field.isSymbol:
+      let decl = lookupFieldDecl(c.typeCache, getType(c.typeCache, obj), field.symId)
+      return not cursorIsNil(decl.typ) and hasPragma(decl.pragmas, CursorP)
+  result = false
+
+proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Cursor)) =
   ## The last direct read of a sequence need not be the last read of its
   ## elements. Moving it into a new owner would let that owner invalidate
   ## a live view. Make this particular copy explicit for the duplifier.
@@ -5168,6 +5183,7 @@ proc preserveBorrowedOwner(c: var FirContext; value: Cursor) =
   if not base.isSymbol: return
   for b in c.p.flow.borrows:
     if overlaps(c, value, true, b.loc, true):
+      if not cursorIsNil(dest) and cursorTarget(c, dest): return
       let local = getLocalInfo(c.typeCache, base.symId)
       if (local.kind in {LetY, VarY} or
           (isParamLike(local.kind) and local.typ.typeKind == SinkT)) and
@@ -6093,6 +6109,7 @@ proc traverseAsgn(c: var FirContext; n: var Cursor; call: var CallContext) =
   traverseExpr c, value, call
   let temps = c.p.lentTemps
   checkMovedOut c, valueStart, "moved", temps, false
+  preserveBorrowedOwner(c, valueStart, n)
   storeValue c, n, valueStart, normalizedArith(c, valueStart), valueStart, call
   n = asgnStart; skip n
 
@@ -7296,6 +7313,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   # default-value question below is not its to answer.
   let isForeignStorage = hasPragma(n, ImportcP) or hasPragma(n, ImportcppP)
   let isInline = hasPragma(n, InlineP)
+  if kind == CursorY or hasPragma(n, CursorP): c.p.cursorLocals.incl name
   skip n # pragmas
   c.typeCache.registerLocal(name, kind, n)
   for frame in c.p.tries.mitems: frame.locals.incl name
@@ -7372,7 +7390,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if not initStart.isDotToken:
     let temps = c.p.lentTemps
     checkMovedOut c, initStart, "moved", temps, false
-    if kind != CursorY and localType.typeKind notin {MutT, LentT, OutT}:
+    if name notin c.p.cursorLocals and localType.typeKind notin {MutT, LentT, OutT}:
       preserveBorrowedOwner(c, initStart)
   # `let last = x - 1` is a *fact*, and the Final IR states the bound of every
   # `for i in 0 ..< s.len` in exactly that shape: an `(inline)` temp equal to

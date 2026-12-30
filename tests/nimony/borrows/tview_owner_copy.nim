@@ -39,3 +39,28 @@ proc after =
 direct()
 field()
 after()
+
+proc assign =
+  var a = @[7]
+  var other = Box(data: @[0])
+  let view = toOpenArray(a)
+  other.data = a
+  other.data[0] = 8
+  assert view[0] == 7
+  assert other.data[0] == 8
+
+type Link = object
+  item {.cursor.}: Unique
+
+proc cursors =
+  var a = Unique(data: @[9])
+  let view = toOpenArray(a.data)
+  var link = Link(item: a)
+  var tmp {.cursor.} = a
+  tmp = a
+  link.item = a
+  assert tmp.data[0] == 9
+  assert link.item.data[0] == view[0]
+
+assign()
+cursors()
