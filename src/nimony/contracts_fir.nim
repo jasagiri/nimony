@@ -966,6 +966,13 @@ proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
       inc keep
   dest.setLen keep
 
+proc systemInstance(decl: Cursor; name: string): bool =
+  if not isRoutine(decl.symKind): return false
+  let origin = asRoutine(decl, SkipInclBody).typevars
+  if origin.typeKind != AtT or not origin.childCursor.isSymbol: return false
+  let s = origin.childCursor.symId
+  result = pool.symModule(s) == SystemModuleSuffix and pool.symBasename(s) == name
+
 proc isSystemSwap(typ: Cursor): bool =
   if typ.typeKind != FuncT: return false
   let origin = asRoutine(typ).typevars
@@ -5420,6 +5427,8 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor)
 proc recordRaiseBorrows(c: var FirContext)
 proc storeThroughElements(c: var FirContext; view, value: Cursor;
                           carried: openArray[BorrowInfo])
+proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[BorrowSlot];
+                       carried: openArray[BorrowInfo]): bool
 
 proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
   for old in dest:
@@ -5801,7 +5810,13 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       let typ = skipModifier(getType(c.typeCache, view))
       if isArrayView(typ, mutableOnly = true, viewElementsOnly = true) or isSeqOfViews(typ):
         for value in viewSinks:
-          storeThroughElements(c, view, value, borrowsCarriedBy(c, value))
+          let carried = borrowsCarriedBy(c, value)
+          if systemInstance(tt, "[]="):
+            var key = args
+            skip key
+            var slots: seq[BorrowSlot] = @[]
+            if storeArrayElement(c, view, key, slots, carried): continue
+          storeThroughElements(c, view, value, carried)
   if c.p.tries.len > 0 and hasPragma(fnPragmas, RaisesP): recordRaiseBorrows(c)
   while fnType.hasMore: skip fnType
   fnType = paramsStart; skip fnType
@@ -6441,6 +6456,67 @@ proc ownsViewStorage(typ: Cursor): bool =
   ## A holder or a seq can own the field or element written through a
   ## var result. A view descriptor only points to that storage.
   (isViewType(typ) and not varIsTheView(typ)) or isSeqOfViews(typ)
+
+proc fixedArrayElement(c: var FirContext; view, key: Cursor;
+                       storage: var Cursor; offset: var int64): bool =
+  ## A full view of a fixed array has the same zero-based offsets as its
+  ## constructor. Only follow immutable descriptors and the system converter.
+  var a = view
+  while a.isSymbol:
+    let local = getLocalInfo(c.typeCache, a.symId)
+    if local.kind != LetY or cursorIsNil(local.val): break
+    a = local.val
+  if a.exprKind in CallKinds:
+    var arg = a.childCursor
+    if not systemInstance(getType(c.typeCache, arg), "toMutOpenArray"): return false
+    skip arg
+    a = arg
+    skip arg
+    if arg.hasMore: return false
+    if a.exprKind == HaddrX: a = a.childCursor
+  var typ = default(Cursor)
+  if not typeBody(c, skipModifier(getType(c.typeCache, a)), typ) or typ.typeKind != ArrayT:
+    return false
+  var err = false
+  let count = asSigned(getArrayLen(typ), err)
+  if err or count <= 0: return false
+  var index = key
+  let backwards = index.exprKind == DconvX and index.childCursor.isSymbol and
+    pool.symString(index.childCursor.symId) == "BackwardsIndex.0." & SystemModuleSuffix
+  if backwards: index = locInner(c, index, true)
+  if index.kind notin {IntLit, UIntLit}: return false
+  var value = zero()
+  if not arrayBound(c, index, value): return false
+  let i = asSigned(value, err)
+  if err: return false
+  if backwards:
+    if i <= 0 or i > count: return false
+    offset = count - i
+  else:
+    if i < 0 or i >= count: return false
+    offset = i
+  storage = a
+  result = true
+
+proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[BorrowSlot];
+                       carried: openArray[BorrowInfo]): bool =
+  var storage = default(Cursor)
+  var offset = 0'i64
+  if not fixedArrayElement(c, view, key, storage, offset): return false
+  slots.add BorrowSlot(index: offset)
+  let holder = borrowHolder(c, storage, slots)
+  if holder == NoSymId or outlivesProc(c, holder): return false
+  for b in carried:
+    if locRootSym(c, b.loc) == holder: return false
+  c.p.flow.borrows.endBorrowsOf(holder, slots)
+  for b in carried:
+    if borrowMode(c, b.loc).isTracked:
+      var extra = b
+      extra.borrower = holder
+      for slot in slots: extra.slots.add slot
+      includeStoredBorrow(c, extra)
+  c.p.writes.add (storage, ElementStore)
+  result = true
 
 proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[BorrowInfo]) =
   ## A var result does not tell us which field it designates. Add the
@@ -7995,12 +8071,12 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   let isInline = hasPragma(n, InlineP)
   if kind == CursorY or hasPragma(n, CursorP): c.p.cursorLocals.incl name
   skip n # pragmas
-  c.typeCache.registerLocal(name, kind, n)
-  for frame in c.p.tries.mitems: frame.locals.incl name
   let localType = n
-  if destroyIsBarrier(c, kind, localType): c.p.destroysAtExit = true
   skip n # type
   let initStart = n
+  c.typeCache.registerLocal(name, kind, localType, if kind == LetY: initStart else: default(Cursor))
+  for frame in c.p.tries.mitems: frame.locals.incl name
+  if destroyIsBarrier(c, kind, localType): c.p.destroysAtExit = true
   if not n.isDotToken or skipInitCheck:
     markInit(c, name)
   elif kind in {GvarY, GletY, TvarY, TletY} and not isForeignStorage:

@@ -1,0 +1,28 @@
+import std/assertions
+
+type Window = object
+  data: openArray[int]
+
+proc last() =
+  var a = @[1]
+  var items: array[4..6, Window] = [Window(data: []), Window(data: []), Window(data: [])]
+  items[^1] = Window(data: toOpenArray(a))
+  let first = items[4]
+  assert items[6].data[0] == 1
+  items[6].data = []
+  a.add 2
+  assert first.data.len == 0
+
+proc alias() =
+  var a = @[1]
+  var items = [Window(data: []), Window(data: [])]
+  block:
+    let s = toMutOpenArray(items)
+    let v = s
+    v[1] = Window(data: toOpenArray(a))
+    v[1] = Window(data: [])
+  a.add 2
+  assert items[1].data.len == 0
+
+last()
+alias()

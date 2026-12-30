@@ -1,0 +1,23 @@
+type Window = object
+  data: openArray[int]
+
+proc sibling() =
+  var a = @[1]
+  var items = [Window(data: []), Window(data: [])]
+  items[^1] = Window(data: toOpenArray(a))
+  items[0].data = []
+  a.add 2
+  discard items
+
+proc overwrite() =
+  var a = @[1]
+  var items = [Window(data: []), Window(data: [])]
+  block:
+    let v = toMutOpenArray(items)
+    v[0] = Window(data: toOpenArray(a))
+    v[1] = Window(data: [])
+  a.add 2
+  discard items
+
+sibling()
+overwrite()
