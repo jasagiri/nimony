@@ -179,6 +179,7 @@ type
                                        # per-exit state accumulation (journaled).
     tries: seq[TryBorrows]
     procCanRaise: bool
+    noDestroy: bool                    # suppress implicit ownership hooks
     inHook: bool                       # inside a `=destroy`/`=wasMoved`/… body:
                                        # hooks operate on raw, possibly
                                        # moved-from memory, so a `notnil` field
@@ -247,6 +248,7 @@ type
     obligationOpen: bool               # a range obligation is being judged;
                                        # cleared when it is not discharged
     root: Cursor                       # the lowered module, for token positions
+    dupReads: HashSet[int]             # reads that must leave borrowed storage in place
     dischargedIndexes: HashSet[int]    # positions of proven `(arrat …)` nodes
     provenCalls: HashSet[int]          # positions of callees whose `.requires`
                                        # was proven
@@ -5156,6 +5158,23 @@ proc passedByPointer(c: var FirContext; param: Local; forced: bool): bool =
             passByConstRef(t, param.pragmas, c.bits div 8) or
             not ownsNoHeap(c, t, 0))
 
+proc preserveBorrowedOwner(c: var FirContext; value: Cursor) =
+  ## The last direct read of a sequence need not be the last read of its
+  ## elements. Moving it into a new owner would let that owner invalidate
+  ## a live view. Make this particular copy explicit for the duplifier.
+  if c.p.noDestroy: return
+  var base = value
+  while base.exprKind in {DotX, TupatX, ArratX}: base = base.childCursor
+  if not base.isSymbol: return
+  for b in c.p.flow.borrows:
+    if overlaps(c, value, true, b.loc, true):
+      let local = getLocalInfo(c.typeCache, base.symId)
+      if (local.kind in {LetY, VarY} or
+          (isParamLike(local.kind) and local.typ.typeKind == SinkT)) and
+          not isTrivial(c.lifter[], skipModifier(getType(c.typeCache, value))):
+        c.dupReads.incl cursorToPosition(c.root, value)
+      break
+
 proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
                    temps: seq[SymId]; held: bool) =
   ## Storing `value` or passing it to a `sink` parameter may move the locations
@@ -7353,6 +7372,8 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if not initStart.isDotToken:
     let temps = c.p.lentTemps
     checkMovedOut c, initStart, "moved", temps, false
+    if kind != CursorY and localType.typeKind notin {MutT, LentT, OutT}:
+      preserveBorrowedOwner(c, initStart)
   # `let last = x - 1` is a *fact*, and the Final IR states the bound of every
   # `for i in 0 ..< s.len` in exactly that shape: an `(inline)` temp equal to
   # `s.len`, and only as long as the facts say so — a loop body that shrinks `s`
@@ -7461,6 +7482,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   # cannot inherit a statement from whatever came before it.
   var p = ProcCon(flow: initFlowState(), tr: initFlowTracker(),
                   tempStart: initTable[SymId, int](),
+                  noDestroy: nested and c.p.noDestroy,
                   currentProcStart: decl, stmtContext: decl.info,
                   ownOlds: initTable[string, VarId]())
   # Seed with the enclosing init-set only for genuinely nested procs (closures),
@@ -7490,6 +7512,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   for i in 0 ..< BodyPos:
     if i == ProcPragmasPos:
       c.p.procCanRaise = hasPragma(n, RaisesP)
+      c.p.noDestroy = c.p.noDestroy or hasPragma(n, NodestroyP)
       isExternProc = hasPragma(n, ImportcP) or hasPragma(n, ImportcppP) or
                      hasPragma(n, ImportjsP)
       isAsm = hasPragma(n, AssemblerP)
@@ -7804,6 +7827,7 @@ type
   Verdicts = object
     ## What the analysis decided, keyed by token position in the lowered module.
     base: Cursor
+    dupReads: HashSet[int]
     dischargedIndexes: HashSet[int]
     provenCalls: HashSet[int]
 
@@ -7849,6 +7873,8 @@ proc copyArrat(dest: var TokenBuf; n: var Cursor; v: Verdicts;
 
 proc copyWithVerdicts(dest: var TokenBuf; n: var Cursor; v: Verdicts;
                       ren: Table[SymId, SymId]) =
+  let dup = v.dupReads.len > 0 and cursorToPosition(v.base, n) in v.dupReads
+  if dup: dest.addParLe DupX, n.info
   case n.kind
   of Symbol:
     var sym = n.symId
@@ -7889,6 +7915,7 @@ proc copyWithVerdicts(dest: var TokenBuf; n: var Cursor; v: Verdicts;
           copyWithVerdicts dest, n, v, ren
   else:
     dest.takeTree n
+  if dup: dest.addParRi()
 
 proc emitRequiresBody(dest: var TokenBuf; decl: Cursor; v: Verdicts) =
   ## The routine as written, named `bodyOfRequires` and with its `.requires`
@@ -8001,13 +8028,13 @@ proc applyVerdictsTopLevel(dest: var TokenBuf; n: var Cursor; v: Verdicts;
     var noRen = initTable[SymId, SymId]()
     copyWithVerdicts dest, n, v, noRen
 
-proc applyVerdicts(buf: var TokenBuf; dischargedIndexes, provenCalls: HashSet[int];
+proc applyVerdicts(buf: var TokenBuf; dischargedIndexes, provenCalls, dupReads: HashSet[int];
                    splits: HashSet[SymId]) =
   var res = createTokenBuf(buf.len)
   block:
     var n = beginRead(buf)
     let v = Verdicts(base: n, dischargedIndexes: dischargedIndexes,
-                     provenCalls: provenCalls)
+                     provenCalls: provenCalls, dupReads: dupReads)
     while n.hasMore:
       applyVerdictsTopLevel res, n, v, splits
     endRead(n)
@@ -8075,8 +8102,9 @@ proc analyzeFinalIr*(finalBuf: var TokenBuf; moduleSuffix: string; features: set
   c.typeCache.closeScope()
   # Only this module's routines are split here; imported ones were split by
   # their own module.
-  if c.dischargedIndexes.len > 0 or c.provenCalls.len > 0 or ownSplits.len > 0:
-    applyVerdicts(finalBuf, c.dischargedIndexes, c.provenCalls, ownSplits)
+  if c.dischargedIndexes.len > 0 or c.provenCalls.len > 0 or
+      c.dupReads.len > 0 or ownSplits.len > 0:
+    applyVerdicts(finalBuf, c.dischargedIndexes, c.provenCalls, c.dupReads, ownSplits)
   result = ensureMove c.errors
 
 proc analyzeContractsFinalIr*(input: var TokenBuf; moduleSuffix: string; features: set[Feature]; bits: int; verbose = false): TokenBuf =
