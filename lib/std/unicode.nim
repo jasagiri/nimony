@@ -1542,9 +1542,8 @@ iterator split*(s: string, seps: openArray[Rune] = unicodeSpaces,
   splitCommon(toOa(s), seps, maxsplit)
 
 iterator splitWhitespace*(s: string): string =
-  ## Splits a unicode string at whitespace runes.
-  splitCommon(s.toOa(), unicodeSpaces, -1)
-
+  ## Splits a unicode string at whitespace runes. No empty strings are yielded.
+  for w in splitWhitespace(s.toOa()): yield w
 
 func splitWhitespace*(s: string): seq[string] {.noSideEffect, inline.}=
   ## The same as the `splitWhitespace <#splitWhitespace.i,string>`_

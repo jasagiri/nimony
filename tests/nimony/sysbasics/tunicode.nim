@@ -191,6 +191,12 @@ block: # split keeps a truncated sequence at the end, as in Nim 2
   for w in splitWhitespace("a \xE2"): words.add w
   assert words == @["a", "\xE2"]
 
+block splitWhitespaceTests:
+  var words: seq[string] = @[]
+  for w in splitWhitespace(" a \u3000b "): words.add w
+  assert words == @["a", "b"]
+  assert splitWhitespace(" a \u3000b ") == words
+
 block stripTests:
   assert(strip("") == "")
   assert(strip(" ") == "")
