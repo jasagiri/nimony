@@ -188,6 +188,10 @@ func delAt(x: var Borrows; i: int) =
   if x.journaling: x.journal.add BorrowJEntry(added: false, b: x.s[i])
   x.s.del i    # order is irrelevant, so swap-delete is fine
 
+func excl*(x: var Borrows; b: BorrowInfo) =
+  let i = x.s.find(b)
+  if i >= 0: x.delAt i
+
 func overwritten(held, written: openArray[BorrowSlot]): bool =
   ## Paths run from the innermost slot out. Writing `x.a` replaces `x.a.b`
   ## but neither `x.c` nor a borrow whose field within `x` is unknown.

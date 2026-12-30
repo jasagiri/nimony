@@ -103,3 +103,16 @@ proc changed =
   discard v.len
 
 changed()
+
+proc afterBlock =
+  var a = @[1]
+  var g: Task = noop
+  block:
+    var f: Task = noop
+    g = proc() {.closure.} = f()
+    f = proc() {.closure.} = a.add 2
+  let v = toOpenArray(a)
+  g()
+  discard v.len
+
+afterBlock()

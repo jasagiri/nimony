@@ -77,3 +77,16 @@ proc changed =
   assert v.len == 1
 
 changed()
+
+proc saved =
+  var a = @[1]
+  var g: proc() {.closure.} = noop
+  block:
+    var f = proc() {.closure.} = a.add 2
+    g = proc() {.closure.} = f()
+    f = noop
+  let v = toOpenArray(a)
+  g()
+  assert v.len == 1
+
+saved()

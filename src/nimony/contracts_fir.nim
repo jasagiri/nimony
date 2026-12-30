@@ -5422,6 +5422,26 @@ proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
     if b.onCall != NoCallEffect and b.borrower == fn.symId:
       addClosureWrite(dest, b)
 
+proc saveCapturedCalls(active: Borrows; b: BorrowInfo; dying: openArray[SymId];
+                          dest: var seq[BorrowInfo]) =
+  ## A closure can retain a mutable callback after the callback variable
+  ## leaves scope. Before its binding disappears, follow it to the writes
+  ## and to any callbacks whose variables are still in scope.
+  var queue = @[b.loc.symId]
+  var i = 0
+  while i < queue.len:
+    let fn = queue[i]
+    inc i
+    for other in active:
+      if other.onCall == NoCallEffect or other.borrower != fn: continue
+      if other.onCall == CallsOnCall and other.loc.symId in dying:
+        if other.loc.symId notin queue: queue.add other.loc.symId
+      else:
+        var saved = other
+        saved.borrower = b.borrower
+        saved.slots = b.slots
+        dest.add saved
+
 proc bindClosure(c: var FirContext; name: SymId; value: Cursor; fixed: bool) =
   if not c.p.nested and c.p.closureWrites.len == 0: return
   var paths: seq[BorrowInfo] = @[]
@@ -8203,10 +8223,16 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
         let s = extractSymId(m)
         if s != NoSymId: dying.add s
         skip m
-      var escaping: seq[BorrowInfo] = @[]
-      for b in c.p.flow.borrows.held:
-        if b.borrower notin dying and locRootSym(c, b.loc) in dying:
+      var escaping, closed, saved: seq[BorrowInfo] = @[]
+      for b in c.p.flow.borrows:
+        if b.borrower in dying: continue
+        if b.onCall == CallsOnCall and b.loc.symId in dying:
+          saveCapturedCalls(c.p.flow.borrows, b, dying, saved)
+          closed.add b
+        elif b.onCall == NoCallEffect and locRootSym(c, b.loc) in dying:
           escaping.add b
+      for b in closed: c.p.flow.borrows.excl b
+      for b in saved: c.p.flow.borrows.incl b
       for b in escaping:
         buildErr c, b.info, "borrow of " & borrowedName(c, locRootSym(c, b.loc)) &
           " escapes its scope; it does not live long enough"
