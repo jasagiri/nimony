@@ -168,3 +168,16 @@ proc removeFast() =
   discard view.len
 
 removeFast()
+
+proc dynamic(i: int) =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop, nop]
+  let u = toMutOpenArray(tasks)
+  let view = toOpenArray(data)
+  u[1] = grow
+  u[i]()
+  discard view.len
+
+dynamic(1)

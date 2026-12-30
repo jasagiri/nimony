@@ -5502,6 +5502,21 @@ proc seqCallbackSlot(c: var FirContext; key: Cursor): BorrowSlot =
     let pos = asSigned(index, err)
     if not err and pos >= 0: result.index = pos
 
+proc callbacksInStorage(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]): bool =
+  ## A view can outlive an element overwrite. An unknown index can read
+  ## any current element of any of its possible backing containers.
+  result = false
+  if not isArrayView(skipModifier(getType(c.typeCache, view))): return false
+  for b in borrowsCarriedBy(c, view):
+    if not borrowMode(c, b.loc).isTracked: continue
+    let source = nextSelector(c, b.loc, true)
+    if not source.isSymbol and not isSelector(source): continue
+    let typ = skipModifier(getType(c.typeCache, source))
+    var body = default(Cursor)
+    if isSeqContainer(typ) or (typeBody(c, typ, body) and body.typeKind == ArrayT):
+      closureBindings(c, source, dest)
+      result = true
+
 proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo]) =
   ## A routine that forwards a callback can be called long before the
   ## resulting value is invoked. Snapshot the arguments at the first call.
@@ -5532,7 +5547,7 @@ proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo
         # A backwards index with an unknown length must not be interpreted
         # as an index from the beginning.
         offset = -1
-        closureBindings(c, arg, dest)
+        if not callbacksInStorage(c, arg, dest): closureBindings(c, arg, dest)
       if first < dest.len:
         projectBorrows(dest, first, BorrowSlot(index: offset))
       return
