@@ -76,3 +76,14 @@ proc viewSlots =
 
 copyRow()
 viewSlots()
+
+proc repeatMutableBorrow =
+  var a = @[1]
+  var b = @[2]
+  let empty: seq[MutOpenArray[int]] = @[]
+  var x = @[@[toMutOpenArray(a)], empty]
+  # A later iteration takes b by var while x still holds a view of b.
+  for row in x.mitems: row.add toMutOpenArray(b)
+  discard x.len
+
+repeatMutableBorrow()

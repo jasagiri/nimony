@@ -46,3 +46,18 @@ proc copyRow =
   assert addr(saved[0][0]) == addr(a[0])
 
 copyRow()
+
+proc shareDescriptor =
+  var a = @[1]
+  var b = @[2]
+  let empty: seq[MutOpenArray[int]] = @[]
+  var x = @[@[toMutOpenArray(a)], empty]
+  block:
+    let v = toMutOpenArray(b)
+    for row in x.mitems: row.add v
+  assert addr(x[0][1][0]) == addr(b[0])
+  assert addr(x[1][0][0]) == addr(b[0])
+  x = @[]
+  b.add 3
+
+shareDescriptor()
