@@ -5616,23 +5616,34 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   # would hand the caller a view into reallocated storage. Globals and `var`
   # parameters stay out: a global is shared storage this analysis does not
   # follow, and a `var openArray` parameter cannot be replaced at all.
-  if destSymId != NoSymId and
-     (destSymId == c.p.resultSym or not outlivesProc(c, destSymId)) and
-     canCarryBorrow(c, valueStart):
+  var holder = destSymId
+  var slots: seq[BorrowSlot] = @[]
+  if holder == NoSymId and n.exprKind in {DotX, TupatX} and canCarryBorrow(c, valueStart):
+    # Only a by-value path into a local is a store to that local. Stop at
+    # indirections, e.g. assigning to `p[].view` does not rebind `p`.
+    var base = n
+    while base.exprKind in {DotX, TupatX}:
+      slots.add borrowSlot(base)
+      base = base.childCursor
+    if base.isSymbol: holder = base.symId
+  if holder != NoSymId and
+     (holder == c.p.resultSym or not outlivesProc(c, holder)) and
+     (slots.len > 0 or canCarryBorrow(c, valueStart)):
     # What the value carries is asked *before* the destination's own borrow
     # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
     # what it borrowed instead of ending up borrowing from itself.
     let carried = borrowsCarriedBy(c, valueStart)
     var fromItself = false
     for b in carried:
-      if locRootSym(c, b.loc) == destSymId: fromItself = true
+      if overlaps(c, n, true, b.loc, true): fromItself = true
     if not fromItself:
-      call.borrower = destSymId
-      endBorrow(c, destSymId)
+      call.borrower = holder
+      c.p.flow.borrows.endBorrowsOf(holder, slots)
       for b in carried:
         if borrowMode(c, b.loc).isTracked:
           var b = b
-          b.borrower = destSymId
+          b.borrower = holder
+          for slot in slots: b.slots.add slot
           c.p.flow.borrows.incl b
   if destSymId != NoSymId:
     let symId = destSymId

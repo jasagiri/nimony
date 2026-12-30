@@ -175,11 +175,21 @@ func delAt(x: var Borrows; i: int) =
   if x.journaling: x.journal.add BorrowJEntry(added: false, b: x.s[i])
   x.s.del i    # order is irrelevant, so swap-delete is fine
 
-func endBorrowsOf*(x: var Borrows; borrower: SymId) =
-  ## The borrows held by `borrower` end: it died or was rebound.
+func overwritten(held, written: openArray[BorrowSlot]): bool =
+  ## Paths run from the innermost slot out. Writing `x.a` replaces `x.a.b`
+  ## but neither `x.c` nor a borrow whose field within `x` is unknown.
+  let start = held.len - written.len
+  if start < 0: return false
+  for i in 0 ..< written.len:
+    if held[start + i] != written[i]: return false
+  result = true
+
+func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = []) =
+  ## The holder died or was rebound, possibly just one of its fields.
   var i = 0
   while i < x.s.len:
-    if x.s[i].borrower == borrower: x.delAt i
+    if x.s[i].borrower == borrower and overwritten(x.s[i].slots, slots):
+      x.delAt i
     else: inc i
 
 func checkpoint*(x: Borrows): int {.inline.} = x.journal.len
