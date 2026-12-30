@@ -480,6 +480,9 @@ proc followsInto(c: var FirContext; n: Cursor; follow: bool): bool =
   let s = n.symId
   if s notin c.p.inlineVars: return false
   let init = c.p.inlineVars.getOrQuit(s)
+  # The literal bound for a by-reference argument owns its storage just
+  # like a fresh call result. Its address dies at the temp's kill.
+  if init.isStringLit or init.exprKind in {AconstrX, TupconstrX, OconstrX}: return false
   result = not isFreshCall(c, init) and
     (follow or getType(c.typeCache, n).typeKind in {MutT, OutT, LentT} or
      establishesBorrow(c, init))
