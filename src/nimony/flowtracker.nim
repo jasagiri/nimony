@@ -316,8 +316,11 @@ func passFinally*(edge: var seq[BorrowInfo]; fs: FlowState; written: openArray[S
 func passFinally*(edge: var FlowSnap; fs: FlowState; written: openArray[SymId]) =
   passFinally(edge.borrows, fs, written)
 
+func restoreBorrows*(fs: var FlowState; bs: seq[BorrowInfo]) =
+  setBorrowsTo(fs.borrows, fs.borrows.checkpoint, bs)
+
 func restoreBorrows*(fs: var FlowState; snap: FlowSnap) =
-  setBorrowsTo(fs.borrows, fs.borrows.checkpoint, snap.borrows)
+  fs.restoreBorrows snap.borrows
 
 func inclInits*(fs: var FlowState; snap: FlowSnap) =
   ## Add `snap`'s inits to `fs` (journaled).

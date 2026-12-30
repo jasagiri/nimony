@@ -3,3 +3,4 @@ tests/nimony/borrows/tview_raise_errors.nim(23, 3) Error: 'a' is borrowed and ca
 tests/nimony/borrows/tview_raise_errors.nim(30, 9) Error: borrow of 'a' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_raise_errors.nim(51, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_raise_errors.nim(75, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_raise_errors.nim(88, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

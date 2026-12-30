@@ -58,3 +58,19 @@ proc reset(flag: bool) =
 
 reset(true)
 reset(false)
+
+proc beforeCall(flag: bool) =
+  var a = @[1]
+  var b = @[2]
+  var v = toOpenArray(a)
+  try:
+    v = toOpenArray(b)
+    risk(flag)
+  except:
+    a.add 3
+  finally:
+    a.add 4
+  assert addr(v[0]) == addr(b[0])
+
+beforeCall(true)
+beforeCall(false)

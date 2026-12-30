@@ -76,3 +76,16 @@ proc copiedBeforeRaise(flag: bool) =
     discard p[0].right.len
 
 copiedBeforeRaise(true)
+
+proc afterCall(flag: bool) =
+  var a = @[1]
+  var b = @[2]
+  var v = toOpenArray(a)
+  try:
+    risk(flag)
+    v = toOpenArray(b)
+  except:
+    a.add 2
+  discard v.len
+
+afterCall(true)

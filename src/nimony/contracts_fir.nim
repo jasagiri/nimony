@@ -7565,7 +7565,7 @@ proc traverseCase(c: var FirContext; n: var Cursor) =
     c.p.flow.rollbackTo cp
 
 proc enterAfterRaise(c: var FirContext; cp: FlowCp; live: bool; w: LoopWrites;
-                     borrows: seq[BorrowInfo]) =
+                     borrows: seq[BorrowInfo]; knownEdges = true) =
   ## The state a raise in a `try` hands its `except` or `fin`. A raise can
   ## leave at any point of the code before the handler, at a call to a
   ## `.raises` routine as much as at a `raise`, and no edge of the Final IR
@@ -7575,7 +7575,14 @@ proc enterAfterRaise(c: var FirContext; cp: FlowCp; live: bool; w: LoopWrites;
   c.p.flow.rollbackTo cp
   c.p.tr.live = live
   forgetWrites(c, w)
-  c.p.flow.inclBorrows borrows
+  if knownEdges:
+    # The incoming edges already include everything that survived.
+    # Adding the pre-try set would revive overwritten holders.
+    c.p.flow.restoreBorrows borrows
+  else:
+    # A handler without any recorded raise retains the conservative
+    # pre-try state as well (tborrow_branch_errors).
+    c.p.flow.inclBorrows borrows
 
 proc writtenHolders(c: var FirContext; n: Cursor; dest: var seq[SymId]) =
   if n.exprKind == TupconstrX:
@@ -7619,6 +7626,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   traverseStmt c, n, call # try body
   # Include intermediate states at calls that may raise and at explicit
   # raises, even if a later assignment clears the view on normal return.
+  let bodyMayRaise = c.p.tries[^1].mayRaise
   var bodyBorrows: seq[BorrowInfo] = @[]
   for b in c.p.flow.borrows:
     if b.borrower notin c.p.tries[^1].locals: bodyBorrows.add b
@@ -7649,7 +7657,7 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
           for frame in c.p.tries.mitems: frame.locals.incl local.name.symId
           boundExc = local.name.symId
         skip n
-      enterAfterRaise(c, cp, baseLive, w, bodyBorrows)
+      enterAfterRaise(c, cp, baseLive, w, bodyBorrows, bodyMayRaise)
       # The bound exception value is initialized *in the handler* — mark it after
       # resetting to the pre-try state, which would otherwise discard the init.
       if boundExc != NoSymId:
