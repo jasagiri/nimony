@@ -157,3 +157,15 @@ proc selectTask() =
   assert view.len == 1
 
 selectTask()
+
+proc removeFast() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[grow, nop, nop]
+  let view = toOpenArray(data)
+  tasks.del(0)
+  tasks[0]()
+  assert view.len == 1
+
+removeFast()

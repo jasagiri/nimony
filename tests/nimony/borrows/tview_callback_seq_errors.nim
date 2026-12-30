@@ -156,3 +156,15 @@ proc selectTask() =
   discard view.len
 
 selectTask()
+
+proc removeFast() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop, nop, grow]
+  let view = toOpenArray(data)
+  tasks.del(0)
+  tasks[0]()
+  discard view.len
+
+removeFast()

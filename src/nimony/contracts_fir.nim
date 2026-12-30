@@ -6521,9 +6521,10 @@ proc initialSeqLength(c: var FirContext; x: Cursor): int64 =
       return -1
   result = c.p.initialSeqLengths.getOrQuit(x.symId)
 
-proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool) =
-  ## delete moves the following elements down one slot. Shrinking keeps
-  ## the prefix in place. Preserve unknown slots unless the result is empty.
+proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool;
+                        last = -1'i64) =
+  ## delete shifts the suffix. del moves just the last element into the hole.
+  ## Shrinking keeps the prefix. Preserve unknown slots unless the result is empty.
   var keep = 0
   for i in 0 ..< paths.len:
     var b = paths[i]
@@ -6534,6 +6535,8 @@ proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool) 
         if not truncate: b.slots[^1].index = -1
       elif index == pos or (truncate and index > pos):
         continue
+      elif last >= 0:
+        if index == last: b.slots[^1].index = pos
       elif not truncate and index > pos:
         dec b.slots[^1].index
     paths[keep] = b
@@ -6624,11 +6627,17 @@ proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArr
         removeSeqCallbacks(paths, last, true)
         bindClosure(c, holder, paths, slots)
       return true
-    if op in ["shrink", "setLen", "delete"] and mutated.len == 1:
+    if op in ["shrink", "setLen", "delete", "del"] and mutated.len == 1:
       var key = args
       skip key
       if key.hasMore:
-        removeSeqCallbacks(paths, seqCallbackSlot(c, key).index, op != "delete")
+        var pos = seqCallbackSlot(c, key).index
+        var last = -1'i64
+        if op == "del":
+          let count = initialSeqLength(c, x)
+          if count > 0: last = count - 1
+          else: pos = -1
+        removeSeqCallbacks(paths, pos, op in ["shrink", "setLen"], last)
         bindClosure(c, holder, paths, slots)
         return true
     for i in 0 ..< paths.len:
