@@ -5954,6 +5954,38 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor) =
     if b.borrower == holder and insideHolder(b.slots, path): affected.add b
   includeViewFields(c, n, path.len, affected)
 
+proc varResultArgument(c: var FirContext; dest: Cursor): Cursor =
+  ## In pick(pick(x[i])).field, the first argument of the innermost
+  ## var result is the smallest location known to contain the store.
+  result = default(Cursor)
+  var r = dest
+  while not cursorIsNil(r):
+    if r.exprKind in CallKinds:
+      if getType(c.typeCache, r).typeKind != MutT: break
+      r = locInner(c, r, false)
+      if cursorIsNil(r) or not r.hasMore: break
+      if r.exprKind == HaddrX: r = r.childCursor
+      result = r
+    elif r.isSymbol or r.exprKind in {DotX, TupatX, ArratX, HderefX, BaseobjX, DconvX}:
+      r = locInner(c, r, false)
+    else:
+      break
+
+proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[BorrowInfo]) =
+  ## A var result does not tell us which field it designates. Add the
+  ## new possible borrows to the caller's storage and retain the old ones.
+  var path: seq[BorrowSlot] = @[]
+  let holder = borrowHolder(c, arg, path)
+  if holder == NoSymId or (holder != c.p.resultSym and outlivesProc(c, holder)): return
+  var affected: seq[BorrowInfo] = @[]
+  for b in carried:
+    if borrowMode(c, b.loc).isTracked:
+      var extra = b
+      extra.borrower = holder
+      extra.slots = path
+      affected.add extra
+  includeViewFields(c, arg, path.len, affected)
+
 proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
                   call: var CallContext) =
   if n.exprKind == TupconstrX:
@@ -5974,6 +6006,13 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
   if root != NoSymId and outlivesProc(c, root):
     checkBorrowOutlivesProc(c, value, carried, root, throughPointer(c, n, {PtrT}))
     if root == c.p.resultSym: checkResultBorrow(c, value, carried)
+
+  let arg = varResultArgument(c, n)
+  if not cursorIsNil(arg):
+    let typ = skipModifier(getType(c.typeCache, arg))
+    if isViewType(typ) and not varIsTheView(typ):
+      storeThroughVarResult(c, arg, carried)
+      return
 
   # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
   # `let outer = toOpenArray(a)` form does in `traverseLocal`. `result` is
