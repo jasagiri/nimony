@@ -194,3 +194,15 @@ proc withinSlice(i: int) =
   discard view.len
 
 withinSlice(0)
+
+proc afterInit() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop, nop]
+  let view = toOpenArray(data)
+  tasks.add grow
+  if tasks.len > 0: tasks[0]()
+  discard view.len
+
+afterInit()

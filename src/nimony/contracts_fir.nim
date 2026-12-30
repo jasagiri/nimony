@@ -6619,6 +6619,15 @@ proc bindCallbackElement(c: var FirContext; view, key: Cursor;
       let holder = borrowHolder(c, item, slots)
       if holder != NoSymId: bindClosure(c, holder, paths, slots, false)
 
+proc nonemptySequence(c: var FirContext; x: Cursor): bool =
+  ## A length check on the way here can exclude an empty initializer.
+  result = false
+  if not x.isSymbol: return false
+  for i in 0 ..< c.derivedRoots.len:
+    if isViewLen(c, i, x.symId):
+      let v = VarId(FirstDerivedVarId - i)
+      if implies(c.facts, query(VarId(0), v, createXint(-1'i64))): return true
+
 proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArray[Cursor]): bool =
   ## Constructing or indexing a sequence preserves the callbacks without
   ## executing them. Other mutations can change the positions of elements.
@@ -6652,9 +6661,17 @@ proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArr
       if op == "[]=":
         bindCallbackElement(c, x, key, [], paths)
       elif paths.len > 0:
-        var slots = @[BorrowSlot(index: initialSeqLength(c, x))]
+        let count = initialSeqLength(c, x)
+        var slots = @[BorrowSlot(index: count)]
         let holder = borrowHolder(c, x, slots)
-        if holder != NoSymId: bindClosure(c, holder, paths, slots)
+        if holder != NoSymId:
+          bindClosure(c, holder, paths, slots)
+          # A failed allocation can make @[...] empty. A subsequent
+          # successful add then writes slot zero, keeping the old candidate
+          # for the path where the initializer succeeded.
+          if count > 0 and not nonemptySequence(c, x):
+            slots[0] = BorrowSlot(index: 0)
+            bindClosure(c, holder, paths, slots, false)
       return true
   for arg in mutated:
     let x = if arg.exprKind == HaddrX: arg.childCursor else: arg

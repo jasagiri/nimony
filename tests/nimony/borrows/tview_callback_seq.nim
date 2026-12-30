@@ -55,6 +55,7 @@ proc append() =
   proc grow() {.closure.} = data.add 2
   let nop: Task = idle
   var tasks = @[nop]
+  if tasks.len == 0: return
   let view = toOpenArray(data)
   tasks.add grow
   tasks[0]()
@@ -195,3 +196,15 @@ proc withinSlice(i: int) =
   assert view.len == 1
 
 withinSlice(0)
+
+proc afterInit() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  let nop: Task = idle
+  var tasks = @[nop, nop]
+  let view = toOpenArray(data)
+  tasks.add grow
+  if tasks.len > 1: tasks[1]()
+  assert view.len == 1
+
+afterInit()
