@@ -101,3 +101,18 @@ proc updateSlice() =
   assert view.len == 1
 
 updateSlice()
+
+proc nested() =
+  var data = @[1]
+  proc grow() {.closure.} = data.add 2
+  var tasks = @[Hooks(before: idle, after: idle), Hooks(before: idle, after: idle)]
+  tasks[1].before = grow
+  block:
+    let w = toMutOpenArray(tasks)
+    w[0].after = grow
+  let view = toOpenArray(data)
+  tasks[0].before()
+  tasks[1].after()
+  assert view.len == 1
+
+nested()

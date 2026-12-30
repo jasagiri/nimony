@@ -7177,7 +7177,16 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   var slots: seq[BorrowSlot] = @[]
   if c.p.nested or c.p.closureWrites.len > 0:
     target = borrowHolder(c, n, slots)
-    if target != NoSymId: closureBindings(c, valueStart, callbacks)
+    if target != NoSymId:
+      closureBindings(c, valueStart, callbacks)
+    else:
+      # A field below a var result of [] belongs to the indexed storage,
+      # even when the compiler first saved the element in a temporary.
+      var view, key = default(Cursor)
+      slots.setLen 0
+      if indexedLocation(c, n, view, key, slots, writing = true):
+        closureBindings(c, valueStart, callbacks)
+        bindCallbackElement(c, view, key, slots, callbacks)
   if canCarry: storeBorrows(c, n, valueStart, carried, call)
   if target != NoSymId: bindClosure(c, target, callbacks, slots)
   # A write to a shared variable or through a pointer is a barrier, once the
