@@ -5560,6 +5560,7 @@ proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
     c.p.flow.borrows.incl b
 
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
+proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool
 proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
 
 func containsInvocation(n: Cursor): bool =
@@ -5759,7 +5760,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     while arg.hasMore:
       closureWritesOf(c, arg, effects)
       skip arg
-    if effects.len > direct and mutatedArgs.len == 0 and not canInvokeCallback(tt):
+    let stored = mutatedArgs.len > 0 and storeCallbackArg(c, tt, args, paramMap)
+    if effects.len > direct and (mutatedArgs.len == 0 or stored) and not canInvokeCallback(tt):
       effects.setLen direct
     # A captured variable is looked up when the closure runs. A local
     # alias can point back to the same closure, so add each effect once.
@@ -6296,6 +6298,41 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       if base.exprKind in {DotX, TupatX, ArratX}: slots.add borrowSlot(c, base)
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
+
+proc singleOperation(decl: Cursor): Cursor =
+  ## Only a direct call with one unconditional operation can be treated as
+  ## an exact replacement. Unknown paths must preserve the previous value.
+  result = default(Cursor)
+  let body = callbackBody(decl)
+  if cursorIsNil(body): return
+  var op = body.childCursor
+  if not op.hasMore: return
+  let stmt = op
+  skip op
+  if not op.hasMore: result = stmt
+
+proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool =
+  let stmt = singleOperation(decl)
+  if cursorIsNil(stmt) or stmt.stmtKind != AsgnS: return false
+  var value = stmt.childCursor
+  var target = value
+  skip value
+  var slots: seq[BorrowSlot] = @[]
+  while target.exprKind in {DotX, TupatX, ArratX}:
+    slots.add borrowSlot(c, target)
+    target = target.childCursor
+  if target.exprKind != HderefX: return false
+  let formal = target.childCursor
+  if not formal.isSymbol or formal.symId notin actuals: return false
+  var x = actuals.getOrQuit(formal.symId)
+  if x.exprKind == HaddrX: x = x.childCursor
+  let root = borrowHolder(c, x, slots)
+  if root == NoSymId: return false
+  var paths: seq[BorrowInfo] = @[]
+  let params = asRoutine(decl, SkipInclBody).params
+  if not forwardedCallbacks(c, value, params, args, paths): return false
+  bindClosure(c, root, paths, slots)
+  result = true
 
 proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool) =
   # system.swap exchanges the values without invoking either one.
