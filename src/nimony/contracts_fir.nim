@@ -970,7 +970,8 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         (not pool.symIsLocal(s) and borrowMode(c, value) == IsBorrowableFromGlobal):
       # Incoming views and views in mutable globals have no initializer
       # here. A copy can still be sliced, returned or stored elsewhere.
-      if isViewType(skipModifier(getType(c.typeCache, value))):
+      let typ = skipModifier(getType(c.typeCache, value))
+      if isViewType(typ) or isSeqOfViews(typ):
         dest.add BorrowInfo(loc: value, info: value.info)
   elif derivesView(c, value):
     let first = dest.len
@@ -1000,6 +1001,17 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     # like any other
     let first = dest.len
     case value.exprKind
+    of CallKinds:
+      if isSeqOfViews(callValueType(c, value)):
+        # The result owns its buffer. Its elements can copy descriptors
+        # from arguments, e.g. @arrayOfViews or newSeqOf(n, view).
+        var arg = value.childCursor
+        skip arg # callee
+        while arg.hasMore:
+          if canCarryBorrow(c, arg): borrowsCarriedBy(c, arg, dest)
+          skip arg
+        mergeViewSources(dest, first)
+        for i in first ..< dest.len: dest[i].slots.setLen 0
     of HconvX, ConvX, DconvX:
       var n = value.childCursor
       skip n # type

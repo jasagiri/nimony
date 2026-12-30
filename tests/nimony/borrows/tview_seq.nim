@@ -25,3 +25,19 @@ proc numbers =
   assert x[0] == 3
 
 numbers()
+
+proc construct =
+  var a = @[1]
+  var b = @[2]
+  var x: Windows = @[]
+  block:
+    let views = [toOpenArray(a)]
+    x = @views
+  assert x[0][0] == 1
+  x = @[toOpenArray(b)]
+  a.add 3
+  assert x[0][0] == 2
+  x = @[]
+  b.add 4
+
+construct()

@@ -4,3 +4,7 @@ tests/nimony/borrows/tview_seq_errors.nim(23, 11) Error: borrow of 'a' escapes i
 tests/nimony/borrows/tview_seq_errors.nim(28, 9) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_errors.nim(34, 10) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_seq_errors.nim(41, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_errors.nim(55, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_errors.nim(56, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_errors.nim(61, 10) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_seq_errors.nim(70, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
