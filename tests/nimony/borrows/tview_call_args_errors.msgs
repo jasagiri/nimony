@@ -4,3 +4,7 @@ tests/nimony/borrows/tview_call_args_errors.nim(15, 31) Error: mutable argument 
 tests/nimony/borrows/tview_call_args_errors.nim(16, 38) Error: mutable argument aliases with immutable parameter [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_call_args_errors.nim(17, 16) Error: mutable argument aliases with immutable parameter [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_call_args_errors.nim(18, 21) Error: mutable argument aliases with immutable parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_call_args_errors.nim(31, 23) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_call_args_errors.nim(32, 37) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_call_args_errors.nim(33, 27) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_call_args_errors.nim(34, 22) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

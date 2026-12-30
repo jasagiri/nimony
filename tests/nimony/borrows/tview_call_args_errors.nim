@@ -18,3 +18,19 @@ proc main =
   use(wrap(a).data, a)
 
 main()
+
+proc push(a: var seq[int]): int =
+  a.add 3
+  result = a.len
+proc after(r: Reader; n: int) = discard
+proc view(x: openArray[int]; n: int) = discard
+
+proc ordered =
+  var a = @[1]
+  var b = @[2]
+  after(wrap(a), push(a))
+  after((wrap(a), wrap(b))[0], push(a))
+  view(wrap(a).data, push(a))
+  view(pass(a), push(a))
+
+ordered()

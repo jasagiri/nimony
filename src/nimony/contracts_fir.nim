@@ -891,7 +891,12 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         dest.add b
     if s in c.p.inlineVars:
       let init = c.p.inlineVars.getOrQuit(s)
+      let first = dest.len
       borrowsCarriedBy(c, init, dest)
+      # Keep the first temp that captured a view. A later argument may
+      # have written its source before the call finally reads the temp.
+      for i in first ..< dest.len:
+        if dest[i].borrower == NoSymId: dest[i].borrower = s
     elif isParamLike(getLocalInfo(c.typeCache, s).kind):
       # An incoming view has no local initializer. Even a copy of the first
       # parameter can be sliced and returned, or escape into shared storage.
@@ -4931,15 +4936,33 @@ proc writtenSince(c: var FirContext; loc: Cursor; dest: var seq[Cursor]) =
       break
     r = locInner(c, r, false)
 
+proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
+  ## Check the actual sources a view carries, including through a call
+  ## or a projection. The temp's own storage may still be untouched.
+  for b in carried:
+    if b.borrower in c.p.tempStart and borrowMode(c, b.loc).isTracked:
+      for i in c.p.tempStart.getOrQuit(b.borrower) ..< c.p.writes.len:
+        let w = c.p.writes[i]
+        if overlaps(c, w, true, b.loc, true):
+          buildErr c, w.info, "'" & asNimCode(locRootSym(c, w)) &
+            "' is borrowed and cannot be mutated"
+          return true
+  result = false
+
 proc checkHoistedArgs(c: var FirContext; args: Cursor) =
   ## `show(s[0], clear(s))` is lowered to `x = s[0]; y = clear(s); show(x[], y)`:
   ## nothing evaluated between the declaration of `x` and the call that reads it
   ## may write what `x` points into. `args` can be the operands of a builtin
   ## operator, too. The counterpart of `checkDestAliasesValue`.
+  if c.p.writes.len == 0: return
   var reads: seq[Cursor] = @[]
   var n = args
   while n.hasMore:
+    let first = reads.len
     collectHoistedReads(c, n, reads)
+    if reads.len > first and isViewType(skipModifier(getType(c.typeCache, n))) and
+        invalidatedView(c, borrowsCarriedBy(c, n)):
+      reads.setLen first # already reported for this argument
     skip n
   for r in reads:
     var written: seq[Cursor] = @[]

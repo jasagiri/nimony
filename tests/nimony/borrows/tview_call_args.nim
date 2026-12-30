@@ -16,3 +16,18 @@ proc main =
   assert a[2] == 2
 
 main()
+
+proc push(a: var seq[int]): int =
+  a.add 3
+  result = a.len
+
+proc before(n: int; r: Reader) = assert n == r.data.len
+proc after(r: Reader; n: int) = assert n == r.data.len + 1
+
+proc ordered =
+  var a = @[1]
+  var b = @[2, 4]
+  before(push(a), wrap(a))
+  after((wrap(b), wrap(a))[0], push(a))
+
+ordered()
