@@ -42,3 +42,15 @@ proc checkAlias() =
   assert viaView(a) == 7
 
 checkAlias()
+
+proc viaMutable(a: var array[1, Item]): var int =
+  let u = toMutOpenArray(a)
+  let w = u
+  result = w[0].count
+
+proc writeAlias() =
+  var a = [Item(count: 1, data: @[])]
+  viaMutable(a) = 9
+  assert a[0].count == 9
+
+writeAlias()

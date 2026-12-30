@@ -8,3 +8,5 @@ tests/nimony/borrows/tview_lent_projection_errors.nim(20, 63) Error: cannot pass
 tests/nimony/borrows/tview_lent_projection_errors.nim(21, 59) Error: cannot pass a[0].count to var/out T parameter
 tests/nimony/borrows/tview_lent_projection_errors.nim(26, 7) Error: cannot borrow from v[0].count
 tests/nimony/borrows/tview_lent_projection_errors.nim(30, 7) Error: cannot borrow from v[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(34, 7) Error: cannot borrow from u[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(39, 7) Error: cannot borrow from u[0].count

@@ -28,3 +28,12 @@ func fromCopy(a: var array[1, Item]): lent int {.used.} =
 func fromSecond(a, b: var array[1, Item]): lent int {.used.} =
   let v = toOpenArray(b)
   v[0].count
+
+proc fromReadonly(a: var array[1, Item]): var int {.used.} =
+  let u = toOpenArray(a)
+  u[0].count
+
+proc fromLocal(a: var array[1, Item]): var int {.used.} =
+  var copy = a
+  let u = toMutOpenArray(copy)
+  u[0].count

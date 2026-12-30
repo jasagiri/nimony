@@ -279,9 +279,14 @@ proc firstParamIsCallers(params: Cursor): bool =
 proc indexesCallerView(c: var Context; fn, receiver: Cursor): bool =
   ## Follow let-bound descriptors, never a copy of the array. Returning
   ## an element borrows its storage, not the local descriptor itself.
-  if not receiver.isSymbol or not c.r.resultIsLent or not c.r.firstParamIsCallers:
-    return false
+  if not receiver.isSymbol or not c.r.firstParamIsCallers: return false
   if systemInstanceName(getType(c.typeCache, fn)) != "[]": return false
+  if not c.r.resultIsLent:
+    # A writable result needs both a writable owner and a writable view.
+    if c.r.returnType.typeKind != MutT or
+        c.typeCache.getLocalInfo(c.r.firstParam).typ.typeKind notin {MutT, OutT} or
+        not isMutOpenArray(c.typeCache.getLocalInfo(receiver.symId).typ):
+      return false
   var source = receiver
   while source.isSymbol and source.symId != c.r.firstParam:
     let local = c.typeCache.getLocalInfo(source.symId)
