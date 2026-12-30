@@ -836,6 +836,8 @@ func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
       inc keep
   dest.setLen keep
 
+const MaxViewSlots = 64
+
 proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[BorrowSlot]): bool =
   ## Collect possible view fields, including those of a base object. If a
   ## layout is unknown, the caller must ignore even the fields found so far.
@@ -843,6 +845,15 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[BorrowSlot]): boo
   var t = default(Cursor)
   if not typeBody(c, typ, t): return false
   if t.typeKind == DistinctT: return viewFields(c, t.childCursor, slots)
+  if t.typeKind == ArrayT:
+    # Use the same zero-based offsets as constructors and `borrowSlot`.
+    # A large or unknown length must not expand into one entry per element.
+    var err = false
+    let count = asSigned(getArrayLen(t), err)
+    if err or count < 0 or count > MaxViewSlots: return false
+    if isViewType(t.childCursor):
+      for i in 0'i64 ..< count: slots.add BorrowSlot(index: i)
+    return true
   if t.typeKind notin {ObjectT, TupleT}: return false
   var f = sub(t)
   if t.typeKind == ObjectT:

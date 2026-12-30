@@ -23,3 +23,23 @@ proc put(i: range[0..1]) =
 
 pick(1)
 put(0)
+
+func pair(a: openArray[int]): array[2, openArray[int]] = [a, a]
+func many(a: openArray[int]): array[100, openArray[int]] =
+  var v {.noinit.}: array[100, openArray[int]]
+  for i in 0 ..< 100: v[i] = a
+  result = v
+
+proc partial =
+  var a = @[1]
+  var b = @[2]
+  var small = pair(a)
+  var large = many(b)
+  let empty: openArray[int] = []
+  small[0] = empty
+  large[0] = empty
+  a.add 3
+  b.add 4
+  discard small[1].len + large[99].len
+
+partial()
