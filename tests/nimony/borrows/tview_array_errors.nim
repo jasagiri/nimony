@@ -57,3 +57,16 @@ proc leaveOne =
   discard v[1].data.len
 
 leaveOne()
+
+proc dynamic(i, j: int) =
+  var a = @[1]
+  var v: array[2, openArray[int]] = [[], []]
+  let empty: openArray[int] = []
+  v[i] = toOpenArray(a)
+  v[j] = empty  # not necessarily the same index
+  v[0] = empty
+  a.add 2
+  v[1] = empty
+  a.add 3
+
+dynamic(1, 0)

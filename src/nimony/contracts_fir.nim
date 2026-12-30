@@ -5933,14 +5933,38 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
       base = locInner(c, base, true)
     if base.isSymbol: result = base.symId
 
-func insideHolder(held, path: openArray[BorrowSlot]): bool =
-  ## A call on `x[i]` might change `x[0].field`. A call on `x[1]` cannot.
-  if held.len <= path.len: return false
-  let start = held.len - path.len
-  for i in 0 ..< path.len:
-    let slot = held[start + i]
-    if slot.index >= 0 and path[i].index >= 0 and slot != path[i]: return false
+func matchingSlots(a, b: openArray[BorrowSlot]): bool =
+  ## Compare from the root. A call on x[i] might change x[0].field.
+  ## A call on x[1] cannot.
+  for i in 1 .. min(a.len, b.len):
+    let x = a[a.len - i]
+    let y = b[b.len - i]
+    if x.index >= 0 and y.index >= 0 and x != y: return false
   result = true
+
+proc includeStoredBorrow(c: var FirContext; b: BorrowInfo) =
+  ## A dynamic store can land in any matching element. Record each
+  ## candidate so that replacing every element later ends the borrow.
+  ## A large or incompletely known layout keeps its wildcard.
+  for slot in b.slots:
+    if slot.index >= 0: continue
+    let typ = getLocalInfo(c.typeCache, b.borrower).typ
+    if cursorIsNil(typ): break
+    var matches: seq[seq[BorrowSlot]] = @[]
+    for path in viewPaths(c, skipModifier(typ)):
+      if matchingSlots(path, b.slots):
+        if path.len < b.slots.len:
+          matches.setLen 0 # the bounded walk stopped at an enclosing field
+          break
+        matches.add path
+    if matches.len == 0: break
+    for path in matches:
+      let start = path.len - b.slots.len
+      var extra = b
+      for i in 0 ..< b.slots.len: extra.slots[i] = path[start + i]
+      c.p.flow.borrows.incl extra
+    return
+  c.p.flow.borrows.incl b
 
 proc includeViewFields(c: var FirContext; n: Cursor; depth: int;
                        affected: openArray[BorrowInfo]) =
@@ -5955,7 +5979,7 @@ proc includeViewFields(c: var FirContext; n: Cursor; depth: int;
       if paths.len > 0: extra.slots = paths[i]
       else: extra.slots.setLen 0
       for j in start ..< b.slots.len: extra.slots.add b.slots[j]
-      c.p.flow.borrows.incl extra
+      includeStoredBorrow(c, extra)
 
 proc forgetBorrowFields(c: var FirContext; n: Cursor) =
   ## A `var` call may have copied a view to a different field of its
@@ -5965,7 +5989,8 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor) =
   if holder == NoSymId: return
   var affected: seq[BorrowInfo] = @[]
   for b in c.p.flow.borrows:
-    if b.borrower == holder and insideHolder(b.slots, path): affected.add b
+    if b.borrower == holder and b.slots.len > path.len and matchingSlots(b.slots, path):
+      affected.add b
   includeViewFields(c, n, path.len, affected)
 
 proc varResultArgument(c: var FirContext; dest: Cursor): Cursor =
@@ -6092,7 +6117,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
         var b = b
         b.borrower = holder
         for slot in slots: b.slots.add slot
-        c.p.flow.borrows.incl b
+        includeStoredBorrow(c, b)
 
 proc isReturnedView(c: var FirContext; dest: Cursor): bool =
   ## Unlike an ordinary var result, a var view is itself a descriptor.
