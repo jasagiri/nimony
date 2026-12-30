@@ -19,3 +19,15 @@ proc main =
   assert c.len == 0
 
 main()
+
+proc update(x: Windows; a: var seq[int]) =
+  a.add x[0][0]
+
+proc different =
+  var a = @[5]
+  var b = @[6]
+  update(pack(a), b)
+  assert b[1] == 5
+  a.add 7
+
+different()

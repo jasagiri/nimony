@@ -5173,7 +5173,7 @@ proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode]) =
       # A constructor or a hoisted result can carry views even when the
       # argument itself is copied. Named locals already hold their borrows.
       if (n.isTagLit or (n.isSymbol and n.symId in c.p.inlineVars)) and
-          isViewType(skipModifier(getType(c.typeCache, n))):
+          carriesViews(skipModifier(getType(c.typeCache, n))):
         for b in borrowsCarriedBy(c, n):
           if borrowMode(c, b.loc).isTracked: imms.add (b.loc, true)
 

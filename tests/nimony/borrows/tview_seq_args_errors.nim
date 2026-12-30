@@ -21,3 +21,14 @@ proc main =
   reverse(d, pack(d))
 
 main()
+
+proc update(x: Windows; a: var seq[int]) = discard
+proc change(a: var seq[int]; x: sink Windows) = discard
+
+proc same =
+  var a = @[1]
+  var b = @[2]
+  update(pack(a), a)
+  change(b, @[toOpenArray(b)])
+
+same()
