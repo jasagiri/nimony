@@ -4551,6 +4551,8 @@ proc escapingDelayParam(fnType: TypeCursor): Local =
   ## `var`/`out`/`lent` parameter is an alias of a location the caller owns, and
   ## the coroutine frame stores it as a bare pointer — so it dangles as soon as
   ## the caller moves on, with nothing at the use site to say so.
+  ## Copying or sinking a view into the frame does not extend the
+  ## lifetime of its referent. A varargs array also belongs to the call.
   ##
   ## Answers the first such parameter of `f`, or a `Local` whose `name` is nil.
   result = default(Local)
@@ -4562,7 +4564,7 @@ proc escapingDelayParam(fnType: TypeCursor): Local =
                        # raw `inc` would read past an empty (params)
   while params.hasMore:
     let p = asLocal(params)
-    if p.typ.typeKind in {MutT, OutT, LentT}:
+    if p.typ.typeKind in {MutT, OutT, LentT, VarargsT} or carriesViews(skipModifier(p.typ)):
       return p
     skip params
 
@@ -4602,10 +4604,14 @@ proc delayResultErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
 
 proc delayEscapeErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
                     fn: Cursor; p: Local) =
+  let hint = if p.typ.typeKind == VarargsT or carriesViews(skipModifier(p.typ)):
+               "Pass the owned data instead"
+             else:
+               "Take it as `sink` instead"
   buildErr c, dest, info,
     "`delay` hands `" & asNimCode(fn.symId) & "` to a scheduler, so its continuation can outlive this frame; parameter `" &
       asNimCode(p.name.symId) & ": " & typeToString(p.typ) &
-      "` would alias a location that is already gone. Take it as `sink` instead"
+      "` would alias a location that is already gone. " & hint
 
 proc semDelay(c: var SemContext; dest: var TokenBuf; it: var Item) =
   # delay() no-arg -> (delay0)
