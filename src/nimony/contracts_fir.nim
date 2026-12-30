@@ -841,7 +841,9 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[BorrowSlot]): boo
   ## layout is unknown, the caller must ignore even the fields found so far.
   if varIsTheView(typ): return false
   var t = default(Cursor)
-  if not typeBody(c, typ, t) or t.typeKind notin {ObjectT, TupleT}: return false
+  if not typeBody(c, typ, t): return false
+  if t.typeKind == DistinctT: return viewFields(c, t.childCursor, slots)
+  if t.typeKind notin {ObjectT, TupleT}: return false
   var f = sub(t)
   if t.typeKind == ObjectT:
     if not f.isDotToken and not viewFields(c, f, slots): return false
