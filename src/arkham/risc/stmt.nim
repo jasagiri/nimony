@@ -550,6 +550,18 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
     var cc = c
     cc.into:
       var opCur = cc                                        # the (op …) value
+      skip cc                                               # advance to dest
+      if cc.kind != Symbol:
+        raiseAssert "arkham a64n: keepovf into a complex lvalue not yet supported"
+      var dst = g.plan.locationOfSym(cc.symId, cursorToPosition(g.buf[], cc))
+      if dst.kind == NoLoc:
+        var lc = cc
+        dst = g.asLoc(lc)
+      skip cc
+      if foldedKeepOvf(opCur):
+        g.genStore(opCur, dst)
+        g.ovfMode = OvfNever
+        return
       let ek = opCur.exprKind
       block:
         var opTy = opCur; inc opTy                          # past the op tag → its result type
@@ -570,14 +582,6 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
           aC = oc; skip oc
           bC = oc; skip oc
           while oc.hasMore: skip oc
-      skip cc                                               # advance to dest
-      if cc.kind != Symbol:
-        raiseAssert "arkham a64n: keepovf into a complex lvalue not yet supported"
-      var dst = g.plan.locationOfSym(cc.symId, cursorToPosition(g.buf[], cc))
-      if dst.kind == NoLoc:
-        var lc = cc
-        dst = g.asLoc(lc)
-      skip cc
       # The sequence below READS `d` back to derive the overflow predicate, so the
       # destination has to be a register. When the allocator gave it a stack home
       # (peak pressure under `-d:release`), compute into a transient and store the

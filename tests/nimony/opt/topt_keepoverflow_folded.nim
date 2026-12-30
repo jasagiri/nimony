@@ -44,5 +44,9 @@ proc main =
   var s = newSeq[int](1)
   s[0] = 5
   echo s.len, " ", s[0]
+  # Inlined newSeqOf also computes 1 * sizeof(T), here for a view.
+  let data = [7]
+  let views = newSeqOf(1, toOpenArray(data))
+  echo views.len, " ", views[0][0]
 
 main()

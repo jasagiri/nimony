@@ -60,6 +60,7 @@ type
 
   OvfMode* = enum
     OvfNone,                                  ## no pending keepovf predicate
+    OvfNever,                                 ## optimizer folded the operation away
     OvfSign,                                  ## overflow iff `ovfReg` is negative (signed add/sub)
     OvfCmpLo,                                 ## overflow iff `ovfReg <u ovfReg2` (unsigned carry/borrow)
     OvfNeqZero                                ## overflow iff `ovfReg != 0` (a64 mul: smulh/umulh high half)
