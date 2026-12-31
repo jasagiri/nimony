@@ -18,6 +18,9 @@ proc run() {.raises.} =
   doAssert a.finishBorrowed().value == 4
   doAssert b.finishBorrowed().value == 2
   doAssert acceptOrdinary(inferred) == 3
+  let callbacks: seq[proc (s: openArray[int]; n: int): int] = @[inferred, size]
+  doAssert acceptOrdinary(callbacks[0]) == 3
+  doAssert acceptOrdinary(callbacks[1]) == 2
 
 try: run()
 except: doAssert false

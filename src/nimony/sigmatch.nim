@@ -1837,7 +1837,7 @@ proc procTypeMatch(m: var Match; f, a: var Cursor) =
     m.error ClosureMismatch, f, a
   elif fcc.usesPassive != acc.usesPassive:
     m.error PassiveMismatch, f, a
-  elif formalPure != actualPure and (formalPure or invariant):
+  elif fKind notin {ItertypeT, IteratorT} and formalPure != actualPure and (formalPure or invariant):
     m.error CallbackEffectMismatch, fStart, aStart
   elif fHasParamsList and aHasParamsList and not sameResultSources(fps, aps):
     m.error ResultSourcesMismatch, fStart, aps

@@ -4777,7 +4777,8 @@ proc semArrayConstrElem(c: var SemContext, dest: var TokenBuf, elem: var Item, i
       arrCtx.hasFirstIdx = true
     semExpr c, dest, elem
 
-proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[SemFlag]) =
+proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[SemFlag];
+                elemHint: Cursor = default(Cursor)) =
   let exprStart = dest.len
   let info = it.n.info
 
@@ -4838,6 +4839,9 @@ proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[
     hasFirstIdx: false
   )
 
+  if not cursorIsNil(elemHint):
+    elem.typ = elemHint
+    freshElemType = false
   semArrayConstrElem(c, dest, elem, it, ctx)
   if freshElemType:
     # do not save modifier in array type unless it was annotated as such
