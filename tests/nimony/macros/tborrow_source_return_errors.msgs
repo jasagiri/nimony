@@ -1,0 +1,1 @@
+tests/nimony/macros/tborrow_source_return_errors.nim(3, 1) Error: borrowFrom var body must directly assign the declared parameter to result
