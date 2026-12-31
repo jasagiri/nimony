@@ -43,7 +43,7 @@
 
 import std / [tables, sets, os, strutils, syncio, hashes]
 import nifcore, nifcoreparse
-import "../core" / [context, sem, livestate, gvarlayout, cursors, liveuses]
+import "../core" / [context, sem, livestate, gvarlayout, cursors, liveuses, liveviews]
 import dwarf, framewalk, writecommon
 
 include compat2   # canRaise, getOrQuit
@@ -232,14 +232,16 @@ proc collectRanges(n: Cursor; res: var OrderedTable[string, seq[string]]) =
         collectRanges k, res
         skip k
 
-proc collectRanges(path: string; res: var OrderedTable[string, seq[string]]) =
+proc collectRanges(path: string; res, parts: var OrderedTable[string, seq[string]]) =
   ## Leng has no ranges any more and does not know which pointers may be nil, only what sem
   ## wrote has that. The modules of the standard library are in a cache of their own; they
   ## do not change.
   if not fileExists(path): return
   var buf = parseFromFile(path)
   var n = beginRead(buf)
-  if n.isNode("stmts"): collectRanges n, res
+  if n.isNode("stmts"):
+    collectRanges n, res
+    collectTypeParts n, parts
 
 proc noZero(pragmas: Cursor): string =
   ## What hexer's `addNoZero` says about a field or a variable.
@@ -278,6 +280,7 @@ proc collectDecls(a: GenContext; res: var LiveState; aliases: var HashSet[string
   ## An enum is a plain integer in asm-NIF, yet a value stored by the running
   ## program changes its meaning when the enum is reordered. The names are still
   ## in the Leng files arkham read, which lie next to its output.
+  var parts = initOrderedTable[string, seq[string]]()
   for modname in a.modules.keys:
     let path = a.baseDir / (if modname == MainModuleName: a.thisModule else: modname) & ".c.nif"
     if not fileExists(path):
@@ -285,7 +288,7 @@ proc collectDecls(a: GenContext; res: var LiveState; aliases: var HashSet[string
     var buf = parseFromFile(path)
     var n = beginRead(buf)
     if not n.isNode("stmts"): quit "nifasm: " & path & ": expected (stmts)"
-    collectRanges a.baseDir / ".." / ".." / (if modname == MainModuleName: a.thisModule else: modname) & ".s.nif", res.ranges
+    collectRanges a.baseDir / ".." / ".." / (if modname == MainModuleName: a.thisModule else: modname) & ".s.nif", res.ranges, parts
     n.into:
       while n.hasMore:
         if n.isNode("type"):
@@ -294,6 +297,7 @@ proc collectDecls(a: GenContext; res: var LiveState; aliases: var HashSet[string
           skip t                                # name
           skip t                                # pragmas
           var inside = LiveFields()
+          addParts name, t, parts
           if t.kind == Symbol: inside.base = liveName(symName(t))
           elif t.isNode("object") or t.isNode("union"):
             let first = t.childCursor
@@ -340,6 +344,7 @@ proc collectDecls(a: GenContext; res: var LiveState; aliases: var HashSet[string
             if t.kind != DotToken: collectNames t, content
             if content.len > 0: res.classes[name] = content
         skip n
+  addViewTypes parts, res.viewTypes
 
 proc collectLive(a: var GenContext; labelPos: Table[int, int]; codeVaddr: uint64): LiveState =
   ## Everything named that this run placed.
@@ -394,14 +399,16 @@ proc collectLive(a: var GenContext; labelPos: Table[int, int]; codeVaddr: uint64
                                       uses: usesOf(a, id, labelPos, labelPos.getOrQuit(sym.offset)),
                                       frame: frames.getOrDefault(name))
         let own = loops.getOrDefault(name)
-        if own.len == digester.loops.len:
+        if own.len > 0 and own.len == digester.loops.len:
+          let views = loopViews(symDecl(a, sym), result.viewTypes)
           for k, i in own:
             let first = labelPos.getOrQuit(a.loops[i].first)
             result.procs.getOrQuit(name).loops.add LiveLoop(
               first: first - labelPos.getOrQuit(sym.offset),
               size: labelPos.getOrQuit(a.loops[i].stop) - first,
               room: first - labelPos.getOrQuit(a.loops[i].enter),
-              state: digester.loops[k] & "/" & a.loops[i].frame)
+              state: digester.loops[k] & "/" & a.loops[i].frame,
+              views: views[k].used, moved: views[k].moved)
         if name.startsWith("`ini."): result.started[name] = result.procs.getOrQuit(name).body
     else: discard
   a.rootScope.syms = move syms
@@ -674,7 +681,12 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
         # by way of this one.
         for l in was.loops:
           for k in p.loops:
-            if l.state == k.state:
+            if l.state != k.state: discard "a thread in it could not go on there"
+            elif was.body != p.body and not keepsViews(l, k):
+              let note = "who is in a loop of `" & name & "` stays in the old version: the new one uses a view, " &
+                         "such as an `openArray`, that the old one moves or does not use any more"
+              if note notin notes: notes.add note
+            else:
               patch.addInts "loop", [int(was.vaddr) + l.first, l.size, l.room,
                                      int(p.vaddr) + k.first - k.room]
       else:

@@ -184,7 +184,10 @@ the new code gets it.
   to one: the next round of that, also the first one, can be in the new version, with the
   local variables as they are. This
   takes the same code before the loop and a frame of the same size, which has some room
-  for new variables in the loop. `reload` names the procs that are in such a loop as `soon in
+  for new variables in the loop. If the new round uses a view that was made before the loop, such as
+  an `openArray`, the old loop must have used it, too, and must not have pointed it elsewhere: the
+  compiler has only checked where the views of one version lead to. An object with a view in it that
+  the loop passes on by its address counts as one that was changed. `reload` names the procs that are in such a loop as `soon in
   effect`, and the other changed procs that go on with an old version as `NOT in effect yet`;
   it says so when one of these can still come to such a loop.
   So keep what comes before a loop that never returns small. `--noLinking` makes a proc with a
