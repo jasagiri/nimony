@@ -191,6 +191,7 @@ proc buildNifexec*(showProgress = false) =
   ## `build all`.
   buildTool("nifexec", "src/nifexec/nifexec.nim", showProgress)
   buildTool("livetester", "src/nifexec/livetester.nim", showProgress)
+  buildTool("livecases", "src/nifexec/livecases.nim", showProgress)
 
 proc buildJorogumo*(showProgress = false) =
   ## `jorogumo` — the whole web back end in a single binary: `jorogumo j` renders a
