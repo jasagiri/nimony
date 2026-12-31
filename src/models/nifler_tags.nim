@@ -13,7 +13,7 @@ type
     ParL = (ord(ParTagId), "par")  ## syntactic parenthesis
     AddrL = (ord(AddrTagId), "addr")  ## address of operation
     NilL = (ord(NilTagId), "nil")  ## nil pointer value; `T` is the pointer type it stands for. `nil` is the one type-polymorphic literal, so the frontend types every `ptr`/`ref`/`pointer`/`cstring` one (`derefs.nim`) and `T` survives into Leng; only a `nil` a later pass synthesizes is bare. A closure `nil` carries the proc type plus `X`, a nil environment
-    OconstrL = (ord(OconstrTagId), "oconstr")  ## object constructor. **Total**: it names every field of `T` — inherited ones included, in any order — so a consumer may store exactly the fields listed and zero nothing, which is what the native back end does. Sem fills in whatever the source omitted (`buildDefaultObjConstr`); a hexer pass that synthesizes a constructor for a type it invented owes the same and gets its defaults from `hexer/defaultvalues`. A `(union)` type is the exception: its members share storage, so only the active one is named
+    OconstrL = (ord(OconstrTagId), "oconstr")  ## object constructor. **Total**: it names every field of `T` — inherited ones included, in any order — so a consumer may store exactly the fields listed and zero nothing, which is what the native back end does. Sem fills in whatever the source omitted (`buildDefaultObjConstr`), and a constructor whose case selector is only known at run time, so it can name no branch, becomes a call of a hidden init proc (`objinit.0.I<key>`, folded across modules like a generic instance) whose arms are total constructors; a hexer pass that synthesizes a constructor for a type it invented owes the same and gets its defaults from `hexer/defaultvalues`. A `(union)` type is the exception: its members share storage, so only the active one is named
     BracketL = (ord(BracketTagId), "bracket")  ## untyped array constructor
     CurlyL = (ord(CurlyTagId), "curly")  ## untyped set constructor
     CurlyatL = (ord(CurlyatTagId), "curlyat")  ## curly expression `a{i}`
@@ -46,7 +46,7 @@ type
     ElseL = (ord(ElseTagId), "else")  ## `else` action, or the default branch of a Leng discriminated `union`
     TypevarsL = (ord(TypevarsTagId), "typevars")  ## type variable/generic parameters; after sem an entry may also be a `(staticTypevar ...)`
     BreakL = (ord(BreakTagId), "break")  ## `break` statement
-    ContinueL = (ord(ContinueTagId), "continue")  ## `continue` statement
+    ContinueL = (ord(ContinueTagId), "continue")  ## `continue` statement. In Leng and the multi-join IR it is a `(loop)` body's last statement, its sole back-edge: `(continue .)` always repeats, `(continue X)` repeats while `X` holds and otherwise leaves the loop. `X` has no effect: no call, no write, no flag read (`ovf`); a load is fine
     ForL = (ord(ForTagId), "for")  ## for statement
     WhileL = (ord(WhileTagId), "while")  ## `while` statement
     CaseL = (ord(CaseTagId), "case")  ## `case` statement

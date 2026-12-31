@@ -10,6 +10,10 @@
 ## Routines for converting between different character encodings. On UNIX, this uses
 ## the `iconv`:idx: library, on Windows the Windows API.
 ##
+## On Android, `iconv` comes from Bionic's `libc.so` and is available from API
+## 28. It only supports the UTF encodings, US-ASCII and WCHAR_T, so the default
+## `CP1252` source of `open` is not available there.
+##
 ## The following example shows how to change character encodings.
 runnableExamples:
   when defined(windows):
@@ -54,7 +58,7 @@ else:
       dest {.exportc.}, src {.exportc.}: CodePage
 
 
-proc raiseEncodingError(msg: string) {.raises.} =
+func raiseEncodingError(msg: string) {.raises.} =
   ## Raises an `EncodingError` with the given `msg`.
   # raise newException(EncodingError, msg)
   raise ValueError
@@ -262,7 +266,7 @@ when defined(windows):
       inc i
 
   func nameToCodePage*(name: string): CodePage =
-    var nameAsInt: int = 0
+    var nameAsInt: BiggestInt = 0
     # `<= 0`: 0 = not a number, negative = out-of-range integer; neither is a
     # valid code-page number, so fall back to the name lookup.
     if parseBiggestInt(name, nameAsInt) <= 0: nameAsInt = -1
@@ -309,6 +313,8 @@ else:
     const iconvDll = "libiconv.dylib"
   elif defined(illumos):
     const iconvDll = "libc.so.1"
+  elif defined(android):
+    const iconvDll = "libc.so"
   else:
     const iconvDll = "(libc.so.6|libiconv.so)"
 
@@ -326,7 +332,18 @@ else:
   elif defined(haiku):
     const EILSEQ = -2147454938.cint
 
-  var errno {.importc, header: "<errno.h>", threadvar.}: cint # per thread in C
+  # `errno` is a macro over a call that returns this thread's slot.
+  when defined(macosx):
+    include "posix/macos/errno"
+  elif defined(linux):
+    include "posix/linux/errno"
+  elif defined(freebsd):
+    include "posix/freebsd/errno"
+  elif defined(illumos):
+    include "posix/illumos/errno"
+  else:
+    var cErrno {.importc: "errno", header: "<errno.h>", threadvar.}: cint
+    proc errnoLocation(): ptr cint = addr cErrno
 
   when defined(bsd):
     {.pragma: importIconv, cdecl, header: "<iconv.h>".}
@@ -345,6 +362,8 @@ else:
 
 proc getCurrentEncoding*(uiApp = false): string =
   ## Retrieves the current encoding. On Unix, "UTF-8" is always returned.
+  ## Deliberately a `proc`: the Windows branch queries the OS code page through
+  ## side-effecting Win32 calls; only the POSIX branch is a constant.
   ## The `uiApp` parameter is Windows specific. If true, the UI's code-page
   ## is returned, if false, the Console's code-page is returned.
   when defined(windows):
@@ -491,7 +510,7 @@ else:
     while inLen > 0:
       iconvres = iconv(c, addr src, addr inLen, addr dst, addr outLen)
       if iconvres == high(csize_t):
-        var lerr = errno
+        var lerr = errnoLocation()[]
         if lerr == EILSEQ or lerr == EINVAL:
           # unknown char, skip
           dst[0] = src[0]
@@ -501,20 +520,22 @@ else:
           dec(outLen)
         elif lerr == E2BIG:
           var offset = cast[int](dst) - cast[int](cast[cstring](readRawData(result)))
-          setLen(result, len(result) + inLen.int * 2 + 5)
           # 5 is minimally one utf-8 char
-          dst = cast[cstring](cast[int](cast[cstring](beginStore(result, len(result)))) + offset)
+          let p = beginStore(result, len(result) + inLen.int * 2 + 5)
+          if p == nil: raise OutOfMemError
+          dst = cast[cstring](cast[int](cast[cstring](p)) + offset)
           outLen = csize_t(len(result) - offset)
         else:
           raiseOSError(lerr.OSErrorCode)
     # iconv has a buffer that needs flushing, specially if the last char is
     # not '\0'
     discard iconv(c, nil, nil, addr dst, addr outLen)
-    if iconvres == high(csize_t) and errno == E2BIG:
+    if iconvres == high(csize_t) and errnoLocation()[] == E2BIG:
       var offset = cast[int](dst) - cast[int](cast[cstring](readRawData(result)))
-      setLen(result, len(result) + inLen.int * 2 + 5)
       # 5 is minimally one utf-8 char
-      dst = cast[cstring](cast[int](cast[cstring](beginStore(result, len(result)))) + offset)
+      let p = beginStore(result, len(result) + inLen.int * 2 + 5)
+      if p == nil: raise OutOfMemError
+      dst = cast[cstring](cast[int](cast[cstring](p)) + offset)
       outLen = csize_t(len(result) - offset)
       discard iconv(c, nil, nil, addr dst, addr outLen)
     endStore(result)

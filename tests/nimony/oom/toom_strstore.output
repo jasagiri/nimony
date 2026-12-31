@@ -1,0 +1,5 @@
+addInt: true true 600000
+beginStore: true true 600000
+[]=: true true src a 600000
+setLen: true true src 600000
+still running

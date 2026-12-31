@@ -22,17 +22,17 @@ type
     vals: seq[T] # indexed by LitId
     keys: seq[Id]  # indexed by hash(val)
 
-proc initBiTable*[Id, T](): BiTable[Id, T] = BiTable[Id, T](vals: @[], keys: @[])
+func initBiTable*[Id, T](): BiTable[Id, T] = BiTable[Id, T](vals: @[], keys: @[])
 
-proc nextTry(h, maxHash: Hash): Hash {.inline.} =
+func nextTry(h, maxHash: Hash): Hash {.inline.} =
   result = (h + 1) and maxHash
 
 template maxHash(t): untyped = high(t.keys).Hash
 template isFilled(x: untyped): bool = x.uint32 > 0'u32
 
-proc len*[Id, T](t: BiTable[Id, T]): int = t.vals.len
+func len*[Id, T](t: BiTable[Id, T]): int = t.vals.len
 
-proc mustRehash(length, counter: int): bool {.inline.} =
+func mustRehash(length, counter: int): bool {.inline.} =
   assert(length > counter)
   result = (length < counter div 2 + counter) or (length - counter < 4)
 
@@ -84,13 +84,13 @@ proc ensureIndexed*[Id, T](t: var BiTable[Id, T]) =
   ##
   ## `getOrIncl` calls this itself. `getKeyId` cannot — it takes the table
   ## immutably and changing that would break every caller in the ecosystem for
-  ## the sake of the rare one — so a caller that looks up BY VALUE in a table
+  ## the sake of the rare one — so a caller that looks up by value in a table
   ## that might have been filled with `addOrdered` calls this first. Getting it
   ## wrong is an assertion in `getKeyId`, not a wrong answer.
   if not t.isIndexed: rebuildIndex(t)
 
 proc addOrdered*[Id, T](t: var BiTable[Id, T]; v: sink T): Id =
-  ## Append `v` under the next id WITHOUT hashing it.
+  ## Append `v` under the next id without hashing it.
   ##
   ## For a table deserialized in id order, every entry's id is its position, so
   ## the reverse index costs a hash and an insert per entry to reproduce
@@ -159,17 +159,20 @@ proc getOrInclFromView*[Id, T, View](t: var BiTable[Id, T]; v: View): Id =
   t.vals.add $v
 
 when defined(nimony):
-  proc `[]`*[Id, T](t: BiTable[Id, T]; strId: Id): var T {.inline.} =
+  func `[]`*[Id, T](t: BiTable[Id, T]; strId: Id): var T {.inline.} =
     let idx = idToIdx strId
     assert idx < t.vals.len
     result = t.vals[idx]
 else:
-  proc `[]`*[Id, T](t: var BiTable[Id, T]; strId: Id): var T {.inline.} =
+  proc `[]=`*[Id, T](t: var BiTable[Id, T]; strId: Id; v: sink T) {.inline.} =
+    ## Overwrites an entry in place. Not a `var T` returning `[]`: under Nim that
+    ## overload wins for every lvalue receiver, including `pool.strings[id]`
+    ## through a `ref`, which makes each read a mutation for strictFuncs.
     let idx = idToIdx strId
     assert idx < t.vals.len
-    result = t.vals[idx]
+    t.vals[idx] = v
 
-  proc `[]`*[Id, T](t: BiTable[Id, T]; strId: Id): lent T {.inline.} =
+  func `[]`*[Id, T](t: BiTable[Id, T]; strId: Id): lent T {.inline.} =
     let idx = idToIdx strId
     assert idx < t.vals.len
     result = t.vals[idx]
@@ -237,7 +240,7 @@ when isMainModule:
   assert getKeyId(tf, 32.4) == 3
 
   # `addOrdered` must be indistinguishable from having interned all along, and
-  # the interesting part is the table it leaves BEHIND: the reverse index is
+  # the interesting part is the table it leaves behind: the reverse index is
   # unbuilt, so every lookup path has to notice and build it. A duplicate id
   # handed out here would be silent corruption for a `bif` pool, since the
   # token stream already refers to the first one.
@@ -260,7 +263,7 @@ when isMainModule:
     for i in 0 ..< 5_000:
       assert getKeyId(a, "s" & $i).idToIdx == i
 
-    # and interning must now REUSE those ids rather than append duplicates
+    # and interning must now reuse those ids rather than append duplicates
     for i in 0 ..< 5_000:
       assert a.getOrIncl("s" & $i).idToIdx == i
     assert a.vals.len == 5_000

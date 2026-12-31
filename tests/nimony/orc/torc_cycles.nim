@@ -39,12 +39,14 @@ type
     x: int
     s: string
 
-proc `=destroy`(p: PairObj) =
+func `=wasMoved`(x: var PairObj) {.nodestroy, inline.} = zeroMem(addr x, sizeof(x))
+proc `=destroy`(p: PairObj) {.sideEffect.} =
   inc destroyed
   `=destroy`(p.name)
   `=destroy`(p.other)
 
-proc `=destroy`(t: TreeObj) =
+func `=wasMoved`(x: var TreeObj) {.nodestroy, inline.} = zeroMem(addr x, sizeof(x))
+proc `=destroy`(t: TreeObj) {.sideEffect.} =
   inc destroyed
   `=destroy`(t.kids)
   `=destroy`(t.parent)
@@ -57,6 +59,23 @@ proc pairs() =
   var b = Pair(name: "b")
   a.other = b
   b.other = a
+
+# the store is the last use of `p`: the cell must still become a candidate root
+proc selfLink() =
+  var p = Pair(name: "self")
+  p.other = p
+
+proc linkThroughConstr() =
+  var p = Pair(name: "outer")
+  p.other = Pair(name: "inner", other: p)
+
+proc kidsSelfLink() =
+  var t = Tree(kids: @[Tree()])
+  t.kids[0] = t   # a call storing `t` through its own `var` argument
+
+proc kidsSelfAdd() =
+  var t = Tree()
+  t.kids.add t
 
 proc tree() =
   var root = Tree()
@@ -75,7 +94,7 @@ proc closure(): int =
   result = 0
   var b = Box()
   var counter = 0
-  b.cb = proc (): int {.closure.} =
+  b.cb = func (): int {.closure.} =
     inc counter
     result = counter + (if b.cb != nil: 1 else: 0)
   result = b.cb()
@@ -119,6 +138,20 @@ proc main() =
     discard Leaf(x: i, s: "leaf")
   GC_fullCollect()
   echo "classes and closures leaked: ", getOccupiedMem() - before
+
+  destroyed = 0
+  for i in 0..<100:
+    selfLink()
+    linkThroughConstr()
+  GC_fullCollect()
+  echo "last-use self links freed: ", destroyed
+
+  destroyed = 0
+  for i in 0..<100:
+    kidsSelfLink()
+    kidsSelfAdd()
+  GC_fullCollect()
+  echo "last-use self links through a call freed: ", destroyed
 
   assert alive[0].describe == "derived 1"
   assert alive[0].other.describe == "base 2"

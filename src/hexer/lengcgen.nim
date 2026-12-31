@@ -7,7 +7,7 @@
 #    distribution, for details about the copyright.
 #
 
-import std / [hashes, os, tables, sets, assertions, syncio]
+import std / [hashes, os, tables, sets, assertions, syncio, envvars]
 when defined(nimony):
   {.feature: "lenientnils".}
   {.feature: "untyped".}
@@ -15,12 +15,13 @@ else:
   {.pragma: untyped.}
 include ".." / lib / nifprelude
 include ".." / lib / compat2
-import ".." / lib / [symparser, intrinsics]
+import ".." / lib / [symparser, intrinsics, nifindexes]
 import ".." / models / tags
 import ".." / finalir / finalir_model
-import ".." / nimony / [nimony_model, programs, typenav, expreval, xints, decls, builtintypes, sizeof, typeprops, langmodes, typekeys, nifconfig]
+import ".." / nimony / [nimony_model, programs, typenav, expreval, xints, decls, builtintypes, sizeof, typeprops, langmodes, typekeys, nifconfig, zerostorage]
 import hexer_context, pipeline, dce1, lifter
 import  ".." / lib / [stringtrees]
+from ".." / gear2 / modnames import uhashBase36
 
 proc skipExportMarker(c: var EContext; n: var Cursor) =
   if n.isDotToken:
@@ -75,7 +76,7 @@ type
   GenPragmas = object
     opened: bool
 
-proc openGenPragmas(): GenPragmas = GenPragmas(opened: false)
+func openGenPragmas(): GenPragmas = GenPragmas(opened: false)
 
 proc maybeOpen(dest: var TokenBuf; g: var GenPragmas; info: NifLineInfo) {.inline.} =
   if not g.opened:
@@ -105,14 +106,63 @@ proc closeGenPragmas(dest: var TokenBuf; g: GenPragmas) =
   else:
     dest.addDotToken()
 
+proc addNoZero(c: EContext; dest: var TokenBuf; g: var GenPragmas; typ: Cursor; info: NifLineInfo) =
+  ## What a reload adds to a running program starts zeroed: no code runs that could give it
+  ## a value. Leng cannot say any more whether that is a value of the type, so `(nozero
+  ## "why not")` does.
+  if c.reloadable:
+    let zeroed = zeroedStorage(c.sourceTypes, typ)
+    if zeroed != IsAValue:
+      dest.addKeyVal g, "nozero", pool.strings.getOrIncl(reason(zeroed)), info
+
+proc declaredType(n: Cursor; field: SymId): Cursor =
+  ## The type of `field` in the type declaration `n`, a nil cursor if it is not there.
+  result = default(Cursor)
+  if n.substructureKind in {FldU, GfldU}:
+    let fld = asLocal(n)
+    if fld.name.symId == field: result = fld.typ
+  elif n.isTagLit:
+    var son = sub(n)
+    while son.hasMore and cursorIsNil(result):
+      result = declaredType(son, field)
+      skip son
+
+proc fieldType(c: EContext; field: SymId; lowered: Cursor): Cursor =
+  ## The one the source gives it, see `sourceTypes`.
+  result = default(Cursor)
+  if c.sourceTypes.hasKey(c.typeSym):
+    result = declaredType(c.sourceTypes.getOrQuit(c.typeSym), field)
+  if cursorIsNil(result): result = lowered
+
+proc collectTypes(n: Cursor; res: var Table[SymId, Cursor]) =
+  var n = n
+  n.into:
+    while n.hasMore:
+      if n.stmtKind == StmtsS: collectTypes n, res
+      elif n.stmtKind == TypeS:
+        let name = n.childCursor
+        res[name.symId] = n
+      skip n
+
 type
   TraverseMode = enum
     TraverseAll, TraverseInner, TraverseSig, TraverseTopLevel
 
 proc trExpr(c: var EContext; dest: var TokenBuf; n: var Cursor)
 proc trStmt(c: var EContext; dest: var TokenBuf; n: var Cursor; mode = TraverseInner)
+
+proc trListMember(c: var EContext; dest: var TokenBuf; n: var Cursor;
+                  mode = TraverseInner) =
+  ## One child of a statement list. A `.` there is a hole an earlier pass left
+  ## where it removed a statement; Leng lists carry none, so it is dropped here
+  ## rather than stepped over by every pass and backend downstream. (A `.` in a
+  ## fixed slot — an `ite` without an else-arm — is a different thing and goes
+  ## through `trStmt`.)
+  if n.kind == DotToken: skip n, SkipStmt
+  else: trStmt c, dest, n, mode
+
 proc trLocal(c: var EContext; dest: var TokenBuf; n: var Cursor; tag: SymKind; mode: TraverseMode; renameTo: SymId; constRef = false)
-proc getCompilerProc(c: var EContext; name: string; isInline=false): string
+func getCompilerProc(c: var EContext; name: string; isInline=false): string
 
 type
   TypeFlag = enum
@@ -141,27 +191,54 @@ type
                              ## question; hexer only carries the string across.
     interrupt: StrId         ## `{.interrupt: "SysTick".}` — the exception/interrupt
                              ## vector this proc handles. Same arrangement as
-                             ## `register`: which vectors a part HAS is arkham's
+                             ## `register`: which vectors a part has is arkham's
                              ## question, so hexer only carries the name across.
 
 proc parsePragmas(c: var EContext; dest: var TokenBuf; n: var Cursor): CollectedPragmas
 
-proc applicationTag(n: Cursor): string =
-  ## `"call"` or `"instr"` for a call-shaped node. Whether something costs an
-  ## ABI call must be answerable downstream from the TAG ALONE — with no symbol
-  ## resolution and no cross-module load — so the callee is resolved once, here,
-  ## and the answer is baked into the tag.
-  result = "call"
+proc instrParams(n: Cursor): Cursor =
+  ## The parameters of the instruction or intrinsic a call-shaped node calls,
+  ## or nil for an ordinary call. Whether something costs an ABI call must be
+  ## answerable downstream from the tag alone — with no symbol resolution and
+  ## no cross-module load — so the callee is resolved once, here, and the
+  ## answer is baked into the tag.
+  result = default(Cursor)
   if n.isTagLit:
     let callee = sub(n)
     if callee.kind == Symbol:
       let res = tryLoadSym(callee.symId)
       if res.status == LacksNothing and res.decl.symKind.isRoutine:
-        let pragmas = asRoutine(res.decl, SkipExclBody).pragmas
-        if hasPragma(pragmas, InstructionP) or hasPragma(pragmas, IntrinsicP):
-          result = "instr"
+        let r = asRoutine(res.decl, SkipExclBody)
+        if hasPragma(r.pragmas, InstructionP) or hasPragma(r.pragmas, IntrinsicP):
+          result = r.params
 
-proc externKind(p: CollectedPragmas): string =
+proc trApplication(c: var EContext; dest: var TokenBuf; n: var Cursor) =
+  ## `(call …)` / `(instr …)`. An instruction's `var` operand is the location,
+  ## spelled `(haddr L)`; one that is a pointer already (a `var` parameter, a
+  ## call that returns `var T`) stands for the location it points to.
+  var params = instrParams(n)
+  let isInstr = not cursorIsNil(params)
+  dest.addParLe((if isInstr: "instr" else: "call"), n.info)
+  n.into:
+    trExpr c, dest, n # the callee
+    if isInstr and params.substructureKind == ParamsU:
+      params = sub(params)
+    else:
+      params = default(Cursor)
+    while n.hasMore:
+      if not cursorIsNil(params) and params.hasMore and
+          asLocal(params).typ.typeKind in {MutT, OutT} and n.exprKind != HaddrX:
+        dest.addParLe("haddr", n.info)
+        dest.addParLe("deref", n.info)
+        trExpr c, dest, n
+        dest.addParRi()
+        dest.addParRi()
+      else:
+        trExpr c, dest, n
+      if not cursorIsNil(params) and params.hasMore: skip params
+    dest.addParRi(n.endInfo)
+
+func externKind(p: CollectedPragmas): string =
   if ImportcP in p.flags:
     result = "importc"
   elif ImportcppP in p.flags:
@@ -187,14 +264,14 @@ proc externPragmas(c: var EContext; dest: var TokenBuf; genPragmas: var GenPragm
     dest.addKeyVal genPragmas, "header", prag.header, pinfo
   if prag.dynlib != StrId(0) and prag.flags * {ImportcP, ImportcppP} != {} and
       c.dynlibIsStaticImport:
-    # The library name goes into Leng wherever a `dynlib` means a STATIC import
+    # The library name goes into Leng wherever a `dynlib` means a static import
     # — see `dynlibIsStaticImport` for the whole matrix. Only the native backend
     # reads it (it builds the import table itself); `lengc`'s C and LLVM code
     # generators skip the pragma, because their linker resolves the symbol.
     #
     # Not gated on `c.nativeBackend`: the pragma costs the C and LLVM back ends
     # nothing. (It used to be gated, back when a non-main module's `.x.nif` was
-    # shared by all backends in a nimcache: then the file's CONTENT depended on
+    # shared by all backends in a nimcache: then the file's content depended on
     # which backend's hexer run got there first, and arkham refused `system`'s
     # externs in a build that had been green a moment earlier. Every backend
     # has its own directory now, see `modnames.BackendDirC`.)
@@ -221,6 +298,7 @@ proc trField(c: var EContext; dest: var TokenBuf; n: var Cursor; flags: set[Type
       dest.addKeyVal genPragmas, "align", prag.align, pinfo
     if prag.bits != 0:
       dest.addKeyVal genPragmas, "bits", prag.bits, pinfo
+    addNoZero c, dest, genPragmas, fieldType(c, s, n), pinfo
     closeGenPragmas dest, genPragmas
 
     trType c, dest, n, flags
@@ -237,7 +315,9 @@ proc genTupleField(c: var EContext; dest: var TokenBuf; typ: var Cursor; counter
   dest.addParLe("fld", typ.info)
   let name = ithTupleField(c, counter, typ)
   dest.addSymDef(name, typ.info)
-  dest.addDotToken() # pragmas
+  var genPragmas = openGenPragmas()
+  addNoZero c, dest, genPragmas, typ, typ.info
+  closeGenPragmas dest, genPragmas
   c.trType(dest, typ, {})
   dest.addParRi() # "fld"
 
@@ -568,11 +648,11 @@ proc trObjFields(c: var EContext; dest: var TokenBuf; n: var Cursor; flags: set[
         ForcallU, DeferexpansionU, NeedtypesU, NoSub:
       error "illformed AST inside object: ", n
 
-proc pointerTag(n: Cursor): string =
+func pointerTag(n: Cursor): string =
   ## Which Leng pointer a `ptr`/`var`/`lent` node becomes: `aptr` when it points at
   ## an `UncheckedArray[T]`, `ptr` otherwise.
   ##
-  ## Leng distinguishes the two — `ptr` addresses ONE object, `aptr` an array of
+  ## Leng distinguishes the two — `ptr` addresses a single object, `aptr` an array of
   ## them — and only `aptr` may be indexed or have an offset added to it. That is
   ## exactly the distinction Nim already draws between `ptr T` and
   ## `ptr UncheckedArray[T]`, so the tag is a rename, not a judgement call.
@@ -656,7 +736,7 @@ proc trType(c: var EContext; dest: var TokenBuf; n: var Cursor; flags: set[TypeF
       dest.addParLe(pointerTag(n), n.info)
       let ptrStart = n
       n = sub(n)
-      if isViewType(n):
+      if varIsTheView(n):
         dest.shrink ptrPos # remove the "ptr" again
         trType c, dest, n, {}
         n = ptrStart; skip n
@@ -674,10 +754,12 @@ proc trType(c: var EContext; dest: var TokenBuf; n: var Cursor; flags: set[TypeF
     of RefT:
       trAsNamedType c, dest, n
     of ArrayT, RoutineTypes:
-      if IsNodecl in flags:
+      if IsNodecl notin flags:
+        trAsNamedType c, dest, n
+      elif n.typeKind == ArrayT:
         trArrayBody c, dest, n
       else:
-        trAsNamedType c, dest, n
+        trProcTypeBody c, dest, n
     of RangetypeT:
       # skip to base type
       n.into:
@@ -704,7 +786,7 @@ proc trType(c: var EContext; dest: var TokenBuf; n: var Cursor; flags: set[TypeF
     of CstringT:
       # `(aptr (c 8))`, not `(ptr (c 8))`: a cstring is indexed (`s[i]`, and every
       # scan in std/strings walks it), which is what Leng's `aptr` means — a pointer
-      # to an array of elements. `ptr` addresses ONE object and may not be indexed.
+      # to an array of elements. `ptr` addresses a single object and may not be indexed.
       dest.addParLe("aptr", n.info)
       dest.addParLe($CharT, n.info)
       dest.addIntLit(8, n.info)
@@ -801,12 +883,16 @@ proc trType(c: var EContext; dest: var TokenBuf; n: var Cursor; flags: set[TypeF
   else:
     error c, "type expected but got: ", n
 
-proc maybeByConstRef(c: var EContext; dest: var TokenBuf; n: var Cursor) =
+proc maybeByConstRef(c: var EContext; dest: var TokenBuf; n: var Cursor;
+                     forced: bool) =
+  ## `forced`: the routine returns a location in this parameter
+  ## (`firstParamPassedByRef`).
   let param = asLocal(n)
   if param.typ.typeKind in {TypedescT, StaticT}:
     # do not produce any code for this as it's a compile-time parameter
     skip n, SkipFull
-  elif passByConstRef(param.typ, param.pragmas, c.bits div 8, c.sizeofCache) or typeprops.isInheritable(param.typ, false):
+  elif forced or passByConstRef(param.typ, param.pragmas, c.bits div 8, c.sizeofCache) or
+      typeprops.isInheritable(param.typ, false):
     var paramBuf = createTokenBuf()
     paramBuf.addParLe("param", n.info)
     paramBuf.addSubtree param.name
@@ -818,7 +904,7 @@ proc maybeByConstRef(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     paramBuf.addParRi()
     var paramCursor = beginRead(paramBuf)
     # `constRef = true`: this pointer exists only because the parameter is
-    # passed by reference for efficiency — the SOURCE parameter is by-value, so
+    # passed by reference for efficiency — the source parameter is by-value, so
     # nothing may write through it. `passByConstRef` already excluded
     # `sink`/`var`/`out`, so that is the precondition which licensed the
     # pointer, not something anyone has to analyse. `funcsummary` reads the
@@ -834,12 +920,14 @@ proc trParams(c: var EContext; dest: var TokenBuf; n: var Cursor;
     dest.addSubtree n
     inc n
   elif n.isTagLit and n.substructureKind == ParamsU:
+    var byRefFirst = firstParamPassedByRef(n)
     dest.addParLe(n.cursorTagId, n.info)
     n.into:
       while n.hasMore:
         if not isParamLike(n.symKind):
           error c, "expected (param) but got: ", n
-        maybeByConstRef(c, dest, n)
+        maybeByConstRef(c, dest, n, byRefFirst)
+        byRefFirst = false
       dest.addParRi(n.endInfo)
   else:
     error c, "expected (params) but got: ", n
@@ -910,7 +998,7 @@ proc parsePragmas(c: var EContext; dest: var TokenBuf; n: var Cursor): Collected
               result.flags.incl pk
               inc n
           of InstructionP, IntrinsicP:
-            # sem already resolved and checked the opcode; re-resolve the NAME
+            # sem already resolved and checked the opcode; re-resolve the name
             # here so hexer carries the enum rather than a string.
             n.into:
               expectStrLit c, n
@@ -918,10 +1006,10 @@ proc parsePragmas(c: var EContext; dest: var TokenBuf; n: var Cursor): Collected
               result.intrinsic = intrinsicOpByName(pool.strings[n.strId], cls)
               result.flags.incl pk
               inc n
-          of NodeclP, SelectanyP, ThreadvarP, GlobalP, DiscardableP, NoreturnP,
-             VarargsP, NoSideEffectP, NodestroyP, BycopyP, ByrefP,
+          of NodeclP, SelectanyP, ThreadvarP, DiscardableP, NoreturnP,
+             VarargsP, NoSideEffectP, NodestroyP, LiftedP, BycopyP, ByrefP,
              InlineP, NoinlineP, AlwaysInlineP, NoinitP, InjectP, GensymP, DirtyP,
-             UntypedP, ViewP,
+             UntypedP, ViewP, HasViewP,
              InheritableP, PureP, AcyclicP, ClosureP, PackedP, UnionP, IncompleteStructP,
              EstablishesBorrowP:
             result.flags.incl pk
@@ -951,7 +1039,7 @@ proc parsePragmas(c: var EContext; dest: var TokenBuf; n: var Cursor): Collected
               expectIntLit c, n
               result.bits = n.intVal
               inc n
-          of RequiresP, EnsuresP, StringP, RaisesP, ErrorP, AssumeP, AssertP, ReportP,
+          of RequiresP, EnsuresP, StringP, RaisesP, ErrorP, AssumeP, AssertP, InvariantP, ReportP,
              TagsP, DeprecatedP, SideEffectP, KeepOverflowFlagP, SemanticsP,
              BaseP, FinalP, PragmaP, CursorP, PassiveP, PluginP, MethodsP, CastP, SizeP,
              FeatureP, UncheckedAssignP, UncheckedAccessP, SyncP, AssumeSyncP,
@@ -959,8 +1047,10 @@ proc parsePragmas(c: var EContext; dest: var TokenBuf; n: var Cursor): Collected
              IntdefineP, BooldefineP, StrdefineP:
             skip n
           of BuildP, BundleP, CompileP, LinkP, EmitP, PushP, PopP, PassLP, PassCP, CallConvP,
-             EnableTraceP:
+             EnableTraceP, LinearObligationP:
             bug "unreachable"
+          of GlobalP:
+            bug "`.global` reached lengcgen; xelim moves such a variable to module scope and drops the pragma"
         else:
           error c, "unknown pragma: ", n
   else:
@@ -972,8 +1062,8 @@ proc trProcBody(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     n.into:
       var prevStmt = NoStmt
       while n.hasMore:
-        prevStmt = n.stmtKind
-        trStmt c, dest, n, TraverseInner
+        if n.kind != DotToken: prevStmt = n.stmtKind   # a hole is not the last statement
+        trListMember c, dest, n, TraverseInner
       if prevStmt == RetS or c.resultSym == SymId(0):
         discard "ok, do not add another return"
       else:
@@ -1015,6 +1105,9 @@ proc buildProcType(c: var EContext; dest: var TokenBuf; thisProc: Cursor): SymId
     dec lastTok
   result = readonlyCursorAt(dest, lastTok).symId
   dest.shrink beforeProcPos
+
+proc addLateBinding(c: var EContext; dest: var TokenBuf; decl: Cursor; prag: CollectedPragmas;
+                    varName, typeSym: SymId): SymId
 
 proc trProc(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: TraverseMode) =
   let thisProc = n
@@ -1081,7 +1174,7 @@ proc trProc(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: TraverseMo
     dest.addKey genPragmas, "alwaysInline", pinfo
 
   if NoinlineP in prag.flags:
-    # Must reach the `.c.nif`: `intramodinliner.computeInlineInfo` derives the
+    # Must reach the `.c.nif`: `inliner.computeInlineInfo` derives the
     # whole policy from the NIFC proc decl, so a `.noinline` that stops here is
     # a silent no-op — and worse than a no-op, because the cold half of a
     # deliberate hot/cold split gets spliced back into the hot wrapper, leaving
@@ -1112,8 +1205,8 @@ proc trProc(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: TraverseMo
     # optimizer's condition-elimination pass reads it to learn facts from the
     # fall-through of assert/panic guards.
     #
-    # NOT for `.raises` procs: under goto exceptions a raising "noreturn" proc
-    # (raiseOSError) RETURNS at the Leng level — it hands back an error code
+    # Not for `.raises` procs: under goto exceptions a raising "noreturn" proc
+    # (raiseOSError) does return at the Leng level — it hands back an error code
     # for the caller to propagate. Telling C it never returns made gcc delete
     # the callers' error paths (a stage-2 boot miscompile), and it would
     # mislead the fall-through learning the same way. Only a proc that
@@ -1137,7 +1230,7 @@ proc trProc(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: TraverseMo
     skip n
   takeParRi dest, n, procStart
   swap dst, dest
-  # A `dynlib` importc proc IS declared unless the runtime loader is taking it
+  # A `dynlib` importc proc is declared unless the runtime loader is taking it
   # over: that lowering replaces the declaration by a function-pointer global
   # *of the same symbol*, so emitting both would collide. Where the symbol is a
   # static import instead — the native image's own import table, or a linker
@@ -1156,7 +1249,11 @@ proc trProc(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: TraverseMo
     # the shared library, i.e. importc/importcpp-marked ones.
     let typeSym = buildProcType(c, dest, thisProc)
 
-    c.dynlibs.mgetOrPut(prag.dynlib, @[]).add (newSym, prag.extern, typeSym)
+    # Only the native backend has a reload. The arguments of a varargs proc cannot be passed on.
+    var late = SymId(0)
+    if c.nativeBackend and not hasPragma(asRoutine(thisProc).pragmas, VarargsP):
+      late = addLateBinding(c, dest, cursorAt(dst, 0), prag, newSym, typeSym)
+    c.dynlibs.mgetOrPut(prag.dynlib, @[]).add (newSym, prag.extern, typeSym, late)
 
   c.typeCache.closeScope()
   c.resultSym = oldResultSym
@@ -1165,15 +1262,12 @@ proc trTypeDecl(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: Traver
   var dst = createTokenBuf(50)
   swap dest, dst
   #let toPatch = c.dest.len
-  let decl = asTypeDecl(n)
-  let isDistinct = decl.body.typeKind == DistinctT
   let vinfo = n.info
   dest.addParLe("type", vinfo)
   let typeStart = n
   n = sub(n)
   let (s, sinfo) = getSymDef(c, n)
 
-  let newSym = s
   dest.addSymDef(s, sinfo)
 
   var isGeneric = n.isTagLit
@@ -1199,7 +1293,9 @@ proc trTypeDecl(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: Traver
     dest.addKey genPragmas, "packed", pinfo
   closeGenPragmas dest, genPragmas
 
-  if n.typeKind in TypeclassKinds:
+  if n.typeKind in TypeclassKinds or n.typeKind == VoidT:
+    # sem writes the body of an alias of `void` where the alias is used, and
+    # Leng has no declaration for it
     isGeneric = true
   if isGeneric:
     skip n, SkipType
@@ -1212,7 +1308,9 @@ proc trTypeDecl(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: Traver
       flags.incl IsUnion
     if {ImportcP, ImportcppP} * prag.flags != {}:
       flags.incl IsImportExternal
+    c.typeSym = s
     trType c, dest, n, flags
+    c.typeSym = SymId(0)
   takeParRi dest, n, typeStart
   swap dst, dest
   if isGeneric:
@@ -1220,7 +1318,7 @@ proc trTypeDecl(c: var EContext; dest: var TokenBuf; n: var Cursor; mode: Traver
   else:
     dest.add dst
 
-proc strLitHash(s: string): uint64 =
+func strLitHash(s: string): uint64 =
   ## FNV-1a. Not `hashes.hash`: host Nim and Nimony hash strings differently,
   ## so a hexer built by either named the same literal differently — two caches
   ## could not be mixed, and `boot` through the C back end reached its fixed
@@ -1286,7 +1384,7 @@ proc genStringLit(c: var EContext; dest: var TokenBuf; s: string; info: NifLineI
       # Reference a static LongString const, named by *content* via the
       # `strlit.0.I<hash>.<module>` instantiation form. Two properties matter:
       #
-      # 1. The disambiguator is a hash of the string, NOT a per-module counter.
+      # 1. The disambiguator is a hash of the string, not a per-module counter.
       #    A counter makes the symbol's number depend on every other literal in
       #    the module, so editing an unrelated literal (or recompiling a module
       #    on its own) renumbers consts that *other* modules' inline-proc copies
@@ -1383,7 +1481,7 @@ proc trStmtsExpr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     dest.addParLe(exprStart.cursorTagId, exprStart.info)
     while n.hasMore:
       if not isLastSon(n):
-        trStmt c, dest, n
+        trListMember c, dest, n
       else:
         trExpr c, dest, n
     takeParRi dest, n, exprStart
@@ -1417,6 +1515,77 @@ proc trTupleConstr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
       dest.addParRi() # "kv"
     dest.addParRi(n.endInfo)
 
+proc zeroFillBits(c: var EContext; srcType, destType: Cursor): int =
+  ## A cast to a larger type zeroes the remaining memory (doc/language.md,
+  ## "Type casts"), but a Leng `cast` is a C cast, which sign-extends a signed
+  ## source: the width of such a source, else 0.
+  var isDistinct = false
+  var t = skipDistinct(srcType, isDistinct)
+  if t.typeKind in {EnumT, HoleyEnumT, RangetypeT}:
+    inc t # the base type
+    t = skipDistinct(t, isDistinct)
+  result = 0
+  if t.typeKind == IntT:
+    let srcSize = getSize(t, c.bits div 8, c.sizeofCache)
+    if srcSize < getSize(destType, c.bits div 8, c.sizeofCache):
+      var err = false
+      result = int(asSigned(srcSize, err)) * 8
+
+proc castScalar(t: Cursor; isEnum: var bool): Cursor =
+  ## The machine scalar behind `t`: distinct skipped, an enum replaced by its
+  ## base type (`isEnum`). Anything else is returned as it is.
+  var isDistinct = false
+  result = skipDistinct(t, isDistinct)
+  if result.typeKind in {EnumT, HoleyEnumT}:
+    isEnum = true
+    inc result # the base type
+    result = skipDistinct(result, isDistinct)
+
+proc sameScalar(c: var EContext; a, b: Cursor): bool =
+  result = a.typeKind == b.typeKind and
+    a.typeKind in {IntT, UIntT, FloatT, CharT, BoolT} and
+    getSize(a, c.bits div 8, c.sizeofCache) == getSize(b, c.bits div 8, c.sizeofCache)
+
+proc trCast(c: var EContext; dest: var TokenBuf; n: var Cursor) =
+  ## A `cast` between types that are the same scalar modulo `distinct` and
+  ## `enum` is no pun at all: distinct is erased, so it vanishes, and an enum
+  ## side makes it a `conv`. A cast to an enum from a different scalar becomes
+  ## `conv E (cast Base x)`. Leng then only sees casts to the types that
+  ## really reinterpret bits, which matters for analyses that must take a
+  ## cast to a named type as a possibly forged pointer (funcsummary).
+  let info = n.info
+  n.into:
+    let destType = n
+    skip n
+    let srcType = getType(c.typeCache, n)
+    var destIsEnum = false
+    var srcIsEnum = false
+    let destBase = castScalar(destType, destIsEnum)
+    let srcBase = castScalar(srcType, srcIsEnum)
+    let same = sameScalar(c, destBase, srcBase)
+    let conv = destIsEnum or (same and srcIsEnum)
+    if conv:
+      dest.addParLe("conv", info)
+      var dt = destType
+      trType(c, dest, dt)
+    if same:
+      trExpr(c, dest, n)
+    else:
+      dest.addParLe("cast", info)
+      var dt = if destIsEnum: destBase else: destType
+      trType(c, dest, dt)
+      let bits = zeroFillBits(c, srcType, destType)
+      if bits > 0:
+        # Through the unsigned type of the source's width, which zero-extends.
+        dest.addParLe("cast", info)
+        dest.addParLe("u", info)
+        dest.addIntLit(bits, info)
+        dest.addParRi()
+      trExpr(c, dest, n)
+      if bits > 0: dest.addParRi()
+      dest.addParRi()
+    if conv: dest.addParRi()
+
 proc trConv(c: var EContext; dest: var TokenBuf; n: var Cursor) =
   let info = n.info
   let beforeConv = dest.len
@@ -1426,9 +1595,11 @@ proc trConv(c: var EContext; dest: var TokenBuf; n: var Cursor) =
   let destType = n
   trType(c, dest, n)
   let srcType = getType(c.typeCache, n)
-  if destType.typeKind == CstringT and isStringType(srcType):
+  var isDistinct = false
+  if skipDistinct(destType, isDistinct).typeKind == CstringT and isStringType(srcType):
     var lit = n
     if lit.exprKind == SufX: inc lit
+    lit = skipConstString(lit)
     if lit.isStringLit:
       # evaluate the conversion at compile time:
       dest.shrink beforeConv
@@ -1450,7 +1621,7 @@ proc trConv(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     trExpr(c, dest, n)
     takeParRi dest, n, convStart
 
-proc isSimpleLiteral(nb: var Cursor): bool =
+func isSimpleLiteral(nb: var Cursor): bool =
   case nb.kind
   of IntLit, UIntLit, FloatLit, CharLit, StrLit, DotToken:
     result = true
@@ -1472,9 +1643,9 @@ proc isSimpleLiteral(nb: var Cursor): bool =
         while nb.hasMore:
           if not isSimpleLiteral(nb): return false
     of ErrX, AtX, DerefX, DotX, PatX, ParX, AddrX, AndX, OrX,
-        XorX, NotX, NegX, SizeofX, CanFormCyclesX, AlignofX, OffsetofX,
+        XorX, NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX,
         OconstrX, AconstrX, BracketX, CurlyX, CurlyatX, OvfX,
-        AddX, SubX, MulX, DivX, ModX, ShrX, ShlX, BitandX,
+        AddX, SubX, SuccX, PredX, MulX, DivX, ModX, ShrX, ShlX, BitandX,
         BitorX, BitxorX, BitnotX, EqX, NeqX, LeX, LtX, CallX,
         CmdX, CchoiceX, OchoiceX, PragmaxX, QuotedX, HderefX,
         DdotX, HaddrX, NewrefX, NewobjX, TupX, TupconstrX,
@@ -1491,7 +1662,7 @@ proc isSimpleLiteral(nb: var Cursor): bool =
         InternalFieldPairsX, FailedX, IsX, EnvpX, KvX, ToClosureX, PluginCallX, NoExpr:
       result = false
 
-proc getCompilerProc(c: var EContext; name: string; isInline=false): string =
+func getCompilerProc(c: var EContext; name: string; isInline=false): string =
   result = name & ".0." & SystemModuleSuffix
 
 proc trArrAt(c: var EContext; dest: var TokenBuf; n: var Cursor) =
@@ -1693,9 +1864,7 @@ proc trExpr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
         inc n
         trExpr(c, dest, n)
     of CastX:
-      takeInto dest, n:
-        trType(c, dest, n)
-        trExpr(c, dest, n)
+      trCast c, dest, n
     of HconvX, ConvX:
       trConv c, dest, n
     of DconvX:
@@ -1731,11 +1900,7 @@ proc trExpr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     of TupconstrX:
       trTupleConstr c, dest, n
     of CmdX, CallstrlitX, InfixX, PrefixX, HcallX, CallX:
-      dest.addParLe(applicationTag(n), n.info)
-      n.into:
-        while n.hasMore:
-          trExpr(c, dest, n)
-      dest.addParRi()
+      trApplication c, dest, n
     of ExprX:
       trStmtsExpr c, dest, n
     of ArratX:
@@ -1779,13 +1944,19 @@ proc trExpr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
       if isAddrOfAconstrUarray(n):
         trAddrAconstrUarray(c, dest, n)
       else:
-        # Keep the two apart: `(haddr x)` is the compiler binding x's LOCATION
+        # Keep the two apart: `(haddr x)` is the compiler binding x's location
         # for a `var`/`out` parameter, `(addr x)` is the user turning it into a
         # value. They lower identically, but a back end that can bind a location
         # without materialising a pointer needs to know which it is looking at.
         dest.addParLe((if n.exprKind == HaddrX: "haddr" else: "addr"), n.info)
         n.into:
-          trExpr(c, dest, n)
+          if n.kind == Symbol:
+            # A `const` names its storage here: inlining its literal value,
+            # as a plain use does, would leave `addr <literal>` behind.
+            dest.addSymUse n.symId, n.info
+            inc n
+          else:
+            trExpr(c, dest, n)
           dest.addParRi(n.endInfo)
     of HderefX, DerefX:
       dest.addParLe("deref", n.info)
@@ -1837,7 +2008,7 @@ proc trExpr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
           trExpr c, dest, n
         dest.addParRi(n.endInfo)
     of ErrX, NewobjX, NewrefX, SetconstrX, PlussetX, MinussetX, MulsetX, XorsetX, EqsetX, LesetX, LtsetX,
-       InsetX, CardX, BracketX, CurlyX, TupX, CompilesX, StaticX, DeclaredX, DefinedX, AstToStrX, BindSymX, BindSymNameX, HighX, LowX, TypeofX, UnpackX,
+       InsetX, CardX, SuccX, PredX, BracketX, CurlyX, TupX, CompilesX, StaticX, DeclaredX, AstToStrX, BindSymX, BindSymNameX, HighX, LowX, TypeofX, UnpackX,
        FieldsX, FieldpairsX, EnumtostrX, IsmainmoduleX, InstantiationinfoX, DefaultobjX, DefaulttupX, DefaultdistinctX, DoX, CchoiceX, OchoiceX,
        EmoveX, DestroyX, DupX, CopyX, WasmovedX, SinkhX, TraceX, CurlyatX, PragmaxX, QuotedX, TabconstrX,
        InstanceofX, ProccallX, InternalTypeNameX, InternalFieldPairsX, FailedX, IsX, EnvpX, DelayX, Delay0X, SuspendX, ToClosureX,
@@ -1846,8 +2017,8 @@ proc trExpr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
       #skip n
     of NilX:
       # `(nil T)` — the frontend types every `nil` (see `trNil` in derefs.nim)
-      # and the type slot is a TYPE, not an expression. Keep it: it is what
-      # tells `intramodinliner`, which substitutes a literal argument at each
+      # and the type slot is a type, not an expression. Keep it: it is what
+      # tells `inliner`, which substitutes a literal argument at each
       # use, what the pointer it splices actually is.
       takeInto dest, n:
         if n.hasMore:
@@ -1859,8 +2030,13 @@ proc trExpr(c: var EContext; dest: var TokenBuf; n: var Cursor) =
         while n.hasMore:
           trExpr c, dest, n
       dest.addParRi()
-    of CanFormCyclesX:
-      bug "`canFormCycles` is folded by derefs"
+    of DefinedX:
+      # `(defined "linux" "bsd")` (`.feature: "totalWhens"`): Leng's own
+      # platform test, folded by the backend. Its labels are raw string
+      # literals, not Nimony `string` values.
+      takeTree dest, n
+    of CanFormCyclesX, SupportsCopyMemX:
+      bug "`canFormCycles`/`supportsCopyMem` is folded by derefs"
     of SizeofX, AlignofX, OffsetofX:
       dest.addParLe(n.cursorTagId, n.info)
       n.into:
@@ -1921,6 +2097,8 @@ proc trLocal(c: var EContext; dest: var TokenBuf; n: var Cursor; tag: SymKind; m
       c.resultSym = s
     skipExportMarker c, n
     let pinfo = n.info
+    # The program sees to these itself, see `contracts_fir`.
+    let ownsValue = hasPragma(n, NoinitP) or hasPragma(n, ImportcP) or hasPragma(n, ImportcppP)
     let prag = parsePragmas(c, dest, n)
 
     dest.addSymDef(s, sinfo)
@@ -1932,9 +2110,6 @@ proc trLocal(c: var EContext; dest: var TokenBuf; n: var Cursor; tag: SymKind; m
     if ThreadvarP in prag.flags:
       setTagAt(dest, toPatch, globalTags.registerTag("tvar"))
       symKind = TvarY
-    elif GlobalP in prag.flags:
-      setTagAt(dest, toPatch, globalTags.registerTag("gvar"))
-      symKind = GvarY
 
     if prag.align != 0:
       dest.addKeyVal genPragmas, "align", prag.align, pinfo
@@ -1948,11 +2123,15 @@ proc trLocal(c: var EContext; dest: var TokenBuf; n: var Cursor; tag: SymKind; m
       dest.addKey genPragmas, "stack", pinfo
     if constRef:
       dest.addKey genPragmas, "constref", pinfo
+    if symKind == GvarY and not ownsValue:
+      let res = tryLoadSym(s0)
+      addNoZero c, dest, genPragmas,
+                (if res.status == LacksNothing: asLocal(res.decl).typ else: n), pinfo
     closeGenPragmas dest, genPragmas
 
     let typAt = n
     trType c, dest, n
-    # Type queries during traversal walk INPUT trees, which carry the
+    # Type queries during traversal walk input trees, which carry the
     # original name — register that; the renamed symbol answers queries
     # against the emitted tree (the hoisted decl itself).
     c.typeCache.registerLocal(s0, symKind, typAt, n)
@@ -1991,40 +2170,355 @@ proc trJmp(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     dest.addSymUse(lab, info)
     dest.addParRi()
 
-proc trIte(c: var EContext; dest: var TokenBuf; n: var Cursor) =
-  ## `(ite cond then else|.)` becomes an `if`: Leng's back ends and optimizer
-  ## passes read `if`.
-  let info = n.info
-  n.into:
-    dest.copyIntoKind IfS, info:
-      dest.copyIntoKind ElifU, info:
-        trExpr c, dest, n
-        trStmt c, dest, n
-      if n.isDotToken:
-        inc n
-      else:
-        dest.copyIntoKind ElseU, info:
-          trStmt c, dest, n
-
-proc trLoop(c: var EContext; dest: var TokenBuf; n: var Cursor) =
-  ## `(loop (scope BODY (continue .)))` becomes `while true: BODY`. Falling
-  ## off the body is the back-edge; every exit is a `jmp` past the loop.
-  let info = n.info
-  n.into:
-    dest.copyIntoKind WhileS, info:
-      dest.addParPair TrueX, info
-      assert n.stmtKind in {StmtsS, ScopeS}, "loop body expected"
-      c.typeCache.openScope()
-      dest.addParLe(n.cursorTagId, n.info)
+proc trStmtList(c: var EContext; dest: var TokenBuf; n: var Cursor) =
+  ## Body of a branch, case arm or loop: Leng wants `(stmts …)`, but a lifted
+  ## hook bypasses the destroyer and still has a bare `(scope …)` here.
+  if n.stmtKind == ScopeS:
+    let info = n.info
+    c.typeCache.openScope()
+    dest.copyIntoKind StmtsS, info:
       n.into:
         while n.hasMore:
-          if n.stmtKind == ContinueS:
-            skip n, ContinueS
-            assert not n.hasMore, "`continue` is only the loop's trailing back-edge"
-          else:
-            trStmt c, dest, n
+          trListMember c, dest, n
+    c.typeCache.closeScope()
+  else:
+    trStmt c, dest, n
+
+proc trIte(c: var EContext; dest: var TokenBuf; n: var Cursor) =
+  ## `(ite cond then else|.)` stays Leng's `ite` (nimony#2984), except in an
+  ## `{.assembler.}` body: that is arkham's transliteration path, which reads
+  ## `if`.
+  let info = n.info
+  let asIte = not c.inAsmBody
+  n.into:
+    if asIte:
+      dest.addParLe(TagId(IteTagId), info)
+      trExpr c, dest, n
+      trStmtList c, dest, n
+      if n.isDotToken:
+        dest.addDotToken()
+        inc n
+      else:
+        trStmtList c, dest, n
       dest.addParRi()
-      c.typeCache.closeScope()
+    else:
+      dest.copyIntoKind IfS, info:
+        dest.copyIntoKind ElifU, info:
+          trExpr c, dest, n
+          trStmtList c, dest, n
+        if n.isDotToken:
+          inc n
+        else:
+          dest.copyIntoKind ElseU, info:
+            trStmtList c, dest, n
+
+let rotateEnabled = not existsEnv("SHOGGOTH_NO_ROTATE")
+  ## Bisection switch for `rotateLoop`.
+
+const
+  RotateMaxCondTokens = 24
+    ## A rotated loop evaluates its condition in two places; this is how big a
+    ## condition may be to be worth the copy.
+  RotateMaxPreTokens = 48
+    ## The same for the statements that compute it (`PRE` in `rotateLoop`).
+
+func isTag(n: Cursor; t: TagEnum): bool {.inline.} =
+  n.hasMore and n.kind == TagLit and n.cursorTagId == TagId(t)
+
+func peelSingle(n: Cursor): Cursor =
+  ## Through `(stmts X)`/`(scope X)` wrappers with exactly one child.
+  result = n
+  while result.isTag(StmtsTagId) or result.isTag(ScopeTagId):
+    var it = result.childCursor
+    if not it.hasMore: return
+    let only = it
+    skip it
+    if it.hasMore: return
+    result = only
+
+func rotatableCond(n: Cursor; budget: var int): bool =
+  ## `(continue X)`'s condition: no call, no write, no flag read. A load is
+  ## fine: the rotated loop evaluates `X` exactly as often as before.
+  dec budget
+  if budget < 0: return false
+  if not n.hasMore: return true
+  if n.kind != TagLit: return true
+  let t = n.cursorTagId
+  if t == TagId(CallTagId) or t == TagId(OvfTagId) or t == TagId(ErrvTagId) or
+     t == TagId(InstrTagId): return false
+  result = true
+  var it = n.childCursor
+  while it.hasMore and result:
+    result = rotatableCond(it, budget)
+    skip it
+
+proc exitJmpTo(arm: Cursor; exitLab: SymId): bool =
+  ## Is `arm` just `(jmp exitLab)`, possibly in `(stmts)`/`(scope)` wrappers?
+  let j = peelSingle(arm)
+  result = j.isTag(JmpTagId) and j.childCursor.kind == Symbol and
+           j.childCursor.symId == exitLab
+
+proc collectDefs(n: Cursor; ren: var Table[SymId, SymId]; c: var EContext) =
+  ## A fresh name for every `SymbolDef` under `n`.
+  if not n.hasMore: return
+  if n.kind == SymbolDef:
+    if not ren.hasKey(n.symId):
+      ren[n.symId] = pool.symId("`rot." & $c.getTmpId)
+  elif n.kind == TagLit:
+    var it = n.childCursor
+    while it.hasMore:
+      collectDefs(it, ren, c)
+      skip it
+
+proc copyRenamed(dest: var TokenBuf; n: Cursor; ren: Table[SymId, SymId]) =
+  if not n.hasMore: return
+  case n.kind
+  of SymbolDef:
+    dest.addSymDef(ren.getOrDefault(n.symId, n.symId), n.info)
+  of Symbol:
+    dest.addSymUse(ren.getOrDefault(n.symId, n.symId), n.info)
+  of TagLit:
+    if n.isTag(DotTagId) or n.isTag(KvTagId):
+      # a field shares its symbol with a local of the same name, not its
+      # identity: only the object of a `dot` and the value of a `kv` are renamed
+      let fieldAt = if n.isTag(DotTagId): 1 else: 0
+      dest.addParLe(n.cursorTagId, n.info)
+      var it = n.childCursor
+      var i = 0
+      while it.hasMore:
+        if i == fieldAt: dest.addSubtree it
+        else: copyRenamed(dest, it, ren)
+        skip it
+        inc i
+      dest.addParRi()
+    else:
+      dest.addParLe(n.cursorTagId, n.info)
+      var it = n.childCursor
+      while it.hasMore:
+        copyRenamed(dest, it, ren)
+        skip it
+      dest.addParRi()
+  else:
+    dest.addSubtree n
+
+proc collectLabels(n: Cursor; labels: var HashSet[SymId]) =
+  if not n.hasMore or n.kind != TagLit: return
+  if n.isTag(LabTagId):
+    let l = n.childCursor
+    if l.kind == SymbolDef: labels.incl l.symId
+    return
+  var it = n.childCursor
+  while it.hasMore:
+    collectLabels(it, labels)
+    skip it
+
+proc jumpsInto(n: Cursor; labels: HashSet[SymId]): bool =
+  if not n.hasMore or n.kind != TagLit: return false
+  if n.isTag(JmpTagId):
+    let t = n.childCursor
+    return t.kind == Symbol and t.symId in labels
+  result = false
+  var it = n.childCursor
+  while it.hasMore and not result:
+    result = jumpsInto(it, labels)
+    skip it
+
+func flattenStmts(n: Cursor; dest: var seq[Cursor]) =
+  ## `n`, or its children when it is a `(stmts …)`: a `stmts` wrapper is no
+  ## scope, so what it declares is as visible as its siblings' declarations.
+  if n.isTag(StmtsTagId):
+    var it = n.childCursor
+    while it.hasMore:
+      flattenStmts(it, dest)
+      skip it
+  else:
+    dest.add n
+
+func subtreeTokens(n: Cursor): int =
+  result = 1
+  if n.hasMore and n.kind == TagLit:
+    var it = n.childCursor
+    while it.hasMore:
+      result += subtreeTokens(it)
+      skip it
+
+proc rotateLoop(c: var EContext; dest: var TokenBuf; start: int; exitLab: SymId): bool =
+  ## Rewrite the `(loop …)` just emitted at `dest[start..]` into a guarded
+  ## bottom-tested loop (nimony#2984). A `while` lowers to one of
+  ##
+  ##   (loop (stmts PRE* (ite C T (jmp Lx)) (lab L)* (continue .)))      (lab Lx)
+  ##   (loop (stmts PRE* (ite X (jmp Lx) .) REST* (continue .)))          (lab Lx)
+  ##
+  ## where `PRE` computes the condition (a call is bound to a temp there). The
+  ## rotated forms are
+  ##
+  ##   PRE (ite C (stmts (loop (stmts T (lab L)* PRE' (continue C)))) .)
+  ##   PRE (ite X (stmts (jmp Lx)) .) (loop (stmts REST* PRE' (continue (not X))))
+  ##
+  ## `PRE` and `C` run exactly as often and in the same order as before: once in
+  ## front of the loop, then once after every body. `PRE'` is `PRE` writing the
+  ## same variables — its top-level declarations (seen through `stmts`, which is
+  ## no scope) become assignments, so the body still reads them — with its
+  ## labels and its declarations inside a `scope` renamed. `Lx` must be what follows the loop:
+  ## leaving through the `continue` falls out to the next statement. The guard is
+  ## the loop's pre-header: whatever runs there runs only when the loop does.
+  result = false
+  var tmp = createTokenBuf(64)
+  block build:
+    let loop = cursorAt(dest, start)
+    let body = loop.childCursor                  # (stmts …)
+    if not body.isTag(StmtsTagId): break build
+    var stmts: seq[Cursor] = @[]
+    var it = body.childCursor
+    while it.hasMore:
+      stmts.add it
+      skip it
+    if stmts.len < 2: break build
+    let cont = stmts[^1]
+    if not cont.isTag(ContinueTagId) or cont.childCursor.kind != DotToken: break build
+    # the first statement that tests for the exit
+    var k = -1
+    var exitInThen = false
+    for i in 0 ..< stmts.len - 1:
+      let t = peelSingle(stmts[i])
+      if t.isTag(IteTagId):
+        var parts = t.childCursor
+        skip parts                               # the condition
+        let thenArm = parts
+        skip parts
+        let hasElse = parts.hasMore and parts.kind != DotToken
+        if hasElse and exitJmpTo(parts, exitLab):
+          k = i                                  # (ite C T (jmp Lx)): T is the body
+          for j in i + 1 ..< stmts.len - 1:
+            if not stmts[j].isTag(LabTagId): k = -1   # only labels may follow
+          break
+        if not hasElse and exitJmpTo(thenArm, exitLab):
+          k = i
+          exitInThen = true
+          break
+    if k < 0: break build
+    let test = peelSingle(stmts[k])
+    var parts = test.childCursor
+    let cond = parts
+    skip parts
+    let thenArm = parts
+    var budget = RotateMaxCondTokens
+    if not rotatableCond(cond, budget): break build
+    var preTokens = 0
+    for i in 0 ..< k: preTokens += subtreeTokens(stmts[i])
+    if preTokens > RotateMaxPreTokens: break build
+    # A jump from PRE into the rest of the body would become a backward jump
+    # (from PRE') and a jump into the loop (from the guard's copy).
+    var restLabels = initHashSet[SymId]()
+    for j in k ..< stmts.len - 1: collectLabels(stmts[j], restLabels)
+    for i in 0 ..< k:
+      if jumpsInto(stmts[i], restLabels): break build
+    # PRE': fresh names for everything PRE defines below its top level, and for
+    # its top-level labels; its top-level variables stay what they are.
+    var pre: seq[Cursor] = @[]
+    for i in 0 ..< k: flattenStmts(stmts[i], pre)
+    var ren = initTable[SymId, SymId]()
+    for s in pre:
+      if s.isTag(VarTagId):
+        var ch = s.childCursor
+        skip ch; skip ch; skip ch                 # name, pragmas, type
+        collectDefs(ch, ren, c)
+      else:
+        collectDefs(s, ren, c)
+    let info = test.info
+    # PRE, then the guard
+    for i in 0 ..< k: tmp.addSubtree stmts[i]
+    if exitInThen:
+      tmp.addSubtree stmts[k]                    # the exit test itself is the guard
+    else:
+      tmp.addParLe(TagId(IteTagId), info)
+      tmp.addSubtree cond
+      tmp.addParLe(TagId(StmtsTagId), info)
+    tmp.addParLe(TagId(LoopTagId), loop.info)
+    tmp.addParLe(TagId(StmtsTagId), body.info)
+    if exitInThen:
+      for j in k + 1 ..< stmts.len - 1: tmp.addSubtree stmts[j]
+    else:
+      tmp.addSubtree thenArm
+      for j in k + 1 ..< stmts.len - 1: tmp.addSubtree stmts[j]
+    for s in pre:                                # PRE'
+      if s.isTag(VarTagId):
+        var ch = s.childCursor
+        let name = ch
+        skip ch; skip ch; skip ch                 # name, pragmas, type
+        if ch.hasMore and ch.kind != DotToken:
+          tmp.addParLe(TagId(AsgnTagId), s.info)
+          tmp.addSymUse(name.symId, name.info)
+          copyRenamed(tmp, ch, ren)
+          tmp.addParRi()
+      else:
+        copyRenamed(tmp, s, ren)
+    tmp.addParLe(TagId(ContinueTagId), info)
+    if exitInThen:
+      tmp.addParLe(TagId(NotTagId), info)
+      copyRenamed(tmp, cond, ren)
+      tmp.addParRi()
+    else:
+      copyRenamed(tmp, cond, ren)
+    tmp.addParRi()                              # continue
+    tmp.addParRi()                              # stmts
+    tmp.addParRi()                              # loop
+    if not exitInThen:
+      tmp.addParRi()                            # the guard's stmts
+      tmp.addDotToken()
+      tmp.addParRi()                            # ite
+    result = true
+  if result:
+    dest.shrink start
+    dest.addBuffer tmp
+
+proc trLoop(c: var EContext; dest: var TokenBuf; n: var Cursor) =
+  ## `(loop (scope BODY (continue .)))` becomes Leng's `(loop (stmts BODY
+  ## (continue .)))`, rotated when it is a `while` (`rotateLoop`), or
+  ## `while true: BODY` in an `{.assembler.}` body (see `trIte`). Every exit is
+  ## a `jmp` past the loop.
+  let info = n.info
+  let asLoop = not c.inAsmBody                    # see `trIte`
+  let start = dest.len
+  var exitLab = SymId(0)                          # the `(lab Lx)` after the loop
+  block:
+    var after = n
+    skip after
+    if after.hasMore and after.isTagLit and after.stmtKind == LabS:
+      let l = after.childCursor
+      if l.isSymbolDef: exitLab = l.symId
+  n.into:
+    if asLoop:
+      dest.addParLe(TagId(LoopTagId), info)
+    else:
+      dest.addParLe(WhileS, info)
+      dest.addParPair TrueX, info
+    assert n.stmtKind in {StmtsS, ScopeS}, "loop body expected"
+    c.typeCache.openScope()
+    dest.addParLe(StmtsS, n.info)
+    var sawContinue = false
+    n.into:
+      while n.hasMore:
+        if n.stmtKind == ContinueS:
+          let cinfo = n.info
+          skip n, ContinueS
+          assert not n.hasMore, "`continue` is only the loop's trailing back-edge"
+          sawContinue = true
+          if asLoop:
+            dest.addParLe(TagId(ContinueTagId), cinfo)
+            dest.addDotToken()
+            dest.addParRi()
+        else:
+          trListMember c, dest, n
+    if asLoop and not sawContinue:
+      dest.addParLe(TagId(ContinueTagId), info)
+      dest.addDotToken()
+      dest.addParRi()
+    dest.addParRi()
+    c.typeCache.closeScope()
+    dest.addParRi()
+  if asLoop and exitLab != SymId(0) and rotateEnabled:
+    discard rotateLoop(c, dest, start, exitLab)
 
 include stringcases
 
@@ -2032,7 +2526,7 @@ proc trStringCase(c: var EContext; dest: var TokenBuf; n: var Cursor): bool =
   var nb = n
   inc nb
   let selectorType = getType(c.typeCache, nb)
-  if isSomeStringType(selectorType):
+  if isSomeStringType(selectorType) or selectorType.typeKind == FloatT:
     transformStringCase(c, dest, n)
     result = true
   else:
@@ -2048,10 +2542,10 @@ proc trCase(c: var EContext; dest: var TokenBuf; n: var Cursor) =
       of OfU:
         takeInto dest, n:
           trBranchRanges c, dest, n
-          trStmt c, dest, n
+          trStmtList c, dest, n
       of ElseU:
         takeInto dest, n:
-          trStmt c, dest, n
+          trStmtList c, dest, n
       of NilU, NotnilU, KvU, VvU, RangeU, RangesU, ParamU, StaticParamU,
           TypevarU, StaticTypevarU, EfldU, FldU, WhenU, ElifU, TypevarsU, CaseU,
           StmtsU, ParamsU, PragmasU, EitherU, JoinU,
@@ -2076,18 +2570,17 @@ proc trRaise(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     dest.addParRi(n.endInfo)
 
 proc trTry(c: var EContext; dest: var TokenBuf; n: var Cursor) =
-  ## Only the `try`/`finally` that `cps` builds for the `corofor` trampoline
-  ## still reaches codegen — the `eraiser` lowers every source-level one to
-  ## `lab`/`jmp` long before here. It has no handlers and nothing in it raises,
-  ## so "run the body, then the finally" is the whole translation.
+  ## No `try` reaches codegen: the `eraiser` lowers every one to `lab`/`jmp`
+  ## long before here and no later pass builds one. This would translate one
+  ## without handlers in which nothing raises: the body, then the finally.
   let tryStart = n
   n = sub(n)
-  trStmt c, dest, n
+  trStmtList c, dest, n
   if n.substructureKind == ExceptU:
     error c, "BUG: `except` should have been lowered by the eraiser: ", n
   if n.substructureKind == FinU:
     n.into:
-      trStmt c, dest, n
+      trStmtList c, dest, n
   n = tryStart; skip n
 
 proc trStmt(c: var EContext; dest: var TokenBuf; n: var Cursor; mode = TraverseInner) =
@@ -2112,32 +2605,32 @@ proc trStmt(c: var EContext; dest: var TokenBuf; n: var Cursor; mode = TraverseI
       n.into:
         skip n
         while n.hasMore:
-          trStmt c, dest, n, mode
+          trListMember c, dest, n, mode
     of AlwaysS:
       # A replicated `finally`: meta information for now, so `lengc` and
       # `arkham` get its statements without the wrapper.
       n.into:
         while n.hasMore:
-          trStmt c, dest, n, mode
+          trListMember c, dest, n, mode
     of StmtsS:
       if mode == TraverseTopLevel:
         n.into:
           while n.hasMore and n.kind != EofToken:
-            trStmt c, dest, n, mode
+            trListMember c, dest, n, mode
       else:
         takeInto dest, n:
           while n.hasMore:
-            trStmt c, dest, n, mode
+            trListMember c, dest, n, mode
     of ScopeS:
       c.typeCache.openScope()
       if mode == TraverseTopLevel:
         n.into:
           while n.hasMore and n.kind != EofToken:
-            trStmt c, dest, n, mode
+            trListMember c, dest, n, mode
       else:
         takeInto dest, n:
           while n.hasMore:
-            trStmt c, dest, n, mode
+            trListMember c, dest, n, mode
       c.typeCache.closeScope()
     of VarS, LetS, CursorS, PatternvarS:
       trLocal c, dest, n, VarY, mode, SymId(0)
@@ -2151,11 +2644,7 @@ proc trStmt(c: var EContext; dest: var TokenBuf; n: var Cursor; mode = TraverseI
       # always at module level: `finalir.toFinalIr` moves every const there
       trLocal c, dest, n, ConstY, mode, SymId(0)
     of CallKindsS:
-      dest.addParLe(applicationTag(n), n.info)
-      n.into:
-        while n.hasMore:
-          trExpr c, dest, n
-        dest.addParRi(n.endInfo)
+      trApplication c, dest, n
     of EmitS, AsmS:
       takeInto dest, n:
         while n.hasMore:
@@ -2199,7 +2688,7 @@ proc trStmt(c: var EContext; dest: var TokenBuf; n: var Cursor; mode = TraverseI
             trStmt c, dest, n             # the body
       else:
         error c, "BUG: not eliminated: ", n
-    of YldS, ForS, CoroforS, InclS, ExclS, DeferS, UnpackdeclS,
+    of YldS, ForS, CoroforS, InclS, ExclS, IncS, DecS, DeferS, UnpackdeclS,
        BlockS, IfS:
       error c, "BUG: not eliminated: ", n
     of TryS:
@@ -2231,7 +2720,7 @@ proc trStmt(c: var EContext; dest: var TokenBuf; n: var Cursor; mode = TraverseI
         trTypeDecl c, dest, n, mode
     of ContinueS, WhenS:
       error c, "unreachable: ", n
-    of PragmasS, AssumeS, AssertS:
+    of PragmasS, AssumeS, AssertS, InvariantS:
       skip n, SkipFull
   else:
     assert n.hasMore
@@ -2245,7 +2734,8 @@ proc transformInlineRoutines(c: var EContext; dest: var TokenBuf; n: var Cursor)
   toTransform.copyIntoKind StmtsS, n.info:
     takeTree(toTransform, n)
   var t = beginRead(toTransform)
-  var dest = transform(c, t, c.main, c.bits)
+  let main = c.main
+  var dest = transform(c, t, main, c.bits)
   var d = beginRead(dest)
 
   inc d # skips (stmts
@@ -2267,7 +2757,7 @@ proc makeOutput(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo): Tok
   # Close the stmts wrapper
   result.addParRi()
 
-proc libCandidates(s: string; dest: var seq[string]) =
+func libCandidates(s: string; dest: var seq[string]) =
   ## Expand a dynlib name pattern like "libX11.so(|.6)" into the concrete
   ## candidate names to try, mirroring Nim's `system/dynlib.libCandidates`.
   ## A single `(a|b|...)` group is expanded here; recursion handles any
@@ -2313,16 +2803,91 @@ proc emitDynlibLoad(dest: var TokenBuf; loadSym, stepSym: SymId;
     dest.addStrLit candidates[idx]
     dest.addParRi()
 
+proc addDynlibHandle(c: var EContext; dest: var TokenBuf; dynlib: string; info: NifLineInfo) =
+  ## `nimDynlibCheck(<candidate chain>, "<original pattern>")`: the loaded library, or the
+  ## end of the program with a message. The alternatives of a pattern like
+  ## "libX11.so(|.6)" are expanded here, at compile time.
+  var candidates: seq[string] = @[]
+  libCandidates(dynlib, candidates)
+  let loadSym = pool.symId(getCompilerProc(c, "nimLoadLibrary", false))
+  let stepSym = pool.symId(getCompilerProc(c, "nimDynlibLoadStep", false))
+  dest.addParLe("call", info)
+  dest.addSymUse(pool.symId(getCompilerProc(c, "nimDynlibCheck", false)), info)
+  emitDynlibLoad(dest, loadSym, stepSym, candidates, candidates.len-1, info)
+  dest.addStrLit dynlib
+  dest.addParRi()
+
+proc openDynlibBinding(c: var EContext; dest: var TokenBuf; varName, typeSym: SymId; info: NifLineInfo) =
+  ## `(asgn varName (cast T (call nimGetProcAddr`; the library and the name follow.
+  dest.addParLe("asgn", info)
+  dest.addSymUse(varName, info)
+  dest.addParLe("cast", info)
+  dest.addSymUse(typeSym, info)
+  dest.addParLe("call", info)
+  dest.addSymUse(pool.symId(getCompilerProc(c, "nimGetProcAddr", false)), info)
+
+proc closeDynlibBinding(dest: var TokenBuf; procName: string) =
+  dest.addStrLit procName
+  dest.addParRi()   # call
+  dest.addParRi()   # cast
+  dest.addParRi()   # asgn
+
+proc addLateBinding(c: var EContext; dest: var TokenBuf; decl: Cursor; prag: CollectedPragmas;
+                    varName, typeSym: SymId): SymId =
+  ## A proc with the signature of the external one. It binds `varName` and calls through it.
+  ## `varName` starts with its address. In a program that starts, the init proc replaces it
+  ## before anybody calls. One that gets this module by `nifexec reload` does not run the
+  ## init proc again, so there the first call does it.
+  # Named after the external proc: a reload finds the new version of a proc by its name.
+  # With another library or another name in it this is another proc, and `nifasm`
+  # (`bindingOf`) then has `varName` start again.
+  let name = pool.syms[varName]
+  let dot = name.find('.')
+  result = pool.symId(name.substr(0, dot-1) & "`late" &
+                      uhashBase36(pool.strings[prag.dynlib] & "\n" & pool.strings[prag.extern]) &
+                      name.substr(dot))
+  let info = decl.info
+  var n = sub(decl)
+  skip n # name
+  dest.addParLe("proc", info)
+  dest.addSymDef(result, info)
+  var args: seq[SymId] = @[]
+  if n.isTagLit:
+    var p = sub(n)
+    while p.hasMore:
+      args.add sub(p).symId
+      skip p
+  dest.addSubtree n
+  skip n
+  let returns = not n.isDotToken and n.typeKind != VoidT
+  dest.addSubtree n
+  var genPragmas = openGenPragmas()
+  if prag.callConv != NoCallConv: dest.addKey genPragmas, $prag.callConv, info
+  dest.addKey genPragmas, "noinline", info
+  closeGenPragmas dest, genPragmas
+  dest.addParLe("stmts", info)
+  openDynlibBinding c, dest, varName, typeSym, info
+  addDynlibHandle c, dest, pool.strings[prag.dynlib], info
+  closeDynlibBinding dest, pool.strings[prag.extern]
+  if returns: dest.addParLe("ret", info)
+  dest.addParLe("call", info)
+  dest.addSymUse(varName, info)
+  for a in args: dest.addSymUse(a, info)
+  dest.addParRi()
+  if returns: dest.addParRi()
+  dest.addParRi()   # stmts
+  dest.addParRi()   # proc
+
 proc initDynlib(c: var EContext; dest: var TokenBuf; initDest: var TokenBuf;
                 rootInfo: NifLineInfo) =
   ## Emit the `dynlib` bindings: one handle global per library plus one
-  ## function-pointer global per proc pulled from it. Resolving either is CODE
+  ## function-pointer global per proc pulled from it. Resolving either is code
   ## (`nimLoadLibrary` / `nimGetProcAddr`), so the declaration goes to `dest` with
-  ## NO value and the resolution to `initDest` as an assignment — the same split
+  ## no value and the resolution to `initDest` as an assignment — the same split
   ## `trToplevel` makes for a module-level `var` with a non-static initializer, and
   ## the reason no backend needs a rule for when a global's initializer runs.
   ##
-  ## `initDest` is spliced into the module's init proc BEFORE the module's own
+  ## `initDest` is spliced into the module's init proc before the module's own
   ## top-level code, so the bindings are resolved before anything can call through
   ## one. (They used to live in the initializer so that a library nothing pulls
   ## from would die with its globals in DCE; as statements they are roots, and the
@@ -2335,19 +2900,6 @@ proc initDynlib(c: var EContext; dest: var TokenBuf; initDest: var TokenBuf;
     let dynlib = pool.strings[key]
     var tmp = pool.symId("Dl." & dynlib & "." & $getTmpId(c) & "." & c.main)
 
-    # Expand the dynlib name pattern at compile time (e.g. "libX11.so(|.6)"
-    # -> ["libX11.so", "libX11.so.6"]) and load the library handle from the
-    # first candidate that succeeds. The whole expression lives in `tmp`'s
-    # initializer (never referenced at top level), so the library load stays
-    # subject to dead-code elimination: if every proc pulled from it is dead,
-    # `tmp` is dead too and nothing is loaded.
-    var candidates: seq[string] = @[]
-    libCandidates(dynlib, candidates)
-
-    let loadSym = pool.symId(getCompilerProc(c, "nimLoadLibrary", false))
-    let stepSym = pool.symId(getCompilerProc(c, "nimDynlibLoadStep", false))
-    let checkSym = pool.symId(getCompilerProc(c, "nimDynlibCheck", false))
-
     dest.addParLe("gvar", rootInfo)
     dest.addSymDef(tmp, rootInfo)
     dest.addDotToken()
@@ -2355,51 +2907,44 @@ proc initDynlib(c: var EContext; dest: var TokenBuf; initDest: var TokenBuf;
     dest.addParLe("void", rootInfo)
     dest.addParRi()
     dest.addParRi()
-    dest.addDotToken()   # no value: the handle is resolved by the init proc
+    dest.addParLe("nil", rootInfo)   # until the init proc has resolved the handle
+    dest.addParRi()
     dest.addParRi()   # close gvar
 
     # (asgn tmp (call nimDynlibCheck <candidate chain> "<original pattern>"))
     initDest.addParLe("asgn", rootInfo)
     initDest.addSymUse(tmp, rootInfo)
-    initDest.addParLe("call", rootInfo)
-    initDest.addSymUse(checkSym, rootInfo)
-    emitDynlibLoad(initDest, loadSym, stepSym, candidates, candidates.len-1, rootInfo)
-    initDest.addStrLit dynlib
-    initDest.addParRi()   # close nimDynlibCheck call
+    addDynlibHandle c, initDest, dynlib, rootInfo
     initDest.addParRi()   # close asgn
 
     # nimGetProcAddr
-    for (varName, val, typeSym) in vals:
-      let procName = pool.strings[val]
+    for (varName, val, typeSym, late) in vals:
       dest.addParLe("gvar", rootInfo)
       dest.addSymDef(varName, rootInfo)
       dest.addDotToken()
       dest.addSymUse(typeSym, rootInfo)
-      dest.addDotToken() # no value: resolved by the init proc, right below
+      # resolved by the init proc, right below
+      if late != SymId(0): dest.addSymUse(late, rootInfo)
+      else: dest.addDotToken()
       dest.addParRi()
 
       # (asgn varName (cast T (call nimGetProcAddr tmp "procName")))
-      initDest.addParLe("asgn", rootInfo)
-      initDest.addSymUse(varName, rootInfo)
-      initDest.addParLe("cast", rootInfo)
-      initDest.addSymUse(typeSym, rootInfo)
-      initDest.addParLe("call", rootInfo)
-      initDest.addSymUse(pool.symId(getCompilerProc(c, "nimGetProcAddr", false)), rootInfo)
+      openDynlibBinding c, initDest, varName, typeSym, rootInfo
       initDest.addSymUse(tmp, rootInfo) # library
-      initDest.addStrLit procName # proc name
-      initDest.addParRi()   # close call
-      initDest.addParRi()   # close cast
-      initDest.addParRi()   # close asgn
+      closeDynlibBinding initDest, pool.strings[val]
   c.dynlibs = move dynlibs
 
-proc initProcName(moduleSuffix: string): string =
+func initProcName(moduleSuffix: string): string =
   "`ini.0." & moduleSuffix
 
-proc genInitProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo; importedSuffixes: seq[string]) =
+proc genInitProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo; initCalls: seq[string]) =
   ## Generate an explicit init proc for this module that:
   ## 1. Guards against double-initialization
-  ## 2. Calls imported modules' init procs in order
+  ## 2. Calls the init procs `initCalls` in order
   ## 3. Contains this module's top-level executable code (via a call from NIFC's init section)
+  ## It is `.noinline`: it runs once, so a copy of it in its importers' init
+  ## procs saves no time and only adds code, which with the copies of its own
+  ## imports' init procs grows with every level of the import graph (#3540).
   let initSym = pool.symId(initProcName(c.main))
   let guardSym = pool.symId("`iniGuard.0." & c.main)
 
@@ -2420,8 +2965,10 @@ proc genInitProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo; imp
   dest.addParRi()
   # return type: void
   dest.addDotToken()
-  # pragmas:
-  dest.addDotToken()
+  dest.addParLe("pragmas", rootInfo)
+  dest.addParLe("noinline", rootInfo)
+  dest.addParRi()
+  dest.addParRi()
   # body:
   dest.addParLe("stmts", rootInfo)
 
@@ -2444,8 +2991,7 @@ proc genInitProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo; imp
   dest.addParRi() # true
   dest.addParRi() # asgn
 
-  # Call each imported module's init proc:
-  for suffix in importedSuffixes:
+  for suffix in initCalls:
     let importInitSym = pool.symId(initProcName(suffix))
     dest.addParLe("call", rootInfo)
     dest.addSymUse(importInitSym, rootInfo)
@@ -2455,6 +3001,62 @@ proc genInitProcEnd(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo) 
   # Close: stmts, proc
   dest.addParRi() # stmts (body)
   dest.addParRi() # proc
+
+proc genEnvironDecls(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo) =
+  ## The C `char` type and the `nimEnviron` global of the entry point (`main`,
+  ## or a library's `NimMain`), which fills it; not on Windows. std/envvars and
+  ## std/posix read `nimEnviron`, never libc's `environ`.
+  # Declare a nodecl importc "char" type alias so argv/cmdLine use plain C `char`
+  # instead of NC8 (unsigned char). The C standard requires char** for main's argv.
+  dest.addParLe("type", rootInfo)
+  dest.addSymDef(pool.symId("`cchar.0." & c.main), rootInfo)
+  dest.addParLe("pragmas", rootInfo)
+  dest.addParLe("importc", rootInfo)
+  dest.addStrLit("char", rootInfo)
+  dest.addParRi() # importc
+  dest.addParLe("nodecl", rootInfo)
+  dest.addParRi() # nodecl
+  dest.addParRi() # pragmas
+  dest.addParLe("i", rootInfo) # body: (i 8)
+  dest.addIntLit(8, rootInfo)
+  dest.addParRi() # i
+  dest.addParRi() # type
+  # (gvar :nimEnviron (pragmas (exportc "nimEnviron")) (ptr (ptr cchar)) .)
+  # Distinct from libc's `environ` on purpose: an exportc `environ` would clash
+  # with libc's, and the libc-free backend has none. The native nifasm entry
+  # passes the kernel-provided env pointer as main's 3rd arg, mirroring argc/argv.
+  dest.addParLe("gvar", rootInfo)
+  dest.addSymDef(pool.symId("`nimEnviron.0." & c.main), rootInfo)
+  dest.addParLe("pragmas", rootInfo)
+  dest.addParLe("exportc", rootInfo)
+  dest.addStrLit("nimEnviron", rootInfo)
+  dest.addParRi() # exportc
+  dest.addParRi() # pragmas
+  dest.addParLe("ptr", rootInfo)
+  dest.addParLe("ptr", rootInfo)
+  dest.addParLe("c", rootInfo)
+  dest.addIntLit(8, rootInfo)
+  dest.addParRi() # c 8
+  dest.addParRi() # inner ptr
+  dest.addParRi() # outer ptr
+  dest.addDotToken() # no init value
+  dest.addParRi() # gvar
+
+proc genEnvironAsgn(c: var EContext; dest: var TokenBuf; src: SymId; rootInfo: NifLineInfo) =
+  # (asgn nimEnviron (cast (ptr (ptr (c 8))) src))
+  dest.addParLe("asgn", rootInfo)
+  dest.addSymUse(pool.symId("`nimEnviron.0." & c.main), rootInfo)
+  dest.addParLe("cast", rootInfo)
+  dest.addParLe("ptr", rootInfo)
+  dest.addParLe("ptr", rootInfo)
+  dest.addParLe("c", rootInfo)
+  dest.addIntLit(8, rootInfo)
+  dest.addParRi() # c 8
+  dest.addParRi() # inner ptr
+  dest.addParRi() # outer ptr
+  dest.addSymUse(src, rootInfo)
+  dest.addParRi() # cast
+  dest.addParRi() # asgn
 
 proc genMainProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo;
                  isWindows: bool) =
@@ -2473,27 +3075,12 @@ proc genMainProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo;
   let ccharSym = pool.symId("`cchar.0." & c.main)
   let cmdCountSym = pool.symId("`cmdCount.0." & c.main)
   let cmdLineSym = pool.symId("`cmdLine.0." & c.main)
-  let nimEnvironSym = pool.symId("`nimEnviron.0." & c.main)
   let argcSym = pool.symId("`argc.0." & c.main)
   let argvSym = pool.symId("`argv.0." & c.main)
   let envpSym = pool.symId("`envp.0." & c.main)
 
   if not isWindows:
-    # Declare a nodecl importc "char" type alias so argv/cmdLine use plain C `char`
-    # instead of NC8 (unsigned char). The C standard requires char** for main's argv.
-    dest.addParLe("type", rootInfo)
-    dest.addSymDef(ccharSym, rootInfo)
-    dest.addParLe("pragmas", rootInfo)
-    dest.addParLe("importc", rootInfo)
-    dest.addStrLit("char", rootInfo)
-    dest.addParRi() # importc
-    dest.addParLe("nodecl", rootInfo)
-    dest.addParRi() # nodecl
-    dest.addParRi() # pragmas
-    dest.addParLe("i", rootInfo) # body: (i 8)
-    dest.addIntLit(8, rootInfo)
-    dest.addParRi() # i
-    dest.addParRi() # type
+    genEnvironDecls(c, dest, rootInfo)
 
     # (gvar :cmdCount (pragmas (exportc "cmdCount")) (i 32) .)
     dest.addParLe("gvar", rootInfo)
@@ -2524,31 +3111,6 @@ proc genMainProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo;
     dest.addIntLit(8, rootInfo)
     dest.addParRi() # c 8
 
-    dest.addParRi() # inner ptr
-    dest.addParRi() # outer ptr
-    dest.addDotToken() # no init value
-    dest.addParRi() # gvar
-
-    # (gvar :nimEnviron (pragmas (exportc "nimEnviron")) (ptr (ptr cchar)) .)
-    # The environment block (`char **`), written by `main` from its 3rd parameter.
-    # Distinct from libc's `environ` ON PURPOSE: this same gvar is emitted for the C
-    # backend too (codegen is shared), and an exportc `environ` would clash with
-    # libc's. The libc-free backend has no `environ`, so std/envvars + std/posix read
-    # `nimEnviron` instead under `-d:nimNativeIo` (on the C backend it's dead — those
-    # modules keep using libc's `environ`). The native nifasm entry passes the
-    # kernel-provided env pointer as main's 3rd arg, mirroring argc/argv.
-    dest.addParLe("gvar", rootInfo)
-    dest.addSymDef(nimEnvironSym, rootInfo)
-    dest.addParLe("pragmas", rootInfo)
-    dest.addParLe("exportc", rootInfo)
-    dest.addStrLit("nimEnviron", rootInfo)
-    dest.addParRi() # exportc
-    dest.addParRi() # pragmas
-    dest.addParLe("ptr", rootInfo)
-    dest.addParLe("ptr", rootInfo)
-    dest.addParLe("c", rootInfo)
-    dest.addIntLit(8, rootInfo)
-    dest.addParRi() # c 8
     dest.addParRi() # inner ptr
     dest.addParRi() # outer ptr
     dest.addDotToken() # no init value
@@ -2627,52 +3189,90 @@ proc genMainProc(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo;
     dest.addParRi() # cast
 
     dest.addParRi() # asgn
-    # (asgn nimEnviron (cast (ptr (ptr cchar)) envp))
-    dest.addParLe("asgn", rootInfo)
-    dest.addSymUse(nimEnvironSym, rootInfo)
-    dest.addParLe("cast", rootInfo)
-    dest.addParLe("ptr", rootInfo)
-    dest.addParLe("ptr", rootInfo)
-    dest.addParLe("c", rootInfo)
-    dest.addIntLit(8, rootInfo)
-    dest.addParRi() # c 8
-    dest.addParRi() # inner ptr
-    dest.addParRi() # outer ptr
-    dest.addSymUse(envpSym, rootInfo)
-    dest.addParRi() # cast
-    dest.addParRi() # asgn
+    genEnvironAsgn(c, dest, envpSym, rootInfo)
   # (call ini.0.modname)
   dest.addParLe("call", rootInfo)
   dest.addSymUse(initSym, rootInfo)
   dest.addParRi() # call
   if c.nativeBackend and not c.crtEntry:
-    # Native image: terminate through system's `cExit(0)` — a DECLARED
-    # cross-module call that flushes the std streams and then reaches
-    # `ExitProcess` (windows) / `_exit` (linux) via the ordinary import
-    # path. The backend synthesizes no process-exit of its own, so it needs
-    # no OS-specific import knowledge for the entry.
+    # Native image: terminate through system's `cExit(programResult)` — a
+    # declared cross-module call that runs exit handlers, flushes the std
+    # streams and then reaches `ExitProcess` (windows) / `_exit` (linux) via
+    # the ordinary import path. The backend synthesizes no process-exit of its
+    # own, so it needs no OS-specific import knowledge for the entry.
     dest.addParLe("call", rootInfo)
     dest.addSymUse(pool.symId(getCompilerProc(c, "cExit")), rootInfo)
-    dest.addIntLit(0, rootInfo)
+    dest.addSymUse(pool.symId(getCompilerProc(c, "programResult")), rootInfo)
     dest.addParRi() # call
   else:
-    # (call nimFlushStdStreams) — flush buffered std streams on normal exit, so
-    # output is not lost when `main` returns without going through `quit`. A
-    # no-op unless `syncio` installed a flush (e.g. under -d:nimNativeIo). The
-    # return goes to crt, whose `exit` flushes C stdio too — the C `main`, and a
+    # (call nimFlushStdStreams) — run exit handlers and flush buffered std
+    # streams on normal exit, so output is not lost when `main` returns without
+    # going through `quit`. A no-op unless `syncio` installed a flush (it
+    # always does) or `std/exitprocs` installed an exit callback. The return
+    # goes to crt, whose `exit` flushes C stdio too — the C `main`, and a
     # native one linked with libc (`crtEntry`).
     dest.addParLe("call", rootInfo)
     dest.addSymUse(pool.symId(getCompilerProc(c, "nimFlushStdStreams")), rootInfo)
     dest.addParRi() # call
-  # (ret 0) — unreachable on the native path (`cExit` is noreturn), kept for a
-  # well-formed proc body; the C `main` returns normally.
+  # (ret programResult) — unreachable on the native path (`cExit` is
+  # noreturn), kept for a well-formed proc body; the C `main` returns normally.
+  # `main` returns a C `int` and `programResult` is an `int`: Leng has no implicit
+  # narrowing, so say it.
   dest.addParLe("ret", rootInfo)
-  dest.addIntLit(0, rootInfo)
+  dest.addParLe("conv", rootInfo)
+  dest.addParLe("i", rootInfo)
+  dest.addIntLit(32, rootInfo)
+  dest.addParRi() # i
+  dest.addSymUse(pool.symId(getCompilerProc(c, "programResult")), rootInfo)
+  dest.addParRi() # conv
   dest.addParRi() # ret
   dest.addParRi() # stmts
   dest.addParRi() # proc
 
-proc isTopLevelDecl(n: Cursor): bool {.inline.} =
+proc genLibMain(c: var EContext; dest: var TokenBuf; rootInfo: NifLineInfo;
+                isWindows: bool) =
+  ## `--app:lib` and `--app:staticlib`: the exported `NimMain` that runs the
+  ## main module's init proc, as Nim 2 emits it. The host calls it before
+  ## anything else; a second call does nothing (the init proc's guard).
+  ## A library gets no `envp`, so `NimMain` fills `nimEnviron` from libc's
+  ## `environ`, which Nim 2 reads in a library too.
+  let environSym = pool.symId("`environ.0." & c.main)
+  if not isWindows:
+    genEnvironDecls(c, dest, rootInfo)
+    # (gvar :environ (pragmas (importc "environ")) (ptr (ptr cchar)) .)
+    dest.addParLe("gvar", rootInfo)
+    dest.addSymDef(environSym, rootInfo)
+    dest.addParLe("pragmas", rootInfo)
+    dest.addParLe("importc", rootInfo)
+    dest.addStrLit("environ", rootInfo)
+    dest.addParRi() # importc
+    dest.addParRi() # pragmas
+    dest.addParLe("ptr", rootInfo)
+    dest.addParLe("ptr", rootInfo)
+    dest.addSymUse(pool.symId("`cchar.0." & c.main), rootInfo)
+    dest.addParRi() # inner ptr
+    dest.addParRi() # outer ptr
+    dest.addDotToken() # no init value
+    dest.addParRi() # gvar
+  dest.addParLe("proc", rootInfo)
+  dest.addSymDef(pool.symId("`NimMain.0." & c.main), rootInfo)
+  dest.addParLe("params", rootInfo)
+  dest.addParRi() # params
+  dest.addDotToken() # return type: void
+  dest.addParLe("pragmas", rootInfo)
+  dest.addParLe("exportc", rootInfo)
+  dest.addStrLit("NimMain", rootInfo)
+  dest.addParRi() # exportc
+  dest.addParRi() # pragmas
+  dest.addParLe("stmts", rootInfo)
+  if not isWindows: genEnvironAsgn(c, dest, environSym, rootInfo)
+  dest.addParLe("call", rootInfo)
+  dest.addSymUse(pool.symId(initProcName(c.main)), rootInfo)
+  dest.addParRi() # call
+  dest.addParRi() # stmts
+  dest.addParRi() # proc
+
+func isTopLevelDecl(n: Cursor): bool {.inline.} =
   ## Returns true for declarations that should stay at the top level
   ## (outside the init proc). Everything else is executable code or
   ## local state that belongs inside the init proc.
@@ -2685,7 +3285,7 @@ proc isTopLevelDecl(n: Cursor): bool {.inline.} =
 const RuntimeVarKinds = {VarY, LetY, ResultY, CursorY, PatternvarY, GvarY, GletY, TvarY, TletY}
 
 proc isStaticInitValue(c: var EContext; n: var Cursor): bool =
-  ## Can the single tree/token at `n` be laid out as STATIC DATA — bytes (plus
+  ## Can the single tree/token at `n` be laid out as static data — bytes (plus
   ## link-time addresses) the loader has in place before any code runs? Advances
   ## past it.
   ##
@@ -2696,7 +3296,7 @@ proc isStaticInitValue(c: var EContext; n: var Cursor): bool =
   ## exactly this predicate (`isStaticConstInit`) and rejects a violation, and the
   ## C/LLVM ones stop needing their hoist into a constructor.
   ##
-  ## An arithmetic node is deliberately NOT static even when both operands are
+  ## An arithmetic node is deliberately not static even when both operands are
   ## literals: C would take `40 + 2` at file scope, but a machine-code backend has
   ## to fold it to emit bytes, and constant folding belongs upstream (nimsem), not
   ## in three backends.
@@ -2705,8 +3305,11 @@ proc isStaticInitValue(c: var EContext; n: var Cursor): bool =
     result = true
     inc n
   of Symbol:
-    # A proc (or another compile-time constant) is a link-time ADDRESS. A runtime
-    # variable would have to be READ, which only code can do.
+    # A symbol means its VALUE, as everywhere else. A proc's value is its address,
+    # fixed at link time; a `const`'s value is its own (static) initializer, which
+    # the backend lays out in place. An ADDRESS of anything else is written
+    # `(addr sym)` — never a bare symbol in a pointer-typed slot. A runtime
+    # variable would have to be read, which only code can do.
     result = c.typeCache.fetchSymKind(n.symId) notin RuntimeVarKinds
     inc n
   of TagLit:
@@ -2721,7 +3324,7 @@ proc isStaticInitValue(c: var EContext; n: var Cursor): bool =
       skip n
     elif n.exprKind in {AddrX, HaddrX}:
       # The address of a global or proc is fixed at link time whatever it holds, so
-      # only the ROOT of the lvalue matters — but a COMPUTED one (`addr a[i]`) is
+      # only the root of the lvalue matters — but a computed one (`addr a[i]`) is
       # not something a linker can bake, so require a bare symbol.
       result = false
       n.into:
@@ -2755,6 +3358,9 @@ proc trToplevel(c: var EContext; dest: var TokenBuf; n: var Cursor) =
   ## Consumes the whole `(stmts …)` node at `n`, including its close.
   n.into:
     while n.hasMore:
+      if n.kind == DotToken:
+        skip n, SkipStmt        # a hole (see `trListMember`), not init-proc code
+        continue
       let sk = n.stmtKind
       if sk in {GvarS, GletS, TvarS, TletS}:
         let tag = if sk in {TvarS, TletS}: TvarY else: GvarY
@@ -2794,7 +3400,7 @@ proc trToplevel(c: var EContext; dest: var TokenBuf; n: var Cursor) =
         swap dest, c.initBody
 
 proc expand*(infile: string; bits: int; bigEndian: bool; flags: set[CheckMode]; isMain: bool; outdir: string; appType = appConsole; native = false; isWindows = defined(windows); crt = false;
-             cycles = false) =
+             isMacos = defined(macosx); cycles = false; inlining = true; checkOnly = false; reloadable = false) =
   let mp = splitModulePath(infile)
   let dir =
     if outdir.len > 0: outdir
@@ -2810,8 +3416,10 @@ proc expand*(infile: string; bits: int; bigEndian: bool; flags: set[CheckMode]; 
     bits: bits,
     bigEndian: bigEndian,
     nativeBackend: native,
+    reloadable: reloadable,
     crtEntry: crt,
     isWindows: isWindows,
+    isMacos: isMacos,
     localDeclCounters: 1000,
     activeChecks: flags,
     liftingCtx: createLiftingCtx(mp.name, bits, cycles = cycles)
@@ -2822,7 +3430,17 @@ proc expand*(infile: string; bits: int; bigEndian: bool; flags: set[CheckMode]; 
 
   var c0 = setupProgram(infile, infile.changeModuleExt ".x.nif", owningBuf, true)
   let cBits = c.bits
-  var dest = transform(c, c0, mp.name, cBits)
+  if reloadable: collectTypes c0, c.sourceTypes
+  var dest = transform(c, c0, mp.name, cBits, checkOnly)
+  if checkOnly:
+    # nifmake needs the node's output to exist; `.x.nif` is the finished module
+    # and must not appear for a module that was only checked.
+    let stamp = c.dir / c.main & ".chk.nif"
+    try:
+      writeFile stamp, ""
+    except:
+      quit "could not write file: " & stamp
+    return
 
   var n = beginRead(dest)
   let rootInfo = n.info
@@ -2837,7 +3455,7 @@ proc expand*(infile: string; bits: int; bigEndian: bool; flags: set[CheckMode]; 
     error c, "expected (stmts) but got: ", n
   swap cdest, toplevels
 
-  # The dynlib bindings' RESOLUTION goes into the init proc ahead of the module's
+  # The dynlib bindings' resolution goes into the init proc ahead of the module's
   # own top-level code (`c.initBody`), so nothing can call through an unresolved
   # function pointer; their declarations stay at top level, in `cdest`.
   var dynlibInit = createTokenBuf(64)
@@ -2849,22 +3467,40 @@ proc expand*(infile: string; bits: int; bigEndian: bool; flags: set[CheckMode]; 
   cdest.add toplevels
   cdest.add c.pending
 
-  # Generate the init proc after all other code so NIFC places it last
-  # in the C file, after all function definitions it may call.
-  let importedSuffixes = c.importedModuleSuffixes
-  genInitProc(c, cdest, rootInfo, importedSuffixes)
-  cdest.add dynlibInit
-  cdest.add c.initBody
-  genInitProcEnd(c, cdest, rootInfo)
+  # The init proc and the init procs it calls are nimsem's decision, recorded
+  # in this module's index (`InitProcInfo`): the importers' nimsem read it
+  # there, to call either this init proc or the ones it forwards to.
+  let index = load(c.main).index
+  var hasInitProc = true
+  var initCalls: seq[string]
+  case index.initInfo
+  of InitUnknown:
+    initCalls = c.importedModuleSuffixes
+  of InitOwnProc:
+    initCalls = index.initCalls
+  of InitForwards:
+    initCalls = index.initCalls
+    if dynlibInit.len > 0 or c.initBody.len > 0:
+      bug "nimsem found no startup code in module " & c.main & ", but hexer did: " & toString(c.initBody) & toString(dynlibInit)
+    hasInitProc = isMain
+  if hasInitProc:
+    # Generate the init proc after all other code so NIFC places it last
+    # in the C file, after all function definitions it may call.
+    genInitProc(c, cdest, rootInfo, initCalls)
+    cdest.add dynlibInit
+    cdest.add c.initBody
+    genInitProcEnd(c, cdest, rootInfo)
 
-  if isMain and appType in {appConsole, appGui}:
-    genMainProc(c, cdest, rootInfo, isWindows)
+  if isMain:
+    case appType
+    of appConsole, appGui: genMainProc(c, cdest, rootInfo, isWindows)
+    of appLib, appStaticLib: genLibMain(c, cdest, rootInfo, isWindows)
 
   # the module's close was consumed by `trToplevel`
   let destfileName = c.dir / c.main & ".x.nif"
 
   var outputBuf = makeOutput(c, cdest, rootInfo)
-  optimizeLengOutput(outputBuf, c.main, c.bits)
+  optimizeLengOutput(outputBuf, c.main, c.bits, inlining)
   # The DCE analysis goes in as the module's first statement, computed from the
   # buffer we are about to write — after the optimizer, whose splices decide
   # which calls survive to be counted. `dceLive` reads that one subtree back

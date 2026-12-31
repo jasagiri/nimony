@@ -25,9 +25,14 @@ when defined(windows):
   import errorcodes / errorcodes_windows
 else:
   import errorcodes / errorcodes_posix
-  # `errno` comes from posix/posix: the libc accessor under useLibc, or the
-  # native global maintained by the freestanding wrappers.
+  # `errno` comes from posix/posix: libc's accessor, or the native global
+  # maintained by the freestanding wrappers.
 {.feature: "lenientnils".}
+
+proc dirExists*(dir: Path): bool {.inline, tags: [ReadDirEffect], sideEffect.} =
+  ## Returns true if the directory `dir` exists. If `dir` is a file, false
+  ## is returned. Follows symlinks.
+  result = dirExists($dir)
 
 proc tryCreateFinalDir*(dir: Path): ErrorCode =
   ## Tries to create the final directory in a path.
@@ -65,6 +70,24 @@ proc createDir*(dir: Path) {.raises.} =
       else:
         raise res
 
+proc existsOrCreateDir*(dir: Path): bool {.raises.} =
+  ## Returns true if the directory `dir` already exists; otherwise creates it
+  ## and returns false.
+  ##
+  ## Does not create parent directories: a missing one is an error, and so is
+  ## a `dir` that exists but is not a directory.
+  ##
+  ## See also:
+  ## * `createDir proc`_
+  ## * `tryCreateFinalDir proc`_
+  let res = tryCreateFinalDir(dir)
+  if res == Success:
+    result = false
+  elif res == NameExists and dirExists(dir):
+    result = true
+  else:
+    raise res
+
 proc tryRemoveFinalDir*(dir: Path): ErrorCode =
   ## Tries to remove the final directory in a path.
   ## In other words, it tries to remove a single directory, not a nested one.
@@ -89,6 +112,7 @@ type
     when defined(windows):
       wimpl: WIN32_FIND_DATA
       handle: Handle
+      pending: bool # `wimpl` holds FindFirstFileW's entry, not yet reported
     else:
       stream: DirStream
     dir: Path
@@ -104,12 +128,13 @@ proc tryOpenDir*(dir: sink Path): DirWalker =
       result.status = windowsToErrorCode getLastError()
     else:
       result.status = Success
+      result.pending = true
   else:
     var dirStr = $result.dir
     let r = openDirStream(result.stream, dirStr.toCString)
     result.status = if r < 0: posixToErrorCode(cint(-r)) else: Success
 
-proc fillDirEntry(w: var DirWalker; e: var DirEntry) =
+func fillDirEntry(w: var DirWalker; e: var DirEntry) =
   when defined(windows):
     let isDir = (w.wimpl.dwFileAttributes.uint32 and FILE_ATTRIBUTE_DIRECTORY) != 0'u32
     let isLink = (w.wimpl.dwFileAttributes.uint32 and FILE_ATTRIBUTE_REPARSE_POINT) != 0'u32
@@ -163,7 +188,8 @@ proc tryNextDir*(w: var DirWalker; e: var DirEntry; skipSpecial = false): bool =
   ## `pcFile`. Windows has none.
   when defined(windows):
     while w.status == Success:
-      if findNextFileW(w.handle, w.wimpl) != 0'i32:
+      if w.pending or findNextFileW(w.handle, w.wimpl) != 0'i32:
+        w.pending = false
         if skipFindData(w.wimpl):
           discard "skip entry"
         else:

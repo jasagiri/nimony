@@ -10,7 +10,7 @@ import nifcoreparse
 import nifbuilder
 import std / [assertions, syncio]
 
-proc sameTokens(a, b: var TokenBuf): bool =
+func sameTokens(a, b: var TokenBuf): bool =
   if a.len != b.len: return false
   for i in 0 ..< a.len:
     if not (a[i] == b[i]): return false
@@ -43,7 +43,9 @@ proc main =
       # ever sees it
       "(stmts self.4. :selfdef.5.)",
       # escapes inside the name, and an operator definition with none at all
-      "(stmts \\5B\\5D=.0.mymod :\\5B\\5D=)"]:
+      "(stmts \\5B\\5D=.0.mymod :\\5B\\5D=)",
+      # a space in a name, also as its first character
+      "(stmts \\20x.0.mymod \\20.x struct\\20x.0 :\\20y.1.mymod \\20z a\\20b)"]:
     var b1 = parseFromBuffer(s, "t")
     assert roundTrips(b1)
 
@@ -106,4 +108,32 @@ proc main =
   assert rendered.extract() == "prefix :tmp.14"
   echo "ok"
 
+proc bigJumpRoundTrip =
+  # #3493: an oversized subtree with line info on its head and children
+  # survives the text round trip.
+  let n = int(InlineJumpCap) div 2 + 5
+  var b1 = createTokenBuf(2 * n + 16)
+  let t = b1.tags.registerTag("big")
+  let f = b1.pool.filenames.getOrIncl("big.nim")
+  b1.openTag t
+  b1.appendLineInfo f, 3'i32, 1'i32
+  for i in 0 ..< n:
+    b1.addIntLit int64(i and 7)
+    b1.appendLineInfo f, 4'i32, int32(i and 63)
+  b1.closeTag()
+  assert b1[1].kind == ExtendedSuffix and b1[2].kind == LineInfoLit
+  var b2 = parseFromBuffer(toString(b1), "t")
+  var c = b2.beginRead()
+  assert c.cursorJump > uint64(InlineJumpCap)
+  assert rawLineInfo(c).line == 3'i32
+  var count = 0
+  c.into:
+    while c.hasMore:
+      assert c.kind == IntLit and intVal(c) == int64(count and 7)
+      assert rawLineInfo(c).col == int32(count and 63)
+      inc count
+      c.inc
+  assert count == n
+
+bigJumpRoundTrip()
 main()

@@ -24,7 +24,7 @@ import ".." / lib / [symparser, intrinsics]
 import nimony_model, builtintypes, decls, asthelpers, programs,
   magics, nifconfig, semdata, sembasics,
   semchecks, semconst, semos, renderer, features, pragmacanon, identstyle,
-  symtabs, typeprops
+  symtabs, typeprops, semuntyped
 
 # --- thin shims forwarding into the sem core via SemContext callbacks ---
 # (const-eval entry points — semBoolExpr, semConstIntExpr, … — come directly
@@ -96,17 +96,6 @@ proc resolveCustomPragma(c: SemContext; n: Cursor): SymId =
     let name = getIdent(n)
     result = if name != StrId(0): c.customPragmaSym(name) else: NoSymId
 
-proc isPreservedCustomPragma(n: Cursor): bool =
-  ## True when `n` is a previously-preserved custom-pragma attachment
-  ## `(pragma <sym>)` (the `pragma` tag with a symbol child), as opposed to the
-  ## bare `(pragma)` marker on a custom-pragma template declaration.
-  if n.isTagLit and n.pragmaKind == PragmaP:
-    var probe = n
-    probe = sub(probe) # bound the peek; `probe` is a copy
-    result = probe.hasMore and probe.isSymbol
-  else:
-    result = false
-
 proc semProposition*(c: var SemContext; dest: var TokenBuf; n: var Cursor; kind: PragmaKind) =
   let prevPhase = c.phase
   if prevPhase != SemcheckBodies:
@@ -154,11 +143,21 @@ proc resolveHeaderPath*(raw: string; currentFile: string; config: NifConfig): st
   result = replaceSubs(raw, resolvedFile, config)
   result = onRaiseQuit toAbsolutePath(result, absoluteParentDir(resolvedFile))
 
-proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma; kind: SymKind) =
+const
+  UsedCheckedKinds = {LetY, VarY, ConstY, CursorY}
+    ## the declarations that carry a `(used)` pragma past sem
+
+proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma;
+                kind: SymKind; checked: var CheckedPragmas) =
+  let pragmaStart = n
   var hasParRi = n.isTagLit # if false, has no arguments
   var start = default(Cursor)
-  if n.substructureKind == KvU:
+  if n.substructureKind == KvU or n.exprKind == CallX:
+    # `name: arg` and `name(args)` are the same pragma
     start = n; n = sub(n)
+  template skipPragma() =
+    n = pragmaStart
+    skip n
   template toPragmaArgs() =
     # step past the pragma name: enter a tag-form pragma's scope, or skip
     # the name ident inside an already entered `(kv ...)` wrapper
@@ -173,6 +172,9 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     # downstream case branches still emit the canonical form into `dest`, so
     # the lowering pipeline never sees the user-written spelling.
     pk = pragmaKindByStyle(n.strId)
+    if pk != NoPragma and checked.isNameChecked(n.strId):
+      skipPragma()
+      return
   case pk
   of NoPragma:
     if kind.isRoutine and (let cc = callConvKind(n); cc != NoCallConv):
@@ -184,14 +186,18 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       hasParRi = false
     else:
       let name = getIdent(n)
-      if name != StrId(0) and c.userPragmas.hasKey(name) and not hasParRi:
-        # custom pragma, cannot have arguments
+      let isAlias = not hasParRi and name != StrId(0) and c.userPragmas.hasKey(name)
+      let psym = if isAlias: NoSymId else: c.resolveCustomPragma(n)
+      if checked.isNameChecked(name, psym):
+        skipPragma()
+        return
+      if isAlias:
         inc n
         let pragBuf = addr c.userPragmas.getOrQuit(name)
         var read = beginRead(pragBuf[])
         while read.hasMore:
-          semPragma c, dest, read, crucial, kind
-      elif (let psym = c.resolveCustomPragma(n); psym != NoSymId):
+          semPragma c, dest, read, crucial, kind, checked
+      elif psym != NoSymId:
         # Pragma that resolves to a `template X {.pragma.}` declaration. Unlike
         # Nim (which drops `sfCustomPragma`), preserve it as
         # `(pragma <sym> <args>)` so it survives into the serialized decl and
@@ -210,6 +216,14 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
         if hasParRi:
           while n.hasMore: takeTree dest, n
         dest.addParRi()
+      elif c.phase == SemcheckTopLevelSyms:
+        # A `template p {.pragma.}` of this module is declared only in the
+        # signature phase, but a type's pragmas are checked already now: keep
+        # the annotation as written, the signature phase checks it again.
+        dest.addSubtree pragmaStart
+        toPragmaArgs()
+        if hasParRi:
+          while n.hasMore: skip n
       else:
         buildErr c, dest, n.info, "expected pragma"
         toPragmaArgs()
@@ -233,9 +247,10 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     dest.addParRi()
   of AssemblerP:
     # `{.assembler.}` — every construct in the body maps one-to-one to assembler.
-    # The CHECKING is delegated to the back end (arkham), which is where the
+    # The checking is delegated to the back end (arkham), which is where the
     # machine model lives; NIF carries precise line info, so its diagnostics are
-    # as good as a front-end pass would give. Sem only records the flag.
+    # as good as a front-end pass would give. Sem only records the flag; derefs
+    # refuses a `for`, which is gone by the time the back end runs.
     crucial.flags.incl pk
     if not kind.isRoutine:
       buildErr c, dest, n.info, "`assembler` pragma is only allowed on routines"
@@ -265,7 +280,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       if hasParRi:
         while n.hasMore: skip n
   of InterruptP:
-    # `{.interrupt: "SysTick".}` — this routine handles the named vector. WHICH
+    # `{.interrupt: "SysTick".}` — this routine handles the named vector. Which
     # names a part has is a target question, arkham's exactly as for `register`
     # below; what sem owns is the shape, checked in `interruptSignatureError`
     # once the params and the return type are known.
@@ -289,7 +304,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     # exist, and whether the annotation is consistent with the proc's ABI, is a
     # target question — arkham's, not sem's.
     crucial.flags.incl pk
-    let pinfo = n.info                 # the pragma NAME's info: `toPragmaArgs` moves
+    let pinfo = n.info                 # the pragma name's info: `toPragmaArgs` moves
     dest.addParLe(pk, pinfo)           # `n` past it, and a bare `{.register.}` has
     toPragmaArgs()                     # nothing after it to report against
     if hasParRi and n.hasMore:
@@ -304,9 +319,9 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     toPragmaArgs()
   of InstructionP, IntrinsicP:
     # `{.instruction: "bsf".}` / `{.intrinsic: "Ctz".}` — the argument is an opcode
-    # NAME from `lib/intrinsics`, spelled as a string literal like every other
+    # name from `lib/intrinsics`, spelled as a string literal like every other
     # pragma that names a thing (`importc`, `register`). A string rather than an
-    # ident because the name is DATA: it is resolved by a table lookup here, never
+    # ident because the name is data: it is resolved by a table lookup here, never
     # by scope or overload resolution, so an ident would only look like a symbol
     # without being one — and would additionally have to dodge Nim's keywords,
     # which is why the machine's `of`/`and`/`shl` needed cover names.
@@ -345,6 +360,8 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     dest.addParRi()
   of ImportcP, ImportcppP, ImportjsP, ExportcP, HeaderP, DynlibP:
     crucial.flags.incl pk
+    if pk == DynlibP:
+      c.flags.incl HasStartupCode # the init proc binds the symbol
     let info = n.info
     dest.addParLe(pk, info)
     toPragmaArgs()
@@ -366,7 +383,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       let idx = lastValueStart(dest)
       if dest[idx].isStringLit:
         # Read through a Cursor, never `dest[idx].strId`: a string of at most
-        # `StrInlineMaxLen` bytes (`"x.h"`!) is stored INSIDE the token, and the
+        # `StrInlineMaxLen` bytes (`"x.h"`!) is stored inside the token, and the
         # token-level `strId` would decode those packed bytes as a pool id.
         let raw = pool.strings[readonlyCursorAt(dest, idx).strId]
         let name = resolveHeaderPath(raw, info.getFile(), c.g.config)
@@ -442,29 +459,19 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       dest.addParLe(pk, n.info)
       dest.addParRi()
     toPragmaArgs()
-  of EnableTraceP:
-    buildErr c, dest, n.info, "`enableTrace` is a statement in the body of `nimTraceRef`"
+  of EnableTraceP, LinearObligationP:
+    if pk == EnableTraceP:
+      buildErr c, dest, n.info, "`enableTrace` is a statement in the body of `nimTraceRef`"
+    else:
+      buildErr c, dest, n.info, "`" & $pk & "` is a statement"
     toPragmaArgs()
     if hasParRi:
       while n.hasMore: skip n
-  of ViewP, InheritableP, PureP, FinalP, PackedP, UnionP, AcyclicP:
+  of ViewP, HasViewP, InheritableP, PureP, FinalP, PackedP, UnionP, AcyclicP:
     var hasErr = false
     if kind != TypeY:
       buildErr c, dest, n.info, $pk & " pragma is only allowed on types"
       hasErr = true
-    elif pk in {ViewP, InheritableP, FinalP, PackedP, UnionP, AcyclicP}:
-      # peek across the pragmas' close at the type decl's body slot:
-      var n2 = n
-      while n2.hasMore: skip n2
-      n2 = peekPastEnd(n2)
-      if n2.typeKind in {RefT, PtrT}:
-        inc n2
-      # Later passes replace the inline body of `ref object` / `ptr object`
-      # with a symbol that stands for the synthesized inner object type; accept
-      # that form as valid — the first pass has already validated the shape.
-      if n2.kind != Symbol and n2.typeKind != ObjectT:
-        buildErr c, dest, n.info, $pk & " pragma is only allowed on object types", n
-        hasErr = true
     if not hasErr:
       dest.addParLe(pk, n.info)
       dest.addParRi()
@@ -478,14 +485,17 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       # spliced around the value at construction time.
       dest.addParLe(pk, n.info)
       toPragmaArgs()
+      dest.addParRi()
     else:
       buildErr c, dest, n.info, "pragma only allowed on local variables or object fields"
       toPragmaArgs()
-    dest.addParRi()
   of VarargsP:
-    crucial.hasVarargs = n.info
-    dest.addParLe(pk, n.info)
-    dest.addParRi()
+    if kind == IteratorY:
+      buildErr c, dest, n.info, "`varargs` pragma is only allowed on procs, proc types and templates"
+    else:
+      crucial.hasVarargs = n.info
+      dest.addParLe(pk, n.info)
+      dest.addParRi()
     toPragmaArgs()
   of RequiresP, EnsuresP:
     crucial.flags.incl pk
@@ -512,7 +522,17 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     else:
       buildErr c, dest, n.info, "expected `cast` pragma expression"
     dest.addParRi()
-  of ProfilerP, StacktraceP, GcsafeP, UsedP:
+  of UsedP:
+    # exempts a let/var/const from the "declared but not used" error, which
+    # the contract pass reports (`checkUnusedLocals`)
+    crucial.flags.incl pk
+    if kind in UsedCheckedKinds:
+      dest.addParLe(pk, n.info)
+      dest.addParRi()
+    toPragmaArgs()
+    if hasParRi:
+      while n.hasMore: skip n
+  of ProfilerP, StacktraceP, GcsafeP:
     # accepted for Nim source compatibility; semantically ignored by Nimony
     toPragmaArgs()
     if hasParRi:
@@ -528,7 +548,7 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     if hasParRi:
       while n.hasMore: skip n
   of AssumeSyncP:
-    if kind == VarY:
+    if kind in {VarY, GvarY}:
       # stamped onto a global by `{.feature: "assumeSync".}`, see `semPragmas`
       crucial.flags.incl pk
       dest.addParLe(pk, n.info)
@@ -546,13 +566,19 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     toPragmaArgs()
     if hasParRi and n.hasMore:
       var nn = n
-      let typeStart = dest.len
       # Sem-check the type properly
       let typeInfo = n.info
       crucial.raisesType = semLocalType(c, dest, n)
-      if raisesFamily(crucial.raisesType) == NotRaisable:
+      case raisesFamily(crucial.raisesType)
+      of NotRaisable:
         buildErr c, dest, typeInfo, "`.raises` takes `ErrorCode` or a `ref` object type, not `" &
           typeToString(crucial.raisesType) & "`"
+      of RefLacksRtti:
+        # The type is reported at the pragma: the expanded `ref` type carries
+        # its declaration's line info.
+        buildErr c, dest, start.info, "`.raises` takes a `ref` object type with RTTI, not `" &
+          typeToString(crucial.raisesType) & "`; inherit its object from `Exception`"
+      of CodeRaises, RefRaises, UnknownRaises: discard
       dest.addParRi()
       var emptyRaises = false
       if nn.exprKind == BracketX:
@@ -582,30 +608,23 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
         inc n
     else:
       buildErr c, dest, n.info, "`callConv` pragma takes a calling convention identifier"
-  of EmitP, BuildP, BundleP, CompileP, LinkP, StringP, AssumeP, AssertP, PragmaP, PushP, PopP, PassLP, PassCP:
-    if pk == PragmaP and kind == TemplateY and crucial.sym != SymId(0) and
-        not isPreservedCustomPragma(n):
-      # `template X(args) {.pragma.}` declares `X` as a custom pragma. The
-      # `isPreservedCustomPragma` guard keeps a custom pragma *attached to* a
-      # template out of this branch: re-sem sees the attachment as `(pragma
-      # <sym>)`, which is shaped like a declaration marker with an argument,
-      # and this branch would reject it as "`pragma` takes no arguments". Only
-      # the bare `(pragma)` marker declares one.
-      # body is not expanded at attachment sites — the annotation is
-      # recorded as a known custom-pragma name that will be silently
-      # accepted (and dropped) wherever it is later attached. Mirrors Nim's
-      # `sfCustomPragma`.
+  of EmitP, BuildP, BundleP, CompileP, LinkP, StringP, AssumeP, AssertP, InvariantP, PragmaP, PushP, PopP, PassLP, PassCP:
+    let isAttachment = preservedPragmaSym(n) != NoSymId
+    if pk == PragmaP and kind == TemplateY and crucial.sym != NoSymId and not isAttachment:
+      # Only the bare `(pragma)` declares a custom pragma. An attachment on a
+      # template must survive rechecking without triggering the arity error.
       let info = n.info
       toPragmaArgs()
       if hasParRi and n.hasMore:
         buildErr c, dest, info, "`pragma` takes no arguments"
         while n.hasMore: skip n
       else:
+        crucial.flags.incl pk
         var basename = pool.symBasename(crucial.sym)
         c.customPragmaTemplates.incl pool.strings.getOrIncl(basename)
         dest.addParLe(PragmaP, info)
         dest.addParRi()
-    elif pk == PragmaP and isPreservedCustomPragma(n):
+    elif isAttachment:
       # An already-preserved custom-pragma attachment `(pragma <sym>)`, seen
       # again when a decl's pragmas are re-sem'd across phases / instantiation.
       # Re-emit it so it stays introspectable and idempotent. Consume only the
@@ -623,7 +642,6 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       toPragmaArgs()
       if hasParRi:
         while n.hasMore: skip n # skip optional pragma arguments
-      dest.addParRi()
   of KeepOverflowFlagP:
     dest.addParLe(pk, n.info)
     toPragmaArgs()
@@ -656,6 +674,9 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     dest.addParRi()
   of FeatureP:
     buildErr c, dest, n.info, "`feature` pragma is only allowed as top level pragma"
+  of LiftedP:
+    buildErr c, dest, n.info, "unsupported pragma", n
+    skip n
   of MethodsP:
     dest.addParLe(pk, n.info)
     toPragmaArgs()
@@ -669,7 +690,17 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
       while n.hasMore: skip n
     n = start; skip n
 
-proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma; kind: SymKind) =
+proc pushedPragmaKind(n: Cursor): NimonyPragma =
+  var n = n
+  if n.substructureKind == KvU or n.exprKind == CallX: inc n
+  result = pragmaKind(n)
+
+proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma; kind: SymKind;
+                 forProcType = false) =
+  ## `forProcType`: the pragmas of a proc type, which declares no symbol. Of
+  ## the `{.push.}` stack it takes only the pragmas that are part of the type;
+  ## the others (`importc`, `inline`, ...) are for the declarations in the
+  ## section, as in Nim 2.
   var pragmaOpen = false
   let info = n.info
   if n.isDotToken or n.substructureKind == PragmasU:
@@ -705,17 +736,28 @@ proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: 
             if checkedPragmas.isChecked(n, kind):
               skip n
             else:
-              semPragma c, dest, n, crucial, kind
+              semPragma c, dest, n, crucial, kind, checkedPragmas
+    # A routine's own variable is not a declaration of the section: the
+    # foreign-symbol pragmas are not for it (nimony-bugs-llms#900).
+    let routineLocal = kind in {VarY, LetY} and c.currentScope.kind != ToplevelScope and
+      {GlobalP, ThreadvarP} * crucial.flags == {}
     for i in 0 ..< c.pragmaStack.len:
       var n2 = beginRead(c.pragmaStack[i])
       while n2.hasMore:
-        if checkedPragmas.isChecked(n2, kind):
+        let pk = pushedPragmaKind(n2)
+        # Of a proc type's pragmas only `raises`, `closure` and `passive` are
+        # part of the type; a pushed calling convention is for the routines
+        # of the section, never for a proc type (as in Nim 2).
+        if (forProcType and pk notin {RaisesP, ClosureP, PassiveP}) or
+            (routineLocal and pk in {ImportcP, ImportcppP, ImportjsP, ExportcP,
+                                     HeaderP, DynlibP, NodeclP}) or
+            checkedPragmas.isChecked(n2, kind):
           skip n2
         else:
           if not pragmaOpen:
             dest.addParLe PragmasU, info
             pragmaOpen = true
-          semPragma c, dest, n2, crucial, kind
+          semPragma c, dest, n2, crucial, kind, checkedPragmas
     # `{.feature: "untyped".}` applies only within the current module, but the
     # relaxed semcheck it enables is needed at every instantiation site. Stamp
     # `UntypedP` onto generics/templates here so the flag travels with the
@@ -740,6 +782,16 @@ proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: 
       crucial.flags.incl AssumeSyncP
       dest.addParLe AssumeSyncP, info
       dest.addParRi()
+    # A local that a template or macro expansion declares may only be read in
+    # a `when` branch that is not taken: it is exempt from the unused check.
+    if kind in UsedCheckedKinds and c.templCallInfos.len > 0 and
+        UsedP notin crucial.flags:
+      if not pragmaOpen:
+        dest.addParLe PragmasU, info
+        pragmaOpen = true
+      crucial.flags.incl UsedP
+      dest.addParLe UsedP, info
+      dest.addParRi()
     if pragmaOpen:
       dest.addParRi()
     else:
@@ -750,11 +802,11 @@ proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: 
 # ── intrinsic declarations ──────────────────────────────────────────────────
 # The declaration is the typing contract: what a proc signature already
 # expresses stays in the signature, and the one thing it cannot express — the
-# operand model — is unified against the row HERE, once. After this check the
+# operand model — is unified against the row here, once. After this check the
 # symbol is an ordinary typed proc, so no later pass (sigmatch, getType, hexer,
 # arkham) needs a rule per opcode.
 
-proc intBitsOf(c: var SemContext; typ: Cursor): int =
+func intBitsOf(c: var SemContext; typ: Cursor): int =
   ## Bit width of `(i N)` / `(u N)` / `(c N)`, or -1 for anything else.
   ## `int`/`uint` already carry the config's width here, so no resolution step.
   result = -1
@@ -763,7 +815,7 @@ proc intBitsOf(c: var SemContext; typ: Cursor): int =
     inc bits
     if bits.kind == IntLit: result = typebits(bits.load)
 
-proc floatBitsOf(typ: Cursor): int =
+func floatBitsOf(typ: Cursor): int =
   ## Bit width of `(f N)`, or -1 for anything else.
   result = -1
   if typ.kind == TagLit and typ.typeKind == FloatT:
@@ -771,24 +823,24 @@ proc floatBitsOf(typ: Cursor): int =
     inc bits
     if bits.kind == IntLit: result = typebits(bits.load)
 
-proc matchAtomicCell(c: var SemContext; typ: Cursor;
+func matchAtomicCell(c: var SemContext; typ: Cursor;
                      w: var int; widths: set[uint8]): bool =
-  ## The type an atomic operates ON: `ptValW`, and the pointee of `ptPtrW`.
+  ## The type an atomic operates on: `ptValW`, and the pointee of `ptPtrW`.
   ##
   ## Three shapes, and the third is the interesting one:
   ##
-  ## * an INTEGER — binds `W` to its width, exactly like `ptAnyIntW`;
-  ## * a POINTER (or `bool`, an 8-bit cell) — a machine word, so it binds 64.
+  ## * an integer — binds `W` to its width, exactly like `ptAnyIntW`;
+  ## * a pointer (or `bool`, an 8-bit cell) — a machine word, so it binds 64.
   ##   These are real atomic cells that no integer pattern would admit: a
   ##   lock-free list head, an `AtomicFlag`;
-  ## * a TYPE VARIABLE — binds nothing, and that is the point. The atomics are
+  ## * a type variable — binds nothing, and that is the point. The atomics are
   ##   generic over the cell type (one `atomicLoadN[T]`, not one row per width),
-  ##   so the width is a property of the INSTANTIATION and is not knowable here.
-  ##   For a generic declaration this check is therefore a SHAPE check — arity,
+  ##   so the width is a property of the instantiation and is not knowable here.
+  ##   For a generic declaration this check is therefore a shape check — arity,
   ##   pointer-ness, which operand is `var`, where a memory order goes — and the
   ##   width is read off the pointee at the call site by whichever back end lowers
   ##   it (arkham's `atomicBits`, and the C compiler for `cBuiltinFor`). A
-  ##   CONCRETE declaration still gets the full check, because `W` does bind then.
+  ##   concrete declaration still gets the full check, because `W` does bind then.
   result = false
   if typ.kind == Symbol:
     result = true                  # a type variable: nothing to bind, nothing to check
@@ -803,7 +855,7 @@ proc matchAtomicCell(c: var SemContext; typ: Cursor;
       if w == 0: w = bits          # bind W
       result = w == bits           # ... or match what it is already bound to
 
-proc matchPat(c: var SemContext; pat: PatKind; typ: Cursor;
+func matchPat(c: var SemContext; pat: PatKind; typ: Cursor;
               w: var int; widths: set[uint8]): bool =
   ## Unify one type pattern against one declared type. `w` carries the row's
   ## single width variable `W` across the whole signature: unbound (0) on the
@@ -848,7 +900,7 @@ proc matchPat(c: var SemContext; pat: PatKind; typ: Cursor;
   of ptWeak:
     result = typ.kind == TagLit and typ.typeKind == BoolT
   of ptMemOrder:
-    # v1 accepts ANY type here because v1 reads none: both back ends emit every
+    # v1 accepts any type here because v1 reads none: both back ends emit every
     # atomic sequence at sequential-consistency strength, so the argument is
     # evaluated for its side effects and discarded. The two declaration sites
     # already spell it differently — a plain `cint` in `std/atomics`, a distinct
@@ -862,6 +914,8 @@ proc matchPat(c: var SemContext; pat: PatKind; typ: Cursor;
     # meaning lives in the opcode. Never binds `W` — the lane width is the
     # trailing `ptLaneBits` literal, not a property of the value's type.
     result = floatBitsOf(typ) == 128
+  of ptVec256:
+    result = floatBitsOf(typ) == 256
   of ptFloatW:
     let bits = floatBitsOf(typ)
     if bits <= 0 or uint8(bits) notin widths:
@@ -873,11 +927,17 @@ proc matchPat(c: var SemContext; pat: PatKind; typ: Cursor;
     # `aptr` is a Leng-level spelling; the frontend's pointer kinds are these two.
     result = typ.kind == TagLit and typ.typeKind in {PtrT, PointerT}
   of ptLaneBits:
-    # An int the back end reads as a LITERAL (32/64) at the call site; the
+    # An int the back end reads as a literal (32/64) at the call site; the
     # declared parameter type is any integer.
     result = intBitsOf(c, typ) > 0
+  of ptLoc:
+    # A location of any type: `zeroMemIns[T](x: var T)` is generic, and what the
+    # op does to it is decided by the type's size, not by a pattern.
+    result = true
+  of ptOptSize:
+    result = intBitsOf(c, typ) > 0
   of ptImmLit:
-    # Same shape as `ptLaneBits` and checked the same way: the DECLARATION only
+    # Same shape as `ptLaneBits` and checked the same way: the declaration only
     # has to say "an integer". That the argument must be a literal is a fact
     # about the instruction's encoding, so it is checked where the encoding is —
     # at the call site, by the back end.
@@ -886,7 +946,7 @@ proc matchPat(c: var SemContext; pat: PatKind; typ: Cursor;
 proc intrinsicSignatureError*(c: var SemContext; dest: var TokenBuf;
                               paramsAt: int; op: IntrinsicOp): string =
   ## The mismatch message, or "" when the declaration matches the row. Reads
-  ## `dest` through cursors ONLY — the caller emits any error afterwards, once
+  ## `dest` only through cursors — the caller emits any error afterwards, once
   ## every cursor is gone (appending to `dest` may reallocate it), and into the
   ## routine's `effects` slot, the one slot that already accepts an `(err …)`.
   let row = IntrinsicRows[op]
@@ -903,7 +963,7 @@ proc intrinsicSignatureError*(c: var SemContext; dest: var TokenBuf;
         break
       let param = asLocal(p)
       # §4.1: the roles dictate the spelling, with no author choice. An `inout`
-      # operand is read AND written, which only `var` expresses — and the `var` is
+      # operand is both read and written, which only `var` expresses — and the `var` is
       # what makes the call site emit `(haddr d)`, the tag that tells the back end
       # to bind d's location instead of materialising a pointer to it.
       var ptyp = param.typ
@@ -926,7 +986,9 @@ proc intrinsicSignatureError*(c: var SemContext; dest: var TokenBuf;
       inc i
       skip p
   if result.len == 0:
-    if i != row.arity:
+    # A trailing `ptOptSize` (the block-memory rows' byte count) may be omitted.
+    let optional = row.arity > 0 and row.params[row.arity - 1] == ptOptSize
+    if i != row.arity and not (optional and i == row.arity - 1):
       result = "`" & opName & "` takes " & $row.arity & " operand(s), " &
                "but " & $i & " were declared"
     else:
@@ -936,6 +998,20 @@ proc intrinsicSignatureError*(c: var SemContext; dest: var TokenBuf;
         result = "the result type of `" & opName & "` does not match the " &
                  "instruction's destination"
   endRead n
+
+proc bareVarargsInside*(dest: TokenBuf; paramsAt: int): bool =
+  ## Does a parameter follow a `varargs` without an element type? That is C's
+  ## `...`, which ends a parameter list.
+  result = false
+  let n = readonlyCursorAt(dest, paramsAt)
+  if n.substructureKind == ParamsU:
+    var p = sub(n)
+    while p.hasMore and not result:
+      let typ = asLocal(p).typ
+      skip p
+      result = typ.typeKind == VarargsT and not sub(typ).hasMore and p.hasMore
+
+const BareVarargsErr* = "a `varargs` parameter without an element type must be the last one; write `varargs[T]`"
 
 proc interruptSignatureError*(dest: var TokenBuf; paramsAt: int): string =
   ## The mismatch message for `{.interrupt: "…".}`, or "" when the declaration
@@ -981,6 +1057,8 @@ proc semCastInnerPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor) =
   let pk = n.pragmaKind
   case pk
   of NoSideEffectP, UncheckedAssignP, UncheckedAccessP, AssumeSyncP:
+    if pk == UncheckedAccessP:
+      inc c.inUncheckedAccess # for the block's body; `semPragmaExpr` restores it
     dest.addParLe(pk, info)
     dest.addParRi()
     if n.isTagLit: skip n
@@ -1016,7 +1094,9 @@ proc addBuildTarget(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
   let customArgs = replaceSubs(rawArgs, currentDir, c.g.config)
   if not semos.fileExists(name):
     buildErr c, dest, info, "cannot find: " & name
-  name = name.toRelativePath(curWorkDir)
+  # absolute in a stdlib module, whose `.s.nif` builds started from any
+  # directory share (`semos.inStdcache`); so are `.build` and `.bundle` tools
+  if not inStdcache(c.g.config, info.getFile): name = name.toRelativePath(curWorkDir)
   c.toBuild.buildTree TupX, info:
     c.toBuild.addStrLit lang, info
     c.toBuild.addStrLit name, info
@@ -1032,7 +1112,7 @@ proc addBackendTool(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
   ## command (e.g. `"nimony c"`, `"nim c"`, `"nimony c --path:…"`; the first
   ## token is the compiler, the rest is passed through verbatim, so neither the
   ## builder nor its subcommand is hardcoded). The optional `linkflags` are
-  ## per-file link flags scoped to THIS module's output: `deps.nim` attaches them
+  ## per-file link flags scoped to this module's own output: `deps.nim` attaches them
   ## as a `(flags …)` child on the module's object in the link manifest, so they
   ## are passed to the linker together with that file (cf. `passL`, which is
   ## global). The whole link step is *not* overridden here — that is what the
@@ -1049,8 +1129,8 @@ proc addBackendTool(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
   let customArgs = replaceSubs(rawArgs, currentDir, c.g.config)
   if not semos.fileExists(tool):
     buildErr c, dest, info, "build: cannot find tool source: " & tool
-  tool = tool.toRelativePath(curWorkDir)
-  # Link flags are passed through verbatim (with `${path}` substitution), NOT a
+  if not inStdcache(c.g.config, info.getFile): tool = tool.toRelativePath(curWorkDir)
+  # Link flags are passed through verbatim (with `${path}` substitution), not a
   # file path — they end up on the linker command line next to this module's `.o`.
   let linkFlags = replaceSubs(rawLinkFlags, currentDir, c.g.config)
   c.toBuild.buildTree TupX, info:
@@ -1074,7 +1154,7 @@ proc addBundle(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
   let customArgs = replaceSubs(rawArgs, currentDir, c.g.config)
   if not semos.fileExists(tool):
     buildErr c, dest, info, "bundle: cannot find linker tool source: " & tool
-  tool = tool.toRelativePath(curWorkDir)
+  if not inStdcache(c.g.config, info.getFile): tool = tool.toRelativePath(curWorkDir)
   c.toBundle.buildTree TupX, info:
     c.toBundle.addStrLit builder, info
     c.toBundle.addStrLit tool, info
@@ -1084,7 +1164,8 @@ proc constPragmaString(c: var SemContext; dest: var TokenBuf; n: var Cursor; s: 
   ## Evaluate one pragma argument as a constant `string` expression (a literal,
   ## a `const`, `&`, …). On failure the error is left in `dest`.
   let start = dest.len
-  let id = evalConstStrExpr(c, dest, n, c.types.stringType)
+  let stringType = c.types.stringType
+  let id = evalConstStrExpr(c, dest, n, stringType)
   result = id != StrId(0)
   if result:
     dest.shrink start
@@ -1162,9 +1243,6 @@ proc semLinkPragma(c: var SemContext; dest: var TokenBuf; n: var Cursor; info: N
   ## directory); `.o` is appended when it has no extension.
   var file = ""
   if not constPragmaString(c, dest, n, file): return
-  if n.hasMore:
-    buildErr c, dest, info, "link expected 1 parameter"
-    return
   if file.splitFile.ext.len == 0: file.add ".o"
   let currentDir = absoluteParentDir(info.getFile)
   let path = replaceSubs(file, currentDir, c.g.config).toAbsolutePath(currentDir)
@@ -1173,7 +1251,10 @@ proc semLinkPragma(c: var SemContext; dest: var TokenBuf; n: var Cursor; info: N
   elif path notin c.toLink:
     c.toLink.add path
 
-proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragmaBlock: bool) =
+proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragmaBlock: bool;
+                    loopHead: var bool) =
+  ## `loopHead`: the line starts a loop body, the one place an `invariant` may
+  ## stand (`semLoopBody`). It stays true only while every pragma is one.
   # A statement pragma arrives either wrapped — `(call build "a")` /
   # `(kv assume expr)` with the pragma name as first child — or as a bare
   # ident / tag-form node. For wrapped forms the wrapper's scope is entered
@@ -1195,12 +1276,35 @@ proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragm
     if hasScope:
       it.n = start; skip it.n
     else: skipParRi it.n # degenerate bare-ident form; historical behavior
+  template withArgs(lo, hi: int; body: untyped) =
+    ## Steps into the pragma's arguments and runs `body` when there are `lo..hi`
+    ## of them (a bare pragma has none); reading an absent one would run past
+    ## the pragma line.
+    let argsInfo = it.n.info
+    toPragmaArgs()
+    var a = it.n
+    var count = 0
+    while hasScope and a.hasMore:
+      inc count
+      skip a
+    if count < lo or count > hi:
+      buildErr c, dest, argsInfo, "wrong number of arguments"
+      if hasScope: closePragmaLine()
+    else:
+      body
+      closePragmaLine()
+  if it.n.pragmaKind != InvariantP: loopHead = false
   if c.phase == SemcheckSignatures and not isPragmaBlock and
-      it.n.pragmaKind in {CompileP, LinkP, PassCP, PassLP}:
-    # These evaluate their arguments as constant expressions, which needs the
-    # bodies phase: in the signatures phase a toplevel call like `a & "b"` is
-    # left unchecked, so it cannot be evaluated (and would come back as an
-    # expression statement). Re-emit the line for `SemcheckBodies`.
+      it.n.pragmaKind in {CompileP, LinkP, PassCP, PassLP, ErrorP, PluginP, EmitP}:
+    # A toplevel pragma line is checked in both phases, so one with an effect
+    # on the module must take it in one of them, the bodies phase:
+    # `compile`, `link`, `passC`, `passL` and `error` evaluate their arguments
+    # as constant expressions, and in the signatures phase a toplevel call like
+    # `a & "b"` is left unchecked, so it cannot be evaluated (and would come
+    # back as an expression statement). A module `plugin` queues its run, and
+    # queuing it in both phases ran it twice, the second time on its own
+    # output. An `emit` may name a toplevel let/var, which is only declared
+    # in the bodies phase. Re-emit the line for `SemcheckBodies`.
     dest.addParLe PragmasS, it.n.info
     if hasScope:
       var line = start
@@ -1210,10 +1314,28 @@ proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragm
       dest.takeTree it.n
     dest.addParRi()
     return
+  if c.inGenericDefinition > 0 and not isPragmaBlock and it.n.pragmaKind == ErrorP:
+    # A generic's `when not supportsCopyMem(T): {.error.}`: the branch is
+    # checked at definition time, but whether it is taken is only known for a
+    # concrete `T`. Re-emit the line for the instantiation to decide, its
+    # names bound as in an untyped generic body: a template expansion replaces
+    # its formals by symbol.
+    dest.addParLe PragmasS, it.n.info
+    if hasScope:
+      dest.addParLe start.cursorTagId, start.info
+      dest.takeTree it.n # the pragma name
+      var ctx = createUntypedContext(addr c, UntypedGeneric)
+      while it.n.hasMore: semTemplBody ctx, dest, it.n
+      dest.addParRi()
+      it.n = start; skip it.n
+    else:
+      dest.takeTree it.n
+    dest.addParRi()
+    return
   case it.n.pragmaKind
   of BuildP:
     # Repurposed: `{.build(builder, tool[, args]).}` routes this module's Leng IR
-    # through a custom backend `tool` (built by `builder`). NOT the old foreign-
+    # through a custom backend `tool` (built by `builder`). Not the old foreign-
     # source `.build` — that single use (mimalloc) moved to the standard
     # `.compile`.
     let info = it.n.info
@@ -1252,33 +1374,50 @@ proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragm
     closePragmaLine()
   of LinkP:
     let info = it.n.info
-    toPragmaArgs()
-    semLinkPragma c, dest, it.n, info
-    closePragmaLine()
+    withArgs 1, 1:
+      semLinkPragma c, dest, it.n, info
   of EmitP:
-    toPragmaArgs()
-    semEmit c, dest, it
-    closePragmaLine()
-  of AssumeP, AssertP:
-    let kind = if it.n.pragmaKind == AssumeP: AssumeS else: AssertS
+    withArgs 1, 1:
+      semEmit c, dest, it
+  of AssumeP, AssertP, InvariantP:
+    let pk = it.n.pragmaKind
+    let kind = if pk == AssumeP: AssumeS elif pk == AssertP: AssertS else: InvariantS
     let info = it.n.info
-    toPragmaArgs()
-    dest.addParLe(kind, info)
-    semBoolExpr c, dest, it.n
-    dest.addParRi()
-    closePragmaLine()
+    if pk == InvariantP and not loopHead:
+      buildErr c, dest, info, "an `invariant` must be the first statement of a loop body"
+    withArgs 1, 1:
+      dest.addParLe(kind, info)
+      semBoolExpr c, dest, it.n
+      dest.addParRi()
+  of LinearObligationP:
+    # `{.linearObligation(x, i, "reason").}`: `derefs` holds the rest of the
+    # statement list to write `x` only element-wise, at `x[i ± c]` (doc/tags.md).
+    let info = it.n.info
+    withArgs 2, 3:
+      dest.addParLe(PragmasS, info)
+      dest.addParLe(LinearObligationP, info)
+      for k in 0 ..< 2: # `x`, `i`
+        var x = Item(n: it.n, typ: c.types.autoType)
+        c.semExprCB(c, dest, x, {})
+        it.n = x.n
+      if it.n.hasMore and it.n.isStringLit:
+        dest.takeTree it.n # the reason, for the error message
+      elif it.n.hasMore:
+        buildErr c, dest, it.n.info, "expected a string literal for the reason"
+      dest.addParRi()
+      dest.addParRi()
   of ErrorP:
     # Statement-level `{.error: "msg".}` — distinct from `{.error.}` on a routine
     # decl (handled in `semPragma`). Classic Nim calls `localError` here; dead
     # branches (`when false: ... else: {.error.}`) never reach this.
     let info = it.n.info
-    toPragmaArgs()
-    let start = dest.len
-    let s = evalConstStrExpr(c, dest, it.n, c.types.stringType)
-    closePragmaLine()
-    if s != StrId(0):
-      dest.shrink start
-      buildErr c, dest, info, pool.strings[s]
+    withArgs 1, 1:
+      let start = dest.len
+      let stringType = c.types.stringType
+      let s = evalConstStrExpr(c, dest, it.n, stringType)
+      if s != StrId(0):
+        dest.shrink start
+        buildErr c, dest, info, pool.strings[s]
   of KeepOverflowFlagP:
     if not isPragmaBlock:
       buildErr c, dest, it.n.info, "`keepOverflowFlag` pragma must be used in a pragma block"
@@ -1313,52 +1452,44 @@ proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragm
     # `("path", "<version>")` tuple form was removed when the Nim 2 plugin
     # compile path went away.)
     let pragInfo = it.n.info
-    toPragmaArgs()
-    var path = StrId(0)
-    var pathInfo = it.n.endInfo
-    var errMsg = ""
-    if it.n.hasMore and it.n.isStringLit:
-      path = it.n.strId
-      pathInfo = it.n.info
-      inc it.n
-    else:
-      errMsg = "plugin path must be a string literal"
-      if it.n.hasMore: skip it.n
-    if path != StrId(0) and errMsg.len == 0:
-      if c.routine.inGeneric == 0 and path notin c.pluginBlacklist:
-        c.pendingModulePlugins.add PluginObj(path: path, info: pathInfo)
-    closePragmaLine()                   # close the original (plugin ...)
-    dest.addParLe(PragmasS, pragInfo)
-    dest.addParLe(PluginP, pragInfo)
-    if errMsg.len > 0:
-      buildErr c, dest, pathInfo, errMsg
-    elif path != StrId(0):
-      dest.addStrLit(path, pathInfo)
-    dest.addParRi()                     # close (plugin
-    dest.addParRi()                     # close (pragmas
+    withArgs 1, 1:
+      var path = StrId(0)
+      let pathInfo = it.n.info
+      if it.n.isStringLit:
+        path = it.n.strId
+        if c.routine.inGeneric == 0 and path notin c.pluginBlacklist:
+          c.pendingModulePlugins.add PluginObj(path: path, info: pathInfo)
+      skip it.n
+      dest.addParLe(PragmasS, pragInfo)
+      dest.addParLe(PluginP, pragInfo)
+      if path == StrId(0):
+        buildErr c, dest, pathInfo, "plugin path must be a string literal"
+      else:
+        dest.addStrLit(path, pathInfo)
+      dest.addParRi()                   # close (plugin
+      dest.addParRi()                   # close (pragmas
   of PragmaP:
-    dest.addParLe(PragmasS, it.n.info)
-    dest.addParLe(PragmaP, it.n.info)
-    toPragmaArgs()
-    let name = takeIdent(it.n)
-    if name == StrId(0):
-      buildErr c, dest, it.n.endInfo, "expected identifier for pragma"
-      dest.addParRi()
-      closePragmaLine()
-      while it.n.hasMore:
-        takeTree dest, it.n
-    else:
-      var buf = createTokenBuf(16)
-      dest.addIdent(name, it.n.endInfo)
-      dest.addParRi()
-      closePragmaLine()
-      # take remaining pragmas:
-      while it.n.hasMore:
-        buf.addSubtree it.n
-        takeTree dest, it.n
-      # no closing sentinel: consumers iterate with `hasMore`
-      c.userPragmas[name] = buf
-    dest.addParRi()
+    # `{.pragma: name, p1, p2.}`: `name` stands for the rest of the line.
+    let info = it.n.info
+    withArgs 1, 1:
+      let name = takeIdent(it.n)
+      if name == StrId(0):
+        buildErr c, dest, it.n.endInfo, "expected identifier for pragma"
+      else:
+        dest.addParLe(PragmasS, info)
+        dest.addParLe(PragmaP, info)
+        dest.addIdent(name, it.n.endInfo)
+        dest.addParRi()
+        var buf = createTokenBuf(16)
+        var rest = start
+        skip rest # take the remaining pragmas of the line:
+        while rest.hasMore:
+          buf.addSubtree rest
+          takeTree dest, rest
+        # no closing sentinel: consumers iterate with `hasMore`
+        c.userPragmas[name] = buf
+        dest.addParRi()
+    while it.n.hasMore: skip it.n
   of PushP:
     var n = it.n
     if n.isTagLit:
@@ -1398,7 +1529,8 @@ proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragm
   of PassLP:
     toPragmaArgs()
     let start = dest.len
-    let s = evalConstStrExpr(c, dest, it.n, c.types.stringType)
+    let stringType = c.types.stringType
+    let s = evalConstStrExpr(c, dest, it.n, stringType)
     if s != StrId(0):
       dest.shrink start
       c.passL.add pool.strings[s]
@@ -1406,28 +1538,37 @@ proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragm
   of PassCP:
     toPragmaArgs()
     let start = dest.len
-    let s = evalConstStrExpr(c, dest, it.n, c.types.stringType)
+    let stringType = c.types.stringType
+    let s = evalConstStrExpr(c, dest, it.n, stringType)
     if s != StrId(0):
       dest.shrink start
       c.passC.add pool.strings[s]
     closePragmaLine()
   of FeatureP:
-    toPragmaArgs()
     let info = it.n.info
-    let start = dest.len
-    let s = evalConstStrExpr(c, dest, it.n, c.types.stringType)
-    if s != StrId(0):
-      dest.shrink start
-      let features = parseFeatures(pool.strings[s])
-      if features == {}:
-        while it.n.hasMore: skip it.n
-        buildErr c, dest, info, "unknown `feature`"
-      else:
-        c.features.incl features
-        closePragmaLine()
+    if c.routine.kind != NoSym:
+      # Features are module-scoped: written in a routine body, the pragma
+      # would read as local to that routine, but change every other one (#2784).
+      buildErr c, dest, info, "`feature` pragma is only allowed at module top level"
+      if hasScope: it.n = start
+      skip it.n
     else:
-      while it.n.hasMore: skip it.n
-      buildErr c, dest, info, "`feature` pragma takes a string literal"
+      toPragmaArgs()
+      let start = dest.len
+      let stringType = c.types.stringType
+      let s = evalConstStrExpr(c, dest, it.n, stringType)
+      if s != StrId(0):
+        dest.shrink start
+        let features = parseFeatures(pool.strings[s])
+        if features == {}:
+          while it.n.hasMore: skip it.n
+          buildErr c, dest, info, "unknown `feature`"
+        else:
+          c.features.incl features
+          closePragmaLine()
+      else:
+        while it.n.hasMore: skip it.n
+        buildErr c, dest, info, "`feature` pragma takes a string literal"
   of EnableTraceP:
     # In the body of a runtime's `nimTraceRef`: the runtime collects cycles.
     # A runtime shared with Nim says `when defined(nimony): {.enableTrace.}`.
@@ -1470,41 +1611,34 @@ proc semPragmaLine*(c: var SemContext; dest: var TokenBuf; it: var Item; isPragm
       skip it.n
       while it.n.hasMore: skip it.n
 
-proc semPragmasLine*(c: var SemContext; dest: var TokenBuf; it: var Item) =
+proc semPragmasLine*(c: var SemContext; dest: var TokenBuf; it: var Item; loopHead: var bool) =
   let info = it.n.info
   it.n.into:
     while it.n.hasMore:
       # kv/call wrappers around a pragma line are entered by `semPragmaLine`
-      semPragmaLine c, dest, it, false
+      semPragmaLine c, dest, it, false, loopHead
   producesVoid c, dest, info, it.typ # in case it was not already produced
 
-proc hasCastUncheckedAccess(n: Cursor): bool =
-  ## Scan the first pragma of the `(pragmas ...)` list at `n` to see if it
-  ## contains `{.cast(uncheckedAccess).}`.
-  result = false
-  var scan = n
-  scan = sub(scan) # into (pragmas; bound the walk, `scan` is a copy
-  if scan.hasMore and scan.isTagLit:
-    if scan.pragmaKind == UncheckedAccessP:
-      result = true
-    else:
-      scan.linearScan:
-        if scan.pragmaKind == UncheckedAccessP:
-          result = true
-          break
+proc semPragmasLine*(c: var SemContext; dest: var TokenBuf; it: var Item) =
+  var loopHead = false
+  semPragmasLine c, dest, it, loopHead
 
 proc semPragmaExpr*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let info = it.n.info
-  var hasUncheckedAccess = false
+  if it.n.childCursor.stmtKind != PragmasS:
+    # `x {.used.}`: pragmas on an expression, not a `{.pragmas.}: body` block
+    buildErr c, dest, info, "invalid pragma on an expression: " & asNimCode(it.n.childCursor)
+    skip it.n
+    return
+  let oldUncheckedAccess = c.inUncheckedAccess
   copyInto dest, it.n: # (pragmax
-    assert it.n.stmtKind == PragmasS
-    hasUncheckedAccess = hasCastUncheckedAccess(it.n)
     copyInto dest, it.n: # (pragmas
+      var loopHead = false
       while it.n.hasMore:
-        semPragmaLine c, dest, it, true
-    if hasUncheckedAccess:
-      inc c.inUncheckedAccess
-    semStmt(c, dest, it.n, false)
-    if hasUncheckedAccess:
-      dec c.inUncheckedAccess
+        semPragmaLine c, dest, it, true, loopHead
+    var list = createTokenBuf(0)
+    var body = bodyAsList(it.n, list)
+    semStmt(c, dest, body, false)
+    skip it.n
+  c.inUncheckedAccess = oldUncheckedAccess
   producesVoid c, dest, info, it.typ

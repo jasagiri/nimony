@@ -23,7 +23,7 @@ export RcField, DataField, RootIdxField
 type
   EContext* = object
     dir*, main*, ext*: string
-    dynlibs*: Table[StrId, seq[(SymId, StrId, SymId)]]
+    dynlibs*: Table[StrId, seq[(SymId, StrId, SymId, SymId)]]
     strLits*: Table[string, SymId]
     newTypes*: Table[string, SymId]
     pending*: TokenBuf
@@ -41,13 +41,20 @@ type
     crtEntry*: bool       ## native, linked with libc by the system linker: crt's
                           ## `_start` calls `main`, which returns like the C
                           ## backend's instead of terminating through `cExit`.
+    reloadable*: bool     ## `nifexec` may give the running program another version of
+                          ## this module: see `addNoZero`.
     isWindows*: bool      ## target OS is Windows: the entry point receives no
                           ## argc/argv/envp, and `dynlib` names an import
                           ## library rather than something to load at runtime.
+    isMacos*: bool        ## target OS is macOS: every image is bound to libSystem,
+                          ## the native one included, so `dlopen` is there.
 
     instId*: int # per forStmt
-    tmpId*: int # per proc
+    tmpId*: int # per module
     resultSym*: SymId
+    typeSym*: SymId       ## the type whose declaration is being lowered
+    sourceTypes*: Table[SymId, Cursor]  ## `reloadable`: the types of the module as nimsem
+                          ## has them; a lowered closure does not say whether it may be nil
 
     localDeclCounters*: int
     activeChecks*: set[CheckMode]
@@ -55,11 +62,11 @@ type
     importedModuleSuffixes*: seq[string]
     initBody*: TokenBuf
 
-proc dynlibIsStaticImport*(e: EContext): bool {.inline.} =
+func dynlibIsStaticImport*(e: EContext): bool {.inline.} =
   ## How `{.dynlib.}` on an `importc` proc is mapped, which is hexer's call to
-  ## make and depends on BOTH the target OS and the backend.
+  ## make and depends on both the target OS and the backend.
   ##
-  ## On Windows a `dynlib` is an import LIBRARY: the symbol is bound through the
+  ## On Windows a `dynlib` is an import library: the symbol is bound through the
   ## image's import table, filled in by the loader before the first instruction
   ## of the process runs. The native backend needs the `(dynlib …)` pragma to
   ## build that table itself, so the annotation is passed on to Leng. Everywhere
@@ -70,24 +77,25 @@ proc dynlibIsStaticImport*(e: EContext): bool {.inline.} =
   ##   * Posix + native — a static, libc-free image has no dynamic section to
   ##     import through in the first place.
   ##
-  ## The remaining case, Posix + C/LLVM, is the only one that keeps the runtime
-  ## loader lowering in `trProc` (`dlopen`/`dlsym` behind a function-pointer
-  ## global). Handing Windows to that lowering is not merely redundant, it
-  ## cannot work: `system/dyncalls` imports `LoadLibraryA` and `GetProcAddress`
-  ## from kernel32 with `dynlib`, and those two ARE the loader — resolving them
+  ## The remaining case, a Posix program that has libc, keeps the runtime loader
+  ## lowering in `trProc` (`dlopen`/`dlsym` behind a function-pointer global), see
+  ## `usesRuntimeDynlibLoader`. Handing Windows to that lowering is not merely
+  ## redundant, it cannot work: `system/dyncalls` imports `LoadLibraryA` and `GetProcAddress`
+  ## from kernel32 with `dynlib`, and those two are the loader — resolving them
   ## through it means the module init calls `nimLoadLibrary("kernel32")`, which
   ## jumps through a function pointer that the same init only assigns further
   ## down. A call to address 0 before the process can print anything.
   e.isWindows
 
-proc usesRuntimeDynlibLoader*(e: EContext): bool {.inline.} =
+func usesRuntimeDynlibLoader*(e: EContext): bool {.inline.} =
   ## True when a `dynlib` importc proc is replaced by a function-pointer global
-  ## that the module init resolves at run time. The inverse of
-  ## `dynlibIsStaticImport` for the C/LLVM backends; the native backend never
-  ## emits loader stubs.
-  not e.nativeBackend and not e.dynlibIsStaticImport
+  ## that the module init resolves at run time. That needs `dlopen`, which a
+  ## program of the C/LLVM backends always has. A native one has it on macOS, and
+  ## elsewhere when it is linked with libc. The static, libc-free image does not,
+  ## and nifasm refuses the undefined symbol there.
+  not e.dynlibIsStaticImport and (not e.nativeBackend or e.crtEntry or e.isMacos)
 
-proc getTmpId*(e: var EContext): int {.inline.} =
+func getTmpId*(e: var EContext): int {.inline.} =
   result = e.tmpId
   inc e.tmpId
 

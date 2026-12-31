@@ -55,6 +55,8 @@ const
     ## disambiguates it from `coro_transform.RootObjName`, which despite its
     ## name is `CoroutineBase`.
   OpenArrayHeadName* = "openArray.0." & SystemModuleSuffix
+  MutOpenArrayHeadName* = "MutOpenArray.0." & SystemModuleSuffix
+  SeqHeadName* = "seq.0." & SystemModuleSuffix
 
 proc addSuccessTupleType*(dest: var TokenBuf; retType: Cursor; info: NifLineInfo) =
   ## The type a `.raises` routine's result actually travels in: `ErrorCode`
@@ -72,7 +74,7 @@ proc addSuccessTupleType*(dest: var TokenBuf; retType: Cursor; info: NifLineInfo
 proc addRaisedCode*(dest: var TokenBuf; loweredRetType: Cursor; code, resultSym: SymId;
                     info: NifLineInfo) =
   ## The operand of a `(raise ...)` emitted into a routine whose signature has
-  ## ALREADY been through `addSuccessTupleType`: a bare `ErrorCode` when the
+  ## already been through `addSuccessTupleType`: a bare `ErrorCode` when the
   ## routine returns nothing, else `(code, result[1])` — the code paired with
   ## whatever the result slot holds so far.
   ##
@@ -94,9 +96,32 @@ proc addRaisedCode*(dest: var TokenBuf; loweredRetType: Cursor; code, resultSym:
       dest.addParRi()
     dest.addParRi()
 
+proc addExcMoveOut*(dest: var TokenBuf; saved: SymId; info: NifLineInfo) =
+  ## `let saved = exc; exc = nil`: moves a `ref` error in flight out of the
+  ## threadvar `exc` while cleanup code runs that is free to use `exc` itself.
+  ## Pair with `addExcMoveBack`. A move written without `(emove ...)`, the
+  ## form `derefs` uses for an `except` binding, so the duplifier and the
+  ## bitcopy semantics after it both read it as one.
+  dest.copyIntoKind LetS, info:
+    dest.addSymDef saved, info
+    dest.addEmpty2 info # export marker, pragmas
+    dest.copyIntoKind RefT, info:
+      dest.addSymUse pool.symId(ExceptionName), info
+    dest.addSymUse pool.symId(ExcThreadVarName), info
+  dest.copyIntoKind AsgnS, info:
+    dest.addSymUse pool.symId(ExcThreadVarName), info
+    dest.copyIntoKind NilX, info:
+      discard
+
+proc addExcMoveBack*(dest: var TokenBuf; saved: SymId; info: NifLineInfo) =
+  ## `exc = saved`, closing an `addExcMoveOut`.
+  dest.copyIntoKind AsgnS, info:
+    dest.addSymUse pool.symId(ExcThreadVarName), info
+    dest.addSymUse saved, info
+
 proc addLengReturnType*(dest: var TokenBuf; retType, pragmas: Cursor;
                         info: NifLineInfo) =
-  ## THE mapping from a routine's Nimony return type to its Leng one, and the
+  ## The mapping from a routine's Nimony return type to its Leng one, and the
   ## only place it is decided.
   ##
   ## Hexer keeps asking the Nimony type system what things are, and that answer
@@ -121,7 +146,7 @@ proc addLengReturnType*(dest: var TokenBuf; retType, pragmas: Cursor;
 
 proc addPragmasWithoutRaises*(dest: var TokenBuf; pragmas: Cursor) =
   ## Copy a pragma list minus `(raises)`. Used on the procs `cps` generates
-  ## FOR a coroutine, which return a `Continuation` and never fail: the error
+  ## for a coroutine, which return a `Continuation` and never fail: the error
   ## travels through the result slot instead.
   if pragmas.isDotToken or not pragmas.isTagLit:
     dest.addDotToken()

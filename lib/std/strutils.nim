@@ -6,6 +6,7 @@
 ## classes; see each constant for details.
 
 {.feature: "lenientnils".}
+{.feature: "staticContracts".}
 
 import std/[assertions, parseutils]
 
@@ -60,7 +61,7 @@ const
 func spaces*(n: int): string =
   ## Returns a string with `n` space characters.
   result = newString(n)
-  for i in 0 ..< n: result[i] = ' '
+  for i in 0 ..< result.len: result[i] = ' '
 
 func align*(s: string; count: Natural; padding = ' '): string =
   ## Aligns a string `s` with `padding`, so that it is of length `count`.
@@ -75,10 +76,9 @@ func align*(s: string; count: Natural; padding = ' '): string =
     assert align("1232", 6) == "  1232"
     assert align("1232", 6, '#') == "##1232"
   if s.len < count:
-    result = newString(count)
-    let fill = count - s.len
-    for i in 0 ..< fill: result[i] = padding
-    for i in fill ..< count: result[i] = s[i - fill]
+    result = newStringOfCap(count)
+    for i in s.len ..< count: result.add padding
+    result.add s
   else:
     result = s
 
@@ -95,9 +95,9 @@ func alignLeft*(s: string; count: Natural; padding = ' '): string =
     assert alignLeft("1232", 6) == "1232  "
     assert alignLeft("1232", 6, '#') == "1232##"
   if s.len < count:
-    result = newString(count)
-    for i in 0 ..< s.len: result[i] = s[i]
-    for i in s.len ..< count: result[i] = padding
+    result = newStringOfCap(count)
+    result.add s
+    for i in s.len ..< count: result.add padding
   else:
     result = s
 
@@ -116,18 +116,16 @@ func center*(s: string; width: int; fillChar: char = ' '): string =
   if width <= s.len:
     result = s
   else:
-    result = newString(width)
+    result = newStringOfCap(width)
     let leftPadding = (width - s.len) div 2
-    for i in 0 ..< width:
-      if i >= leftPadding and i < leftPadding + s.len:
-        result[i] = s[i - leftPadding]
-      else:
-        result[i] = fillChar
+    for i in 0 ..< leftPadding: result.add fillChar
+    result.add s
+    for i in leftPadding + s.len ..< width: result.add fillChar
 
 func repeat*(c: char; n: int): string =
   ## Returns a string made of `c` repeated `n` times.
   result = newString(n)
-  for i in 0 ..< n: result[i] = c
+  for i in 0 ..< result.len: result[i] = c
 
 func repeat*(s: string; n: int): string =
   ## Returns `s` repeated `n` times.
@@ -218,38 +216,22 @@ func endsWith*(s: string; c: char): bool {.inline.} =
   ## True if `s` is non-empty and its last character is `c`.
   if s.len > 0: s[s.len-1] == c else: false
 
-when defined(nimNativeIo):
-  func strlen*(x: cstring): int =
-    ## Length of the C string `x` (not counting the terminating zero).
-    ## Freestanding (`nimony n`, libc-free): scan for the NUL terminator directly.
-    var i = 0
-    while x[i] != '\0': inc i
-    result = i
-else:
-  func strlen*(x: cstring): int {.importc: "strlen", header: "<string.h>".}
-    ## Length of the C string `x` (not counting the terminating zero); `0` when `x` is nil.
-
-func `$`*(x: cstring): string =
-  ## Copies a nil-terminated C string into a Nim `string`.
-  if x == nil:
-    result = ""
-  else:
-    let L = int strlen(x)
-    result = newString(L)
-    for i in 0..<result.len:
-      result[i] = x[i]
-
-func `$`*(x: char): string =
-  ## Returns a one-character string containing `x`.
-  result = newString(1)
-  result[0] = x
+func strlen*(x: cstring): int =
+  ## Length of the C string `x` (not counting the terminating zero).
+  ## Freestanding (`nimony n`, libc-free): scan for the NUL terminator directly.
+  var i = 0
+  while x[i] != '\0': inc i
+  result = i
 
 func substrEq(s: string, pos: int, substr: string): bool =
   var length = substr.len
   if length > 0:
+    if pos < 0: return false
     var i = 0
-    while i < length and pos + i < s.len and s[pos + i] == substr[i]:
+    var k = pos
+    while i < length and k < s.len and s[k] == substr[i]:
       inc i
+      inc k
     i == length
   else:
     false
@@ -265,7 +247,7 @@ template stringHasSep(s: string, index: int, sep: string): bool =
 
 template splitCommon(s, sep, maxsplit, sepLen) {.untyped.} =
   ## Common code for split procs
-  var last = 0
+  var last: Natural = 0
   var splits = maxsplit
 
   while last <= len(s):
@@ -275,6 +257,10 @@ template splitCommon(s, sep, maxsplit, sepLen) {.untyped.} =
     if splits == 0: last = len(s)
     yield substr(s, first, last-1)
     if splits == 0: break
+    # `last == len(s)`: no separator left, and the step below would end the
+    # loop anyway (`sepLen >= 1`). Leaving here tells the prover `last <
+    # len(s)`, which the inner `while` made it forget.
+    if last >= len(s): break
     dec(splits)
     inc(last, sepLen)
 
@@ -342,7 +328,10 @@ iterator split*(s: string; sep: char; maxsplit: int = -1): string =
 
 iterator split*(s: string; sep: string; maxsplit: int = -1): string =
   ## Splits the string `s` into substrings using the separator `sep`.
-  let sepLen = if sep.len == 0: 1 else: sep.len
+  # Typed as a range, not `let sepLen = if ...`: a declared bound survives the
+  # `yield` in `splitCommon`, which wipes what the flow facts know.
+  var sepLen: range[1..MaxContainerLen] = 1
+  if sep.len > 0: sepLen = sep.len
   splitCommon(s, sep, maxsplit, sepLen)
 
 iterator splitLines*(s: string; keepEol = false): string =
@@ -510,14 +499,13 @@ func delete*(s: var string, slice: Slice[int]) =
     return
   if slice.b >= slice.a:
     var i = slice.a
-    var j = slice.b + 1
-    var newLen = s.len - j + i
     # if j < s.len: moveMem(addr s[i], addr s[j], s.len - j) # pending benchmark
-    while i < newLen:
+    for j in slice.b + 1 ..< s.len:
+      # `i` starts at `slice.a <= slice.b < j` and both advance together
+      {.assume: i < j.}
       s[i] = s[j]
-      inc(i)
-      inc(j)
-    shrink(s, newLen)
+      inc i
+    shrink(s, i)
 
 func continuesWith*(s, prefix: string; start: int): bool =
   ## Returns true if `s` continues with `prefix` at position `start`.
@@ -529,11 +517,14 @@ func continuesWith*(s, prefix: string; start: int): bool =
   ## * `endsWith func<#endsWith,string,string>`_
   if prefix.len == 0:
     return true
+  if start < 0: return false
   if prefix.len > s.len-start:
     return false
+  var k = start
   for i in 0 ..< prefix.len:
-    if s[i+start] != prefix[i]:
+    if k >= s.len or s[k] != prefix[i]:
       return false
+    inc k
   return true
 
 func startsWith*(s, prefix: string): bool =
@@ -595,9 +586,9 @@ func toLowerAscii*(s: string): string =
   ## * `normalize func<#normalize,string>`_
   runnableExamples:
     assert toLowerAscii("FooBar!") == "foobar!"
-  result = newString(s.len)
-  for i in 0 ..< s.len:
-    result[i] = toLowerAscii(s[i])
+  result = s
+  for i in 0 ..< result.len:
+    result[i] = toLowerAscii(result[i])
 
 func toUpperAscii*(c: char): char {.inline.} =
   ## Converts character `c` into upper case.
@@ -627,9 +618,9 @@ func toUpperAscii*(s: string): string =
   ## * `capitalizeAscii func<#capitalizeAscii,string>`_
   runnableExamples:
     assert toUpperAscii("FooBar!") == "FOOBAR!"
-  result = newString(s.len)
-  for i in 0 ..< s.len:
-    result[i] = toUpperAscii(s[i])
+  result = s
+  for i in 0 ..< result.len:
+    result[i] = toUpperAscii(result[i])
 
 func capitalizeAscii*(s: string): string {.inline.} =
   ## Converts the first character of string `s` into upper case.
@@ -642,32 +633,41 @@ func capitalizeAscii*(s: string): string {.inline.} =
   runnableExamples:
     assert capitalizeAscii("foo") == "Foo"
     assert capitalizeAscii("-bar") == "-bar"
-  if s.len == 0: result = ""
-  else:
-    result = s
+  result = s
+  if result.len > 0:
     result[0] = toUpperAscii(result[0])
 
 func normalize*(s: string): string =
   ## Normalizes the string `s`.
   ##
   ## That means to convert it to lower case and remove any '_'. This
-  ## should NOT be used to normalize Nim identifier names.
+  ## should not be used to normalize Nim identifier names.
   ##
   ## See also:
   ## * `toLowerAscii func<#toLowerAscii,string>`_
   runnableExamples:
     assert normalize("Foo_bar") == "foobar"
     assert normalize("Foo Bar") == "foo bar"
-  result = newString(s.len)
-  var j = 0
-  for i in 0 ..< len(s):
-    if s[i] in UppercaseLetters:
-      result[j] = chr(ord(s[i]) + (ord('a') - ord('A')))
-      inc j
-    elif s[i] != '_':
-      result[j] = s[i]
-      inc j
-  if j != s.len: shrink(result, j)
+  result = newStringOfCap(s.len)
+  for c in items(s):
+    if c >= 'A' and c <= 'Z':
+      result.add chr(ord(c) + (ord('a') - ord('A')))
+    elif c != '_':
+      result.add c
+
+func nimIdentNormalize*(s: string): string =
+  ## Normalizes the string `s` as a Nim identifier.
+  ##
+  ## That means to convert to lower case and remove any '_' on all characters
+  ## except the first one.
+  runnableExamples:
+    assert nimIdentNormalize("Foo_bar") == "Foobar"
+    assert nimIdentNormalize("_x_Y") == "_xy"
+  result = newStringOfCap(s.len)
+  for i in 0 ..< s.len:
+    let c = s[i]
+    if i == 0: result.add c
+    elif c != '_': result.add toLowerAscii(c)
 
 func cmpIgnoreCase*(a, b: string): int =
   ## Compares two strings in a case insensitive manner. Returns:
@@ -680,18 +680,17 @@ func cmpIgnoreCase*(a, b: string): int =
     assert cmpIgnoreCase("bar", "Foo") < 0
     assert cmpIgnoreCase("Foo5", "foo4") > 0
 
-  let aLen = a.len
-  let bLen = b.len
-  let minLen = min(aLen, bLen)
-  for i in 0 ..< minLen:
+  var i = 0
+  while i < a.len and i < b.len:
     result = a[i].toLowerAscii.ord - b[i].toLowerAscii.ord
     if result != 0: return
-  result = aLen - bLen
+    inc i
+  result = a.len - b.len
 
 func cmpIgnoreStyle*(a, b: string): int =
   ## Semantically the same as `cmp(normalize(a), normalize(b))`. It
   ## is just optimized to not allocate temporary strings. This should
-  ## NOT be used to compare Nim identifier names.
+  ## not be used to compare Nim identifier names.
   ## Use `macros.eqIdent<macros.html#eqIdent,string,string>`_ for that.
   ##
   ## Returns:
@@ -702,21 +701,19 @@ func cmpIgnoreStyle*(a, b: string): int =
   runnableExamples:
     assert cmpIgnoreStyle("foo_bar", "FooBar") == 0
     assert cmpIgnoreStyle("foo_bar_5", "FooBar4") > 0
-  let aLen = a.len
-  let bLen = b.len
   var i = 0
   var j = 0
   while true:
-    while i < aLen and a[i] == '_': inc i
-    while j < bLen and b[j] == '_': inc j
-    if i == aLen:
-      if j == bLen:
+    while i < a.len and a[i] == '_': inc i
+    while j < b.len and b[j] == '_': inc j
+    if i >= a.len:
+      if j >= b.len:
         # both cursors at the end:
         return 0
       else:
         # not yet at the end of 'b':
         return -1
-    elif j == bLen:
+    elif j >= b.len:
       return 1
     let aa = toLowerAscii(a[i])
     let bb = toLowerAscii(b[j])
@@ -727,7 +724,14 @@ func cmpIgnoreStyle*(a, b: string): int =
     inc j
   return 0
 
-func find*(s: string; sub: char; start: Natural = 0; last = -1): int =
+func lastIndex(s: string; last: int): int {.ensures: result < s.len.} =
+  ## The `last` of a search: `s.high` when `last` is negative, and clamped to
+  ## `s.high` when it lies past the end.
+  result = s.len - 1
+  if last >= 0 and last < s.len: result = last
+
+func find*(s: string; sub: char; start: Natural = 0; last = -1): int {.
+    ensures: result < s.len.} =
   ## Searches for `sub` in `s` inside range `start..last` (both ends included).
   ## If `last` is unspecified or negative, it defaults to `s.high` (the last element).
   ##
@@ -738,13 +742,12 @@ func find*(s: string; sub: char; start: Natural = 0; last = -1): int =
   ## See also:
   ## * `replace func<#replace,string,char,char>`_
   result = -1
-  let last = if last < 0: s.high else: last
-
-  for i in int(start)..last:
+  for i in int(start)..lastIndex(s, last):
     if s[i] == sub:
       return i
 
-func find*(s: string; chars: set[char]; start: Natural = 0; last = -1): int =
+func find*(s: string; chars: set[char]; start: Natural = 0; last = -1): int {.
+    ensures: result < s.len.} =
   ## Searches for `chars` in `s` inside range `start..last` (both ends included).
   ## If `last` is unspecified or negative, it defaults to `s.high` (the last element).
   ##
@@ -755,8 +758,7 @@ func find*(s: string; chars: set[char]; start: Natural = 0; last = -1): int =
   ## See also:
   ## * `multiReplace func<#multiReplace,string,varargs[]>`_
   result = -1
-  let last = if last < 0: s.high else: last
-  for i in int(start)..last:
+  for i in int(start)..lastIndex(s, last):
     if s[i] in chars:
       return i
 
@@ -785,7 +787,8 @@ func initSkipTable*(sub: string): SkipTable {.noinit.} =
   ## * `find func<#find,SkipTable,string,string,Natural,int>`_
   initSkipTable(result, sub)
 
-func find*(a: SkipTable; s, sub: string; start: Natural = 0; last = -1): int =
+func find*(a: SkipTable; s, sub: string; start: Natural = 0; last = -1): int {.
+    ensures: result <= s.len.} =
   ## Searches for `sub` in `s` inside range `start..last` using preprocessed
   ## table `a`. If `last` is unspecified, it defaults to `s.high` (the last
   ## element).
@@ -796,28 +799,31 @@ func find*(a: SkipTable; s, sub: string; start: Natural = 0; last = -1): int =
   ## * `initSkipTable func<#initSkipTable,string>`_
   ## * `initSkipTable func<#initSkipTable,SkipTable,string>`_
   let
-    last = if last < 0: s.high else: last
+    last = lastIndex(s, last)
     subLast = sub.len - 1
 
   if subLast == -1:
     # this was an empty needle string,
     # we count this as match in the first possible position:
+    if start > s.len: return -1 # there is none past the end
     return start
 
   # This is an implementation of the Boyer-Moore Horspool algorithms
   # https://en.wikipedia.org/wiki/Boyer%E2%80%93Moore%E2%80%93Horspool_algorithm
   result = -1
-  var skip = start
+  var skip = int(start)
 
-  while last - skip >= subLast:
-    var i = subLast
-    while s[skip + i] == sub[i]:
-      if i == 0:
-        return skip
-      dec i
-    inc skip, a[s[skip + subLast]]
+  # `skip <= last` follows from the second test (`subLast >= 0`); stated
+  # alone it is a fact the prover can keep, and `result < s.len` with it
+  while skip <= last and last - skip >= subLast:
+    if s.continuesWith(sub, skip):
+      return skip
+    let e = skip + subLast
+    if e >= 0 and e < s.len: inc skip, a[s[e]]
+    else: break
 
-func find*(s, sub: string; start: Natural = 0; last = -1): int =
+func find*(s, sub: string; start: Natural = 0; last = -1): int {.
+    ensures: result <= s.len.} =
   ## Searches for `sub` in `s` inside range `start..last` (both ends included).
   ## If `last` is unspecified or negative, it defaults to `s.high` (the last element).
   ##
@@ -841,11 +847,9 @@ func rfind*(s: string; sub: char; start: Natural = 0; last = -1): int =
   ##
   ## Searching is case-sensitive. If `sub` is not in `s`, -1 is returned.
   result = -1
-  var i = if last < 0: s.high else: last
-  while i >= int(start):
+  for i in countdown(lastIndex(s, last), int(start)):
     if s[i] == sub:
       return i
-    dec i
 
 func rfind*(s: string; chars: set[char]; start: Natural = 0; last = -1): int =
   ## Searches for `chars` in `s` inside range `start..last` (both ends included)
@@ -853,11 +857,9 @@ func rfind*(s: string; chars: set[char]; start: Natural = 0; last = -1): int =
   ##
   ## If `s` contains none of the characters in `chars`, -1 is returned.
   result = -1
-  var i = if last < 0: s.high else: last
-  while i >= int(start):
+  for i in countdown(lastIndex(s, last), int(start)):
     if s[i] in chars:
       return i
-    dec i
 
 func rfind*(s, sub: string; start: Natural = 0; last = -1): int =
   ## Searches for `sub` in `s` inside range `start..last` (both ends included)
@@ -869,25 +871,48 @@ func rfind*(s, sub: string; start: Natural = 0; last = -1): int =
     return max(int(start), rightIndex)
   if sub.len > s.len - start:
     return -1
-  let last = if last < 0: s.high else: last
-  var i = last - sub.len + 1
-  while i >= int(start):
+  result = -1
+  for i in countdown(lastIndex(s, last) - sub.len + 1, int(start)):
     var j = 0
-    while j < sub.len and sub[j] == s[i+j]:
+    var k = i
+    while j < sub.len and k < s.len and sub[j] == s[k]:
       inc j
+      inc k
     if j == sub.len:
       return i
-    dec i
-  result = -1
+
+func count*(s: string; sub: char): int =
+  ## Counts the occurrences of the character `sub` in the string `s`.
+  result = 0
+  for c in s:
+    if c == sub: inc result
+
+func count*(s: string; subs: set[char]): int =
+  ## Counts the occurrences of the group of character `subs` in the string `s`.
+  assert card(subs) > 0
+  result = 0
+  for c in s:
+    if c in subs: inc result
+
+func count*(s: string; sub: string; overlapping: bool = false): int =
+  ## Counts the occurrences of a substring `sub` in the string `s`.
+  ## Overlapping occurrences of `sub` only count when `overlapping`
+  ## is set to true (default: false).
+  assert sub.len > 0
+  result = 0
+  var i: Natural = 0
+  while true:
+    let j = s.find(sub, i)
+    if j < 0: break
+    if overlapping: i = j + 1
+    else: i = j + sub.len
+    inc result
 
 func replace*(s: string; sub, by: char): string =
   ## Returns a copy of `s` where every `sub` is replaced by `by`.
-  result = newString(s.len)
-  var i = 0
-  while i < s.len:
-    if s[i] == sub: result[i] = by
-    else: result[i] = s[i]
-    inc i
+  result = s
+  for i in 0 ..< result.len:
+    if result[i] == sub: result[i] = by
 
 func replace*(s, sub: string; by = ""): string =
   ## Replaces every occurrence of the string `sub` in `s` with the string `by`.
@@ -908,7 +933,7 @@ func replace*(s, sub: string; by = ""): string =
     # char-based search that doesn't need a skip table:
     let c = sub[0]
     let last = s.high
-    var i = 0
+    var i: Natural = 0
     while true:
       let j = find(s, c, i, last)
       if j < 0: break
@@ -920,7 +945,7 @@ func replace*(s, sub: string; by = ""): string =
   else:
     var a = initSkipTable(sub)
     let last = s.high
-    var i = 0
+    var i: Natural = 0
     while true:
       let j = find(a, s, sub, i, last)
       if j < 0: break
@@ -929,6 +954,11 @@ func replace*(s, sub: string; by = ""): string =
       i = j + subLen
     # copy the rest:
     add result, substr(s, i)
+
+func charInSetAt(s: string; i: int; chars: set[char]): bool =
+  ## `s[i] in chars`, false for an `i` outside of `s`.
+  result = false
+  if i >= 0 and i < s.len: result = s[i] in chars
 
 func replaceWord*(s, sub: string, by = ""): string =
   ## Replaces every occurrence of the string `sub` in `s` with the string `by`.
@@ -940,7 +970,7 @@ func replaceWord*(s, sub: string, by = ""): string =
   const wordChars = {'a'..'z', 'A'..'Z', '0'..'9', '_', '\128'..'\255'}
   result = ""
   var a = initSkipTable(sub)
-  var i = 0
+  var i: Natural = 0
   let last = s.high
   let sublen = sub.len
   if sublen > 0:
@@ -948,8 +978,8 @@ func replaceWord*(s, sub: string, by = ""): string =
       var j = find(a, s, sub, i, last)
       if j < 0: break
       # word boundary?
-      if (j == 0 or s[j-1] notin wordChars) and
-          (j+sub.len >= s.len or s[j+sub.len] notin wordChars):
+      if not s.charInSetAt(j-1, wordChars) and
+          not s.charInSetAt(j+sub.len, wordChars):
         add result, substr(s, i, j - 1)
         add result, by
         i = j + sublen
@@ -986,7 +1016,7 @@ func multiReplace*(s: string; replacements: openArray[(string, string)]): string
     # continues from 'c', so the "bc" replacement is never matched and thus skipped.
     assert multireplace("abc", [("bc", "x"), ("ab", "_b")]) == "_bc"
   result = newStringOfCap(s.len)
-  var i = 0
+  var i: Natural = 0
   var fastChk: set[char] = {}
   # workaround https://github.com/nim-lang/nimony/issues/1461
   # and https://github.com/nim-lang/nimony/issues/1451
@@ -997,15 +1027,24 @@ func multiReplace*(s: string; replacements: openArray[(string, string)]): string
   while i < s.len:
     block sIteration:
       # Assume most chars in s are not candidates for any replacement operation
-      if s[i] in fastChk:
+      let c = s[i]
+      if c in fastChk:
+        # `i` advances outside the `for`: stepping it inside would make the
+        # loop forget `i < s.len`, and the `inc(i)` below with it
+        var matched = 0
         for repl in replacements.items:
           if repl[0].len > 0 and s.continuesWith(repl[0], i):
             add result, repl[1]
-            inc(i, repl[0].len)
-            break sIteration
+            matched = repl[0].len
+            break
+        # a match is never longer than `s`: stating it carries the bound
+        # past the loop
+        if matched > 0 and matched <= s.len:
+          inc(i, matched)
+          break sIteration
       # No matching replacement found
       # copy current character from s
-      add result, s[i]
+      add result, c
       inc(i)
 
 func multiReplace*(s: openArray[char]; replacements: openArray[(set[char], char)]): string =
@@ -1032,7 +1071,7 @@ func multiReplace*(s: openArray[char]; replacements: openArray[(set[char], char)
     # Sanitize a filename with Windows-incompatible characters
     const file = "a/file:with?invalid*chars.txt"
     assert file.multiReplace(WinSanitationRules) == "a-file-with_invalid_chars.txt"
-  result = newString(s.len)
+  result = newStringOfCap(s.len)
   for i in 0..<s.len:
     var nextChar = s[i]
     # Workaround https://github.com/nim-lang/nimony/issues/1451
@@ -1040,7 +1079,7 @@ func multiReplace*(s: openArray[char]; replacements: openArray[(set[char], char)
       if nextChar in repl[0]:
         nextChar = repl[1]
         break
-    result[i] = nextChar
+    result.add nextChar
 
 const HexChars = "0123456789ABCDEF"
 
@@ -1053,7 +1092,7 @@ func toHex*(x: BiggestInt; len: Positive): string =
     doAssert toHex(BiggestInt(-1), 2) == "FF"
   var n = x
   result = newString(len)
-  for j in countdown(len - 1, 0):
+  for j in countdown(result.len - 1, 0):
     result[j] = HexChars[int(n and 0xF)]
     n = n shr 4
     # Keep sign nibbles coming for a negative value regardless of whether `shr`
@@ -1107,22 +1146,22 @@ func unescape*(s: string, prefix = "\"", suffix = "\""): string {.raises.} =
   ## If `s` does not begin with `prefix` and end with `suffix` a
   ## ValueError exception will be raised.
   result = newStringOfCap(s.len)
-  var i = prefix.len
+  var i: Natural = prefix.len
   if not s.startsWith(prefix):
     raise ValueError
-  while true:
-    if i >= s.len-suffix.len: break
+  # `i < s.len` follows from the first condition; the prover needs it spelled out
+  while i < s.len-suffix.len and i < s.len:
     if s[i] == '\\':
       if i+1 >= s.len:
         result.add('\\')
         break
       case s[i+1]:
       of 'x':
-        inc i, 2
         var c = 0
-        i += parseutils.parseHex(s, c, i, maxLen = 2)
-        result.add(chr(c))
-        dec i, 2
+        let n = parseutils.parseHex(s, c, i+2, maxLen = 2)
+        # `maxLen = 2`: `n` is `0..2`, which the prover cannot know
+        if n > 0 and n <= 2: inc i, n
+        result.add(chr(c and 0xFF)) # two hex digits: `and` says so to the prover
       of '\\':
         result.add('\\')
       of '\'':
@@ -1146,14 +1185,14 @@ type
     ffDecimal,   ## use decimal floating point notation
     ffScientific ## use scientific notation (using `e` character)
 
-# Float formatting reproduces C's `%f`, `%e` and `%g` from the EXACT decimal
+# Float formatting reproduces C's `%f`, `%e` and `%g` from the exact decimal
 # expansion of the double instead of calling `snprintf`. Three reasons:
 #
 # * WebAssembly has no variadic calling convention. An imported function has
-#   ONE type, so a `{.varargs.}` importc cannot be called with different
+#   a single type, so a `{.varargs.}` importc cannot be called with different
 #   argument tails, and `c_snprintf(buf, n, fmt, precision, f)` emits a call
 #   whose f64 argument contradicts the import's declared type. The engine
-#   rejects the whole MODULE, not the call, which is how a single
+#   rejects the whole module, not the call, which is how a single
 #   `formatFloat` on a diagnostic path takes a program down before it starts.
 # * The freestanding targets and `nimony n` have no libc to call.
 # * `snprintf` produces the digit separator of the current C locale, which
@@ -1168,7 +1207,7 @@ type
 # than guessed at, and goes half-to-even like the default rounding mode.
 # (Rounding the shortest round-tripping form from `$f` instead would get
 # 9.995 wrong at two places: it prints as "9.995" but the double is
-# 9.99499999999999957, which rounds DOWN.)
+# 9.99499999999999957, which rounds down.)
 
 const
   DecBase = 1_000_000_000'u64
@@ -1182,7 +1221,7 @@ const
 type
   DecInt = object ## Non-negative integer, base `DecBase`, least significant limb first.
     limbs: array[DecMaxLimbs, uint32]
-    len: int
+    len: range[0..DecMaxLimbs]
 
 func mulSmall(x: var DecInt; factor: uint32) =
   var carry = 0'u64
@@ -1218,7 +1257,7 @@ func exactDigits(f: BiggestFloat): tuple[neg: bool, digits: string, exp: int] =
   ## trailing zeros. Zero yields no digits and `exp = 1`, which is the
   ## exponent `%e` and `%g` print for it (`0.000e+00`, not `0.000e-01`).
   let bits = cast[uint64](f)
-  # Seed the whole tuple: nimony proves initialization per RESULT, not per
+  # Seed the whole tuple: nimony proves initialization per result, not per
   # field, so field-by-field assignment leaves it "possibly uninitialized".
   result = (neg: (bits shr 63) != 0'u64, digits: "", exp: 1)
   let biasedExp = int((bits shr 52) and 0x7FF'u64)
@@ -1231,10 +1270,10 @@ func exactDigits(f: BiggestFloat): tuple[neg: bool, digits: string, exp: int] =
     mant = mant or (1'u64 shl 52)
     e2 = biasedExp - 1075
   var x = default(DecInt)
-  while mant > 0'u64:
-    x.limbs[x.len] = uint32(mant mod DecBase)
-    mant = mant div DecBase
-    inc x.len
+  # `mant < 2^53 < DecBase^2`: two limbs hold it
+  x.limbs[0] = uint32(mant mod DecBase)
+  x.limbs[1] = uint32(mant div DecBase)
+  x.len = if x.limbs[1] != 0'u32: 2 else: 1
   var pointPos = 0                            # digits to the right of the point
   if e2 > 0:
     var k = e2
@@ -1247,7 +1286,8 @@ func exactDigits(f: BiggestFloat): tuple[neg: bool, digits: string, exp: int] =
     var k = -e2
     pointPos = k
     while k > 0:
-      let step = if k > 12: 12 else: k
+      var step: range[1..12] = 12
+      if k < 12: step = k
       mulSmall(x, Pow5[step])
       k = k - step
   var d = toDigits(x)
@@ -1337,10 +1377,9 @@ func fmtScientific(neg: bool; digits: string; exp, precision: int;
   result.add (if d.len > 0: d[0] else: '0')
   if precision > 0 or forcePoint:
     result.add decimalSep
-    var i = 1
-    while i <= precision:
+    for k in 0 ..< precision:
+      let i = k + 1 # `1 .. precision` could not be shown to end
       result.add (if i < d.len: d[i] else: '0')
-      inc i
   let e10 = e - 1
   result.add 'e'
   if e10 < 0: result.add '-' else: result.add '+'
@@ -1352,24 +1391,22 @@ func stripTrailingZeros(s: string; decimalSep: char): string =
   ## `%g` without `#` drops the trailing zeros of the fraction, and the point
   ## with them when nothing is left behind it.
   var mantEnd = s.len
-  var i = 0
-  while i < s.len:
-    if s[i] == 'e':
-      mantEnd = i
-      break
-    inc i
+  let e = s.find('e')
+  if e >= 0: mantEnd = e
   var pointAt = -1
-  i = 0
-  while i < mantEnd:
+  for i in 0 ..< mantEnd:
     if s[i] == decimalSep:
       pointAt = i
       break
-    inc i
-  if pointAt < 0:
+  # `pointAt < mantEnd` whenever it was found: stating it carries the bound
+  # past the loop
+  if pointAt < 0 or pointAt >= mantEnd:
     result = s
   else:
     var last = mantEnd
-    while last > pointAt+1 and s[last-1] == '0': dec last
+    for i in countdown(mantEnd - 1, pointAt + 1):
+      if s[i] != '0': break
+      last = i
     if last == pointAt+1: last = pointAt
     result = s.substr(0, last-1) & s.substr(mantEnd, s.len-1)
 
@@ -1442,10 +1479,13 @@ func formatFloat*(f: float, format: FloatFormatMode = ffDefault,
 
   result = formatBiggestFloat(f, format, precision.int, decimalSep)
 
-func findNormalized(x: string, inArray: openArray[string]): int =
+func findNormalized(x: string, inArray: openArray[string]): int {.
+    ensures: result < inArray.len.} =
+  ## The index of the value that follows the key `x` in `inArray`, -1 if
+  ## there is none.
   var i = 0
   while i < inArray.len - 1:
-    if cmpIgnoreStyle(x, inArray[i]) == 0: return i
+    if cmpIgnoreStyle(x, inArray[i]) == 0: return i+1
     inc(i, 2) # incrementing by 1 would probably lead to a
               # security hole...
   return -1
@@ -1512,9 +1552,10 @@ func `%`*(formatstr: string; a: openArray[string]): string {.raises.} =
       case formatstr[i+1]
       of '#':
         if num >= a.len: invalidFormatString(formatstr)
-        add result, a[num]
+        else:
+          add result, a[num]
+          inc num
         inc i, 2
-        inc num
       of '$':
         add result, '$'
         inc(i, 2)
@@ -1527,13 +1568,15 @@ func `%`*(formatstr: string; a: openArray[string]): string {.raises.} =
           j = j * 10 + ord(formatstr[i]) - ord('0')
           inc(i)
         let idx = if not negative: j-1 else: a.len-j
-        if idx < 0 or idx >= a.len: invalidFormatString(formatstr)
-        add result, a[idx]
+        if idx >= 0 and idx < a.len: add result, a[idx]
+        else: invalidFormatString(formatstr)
       of '{':
         var j: Natural = i+2
         var k = 0
-        var negative = formatstr[j] == '-'
-        if negative: inc j
+        var negative = false
+        if j < formatstr.len and formatstr[j] == '-':
+          negative = true
+          inc j
         var isNumber = 0
         while j < formatstr.len and formatstr[j] notin {'\0', '}'}:
           if formatstr[j] in Digits:
@@ -1542,20 +1585,22 @@ func `%`*(formatstr: string; a: openArray[string]): string {.raises.} =
           else:
             isNumber = -1
           inc(j)
+        # `j` started at most at `formatstr.len`: `i+1 < len(formatstr)`
+        {.assume: j <= formatstr.len.}
         if isNumber == 1:
           let idx = if not negative: k-1 else: a.len-k
-          if idx < 0 or idx >= a.len: invalidFormatString(formatstr)
-          add result, a[idx]
+          if idx >= 0 and idx < a.len: add result, a[idx]
+          else: invalidFormatString(formatstr)
         else:
-          var x = findNormalized(substr(formatstr, i+2, j-1), a)
-          if x >= 0 and x < a.len - 1: add result, a[x+1]
+          let x = findNormalized(substr(formatstr, i+2, j-1), a)
+          if x >= 0: add result, a[x]
           else: invalidFormatString(formatstr)
         i = j+1
       of 'a'..'z', 'A'..'Z', '\128'..'\255', '_':
         var j: Natural = i+1
         while j < formatstr.len and formatstr[j] in PatternChars: inc(j)
-        var x = findNormalized(substr(formatstr, i+1, j-1), a)
-        if x >= 0 and x < a.len - 1: add result, a[x+1]
+        let x = findNormalized(substr(formatstr, i+1, j-1), a)
+        if x >= 0: add result, a[x]
         else: invalidFormatString(formatstr)
         i = j
       else:
@@ -1613,10 +1658,13 @@ func trimZeros*(x: var string; decimalSep = '.') =
 
   let sPos = find(x, decimalSep)
   if sPos >= 0:
-    var last = find(x, 'e', start = sPos)
-    last = if last >= 0: last - 1 else: high(x)
+    let e = find(x, 'e', start = sPos)
+    var last = x.len - 1
+    if e >= 0: last = e - 1
     var pos = last
-    while pos >= 0 and x[pos] == '0': dec(pos)
+    for i in countdown(last, 0):
+      if x[i] != '0': break
+      pos = i - 1
     if pos > sPos: inc(pos)
     if last >= pos:
       try:
@@ -1656,9 +1704,9 @@ func formatSize*(bytes: int64; decimalSep = '.'; prefix = bpIEC; includeSpace = 
 
   # TODO: use fastLog2 when it is added.
   #let lg2 = if bytes == 0: 0 else: fastLog2(bytes)
-  let Lg2MaxDiv10 = sizeof(bytes) * 8 div 10
+  const Lg2MaxDiv10 = sizeof(int64) * 8 div 10
   var lg2 = Lg2MaxDiv10 * 10
-  var matchedIndex = Lg2MaxDiv10
+  var matchedIndex: range[0 .. Lg2MaxDiv10] = Lg2MaxDiv10
   for i in 1 .. Lg2MaxDiv10:
     if (bytes shr (i * 10)) == 0:
       lg2 = (i - 1) * 10
@@ -1709,8 +1757,61 @@ func parseBiggestInt*(s: string): BiggestInt {.raises.} =
 func parseInt*(s: string): int {.raises.} =
   ## Parses a decimal integer value contained in `s`.
   ##
-  ## `ValueError` is raised if `s` is not a valid integer.
+  ## `ValueError` is raised if `s` is not a valid integer or does not fit in
+  ## an `int`.
   ##   ```nim
   ##   assert parseInt("-0042") == -42
   ##   ```
-  result = int(parseBiggestInt(s))
+  result = 0
+  let L = parseutils.parseInt(s, result)
+  if L != s.len or L == 0:
+    raise ValueError
+
+func parseFloat*(s: string): float {.raises.} =
+  ## Parses a decimal floating point value contained in `s`; see
+  ## `parseutils.parseFloat` for the accepted syntax.
+  ##
+  ## `ValueError` is raised if `s` is not a valid float.
+  runnableExamples:
+    assert parseFloat("3.14") == 3.14
+    assert parseFloat("inf") == Inf
+  result = 0.0
+  let L = parseutils.parseFloat(s, result)
+  if L != s.len or L == 0:
+    raise ValueError
+
+func sameNimIdent(a, b: string): bool =
+  ## `nimIdentNormalize(a) == nimIdentNormalize(b)`, without the copies.
+  if a.len == 0 or b.len == 0:
+    result = a.len == b.len
+  else:
+    result = a[0] == b[0] and cmpIgnoreStyle(a, b) == 0
+
+func findEnum[T: enum](s: string; value: var T): bool =
+  ## Stores the first value of `T` whose `$` is `s` in `value`.
+  result = false
+  # Walks the ordinals: an enum with holes has no `items`. A hole's `$` is "",
+  # so "" matches only a real member of an ordinal enum.
+  if s.len > 0 or T is OrdinalEnum:
+    for i in ord(low(T)) .. ord(high(T)):
+      let e = cast[T](i)
+      if sameNimIdent($e, s):
+        value = e
+        return true
+
+func parseEnum*[T: enum](s: string): T {.raises.} =
+  ## Parses a value of the enum `T` by its `$`. The comparison is style
+  ## insensitive, but the first character must match exactly.
+  ##
+  ## `ValueError` is raised if `s` names no value of `T`.
+  runnableExamples:
+    type Color = enum red, darkBlue = "dark_blue"
+    assert parseEnum[Color]("darkblue") == darkBlue
+  result = low(T)
+  if not findEnum(s, result):
+    raise ValueError
+
+func parseEnum*[T: enum](s: string; default: T): T =
+  ## Like `parseEnum`, but returns `default` if `s` names no value of `T`.
+  result = default
+  discard findEnum(s, result)

@@ -23,7 +23,7 @@ import ".." / "lib" / intrinsics             # the shared `{.instruction.}` row 
 export intrinsics   # `intrinsicOfCallee` returns an `IntrinsicOp`, so every
                     # importer needs the enum and the row table with it
 
-proc firstChild(c: Cursor): Cursor {.inline.} =
+func firstChild(c: Cursor): Cursor {.inline.} =
   result = c
   inc result
 
@@ -48,7 +48,7 @@ proc intrinsicOfCallee*(m: var MainModule; callee: Cursor;
       p.loopInto:
         if p.substructureKind == ParamU and bits == 0:
           let pd = takeParamDecl(p)
-          if pd.typ.kind == TagLit and pd.typ.typeKind in {IT, UT, CT}:
+          if pd.typ.kind == TagLit and pd.typ.typeKind in {IT, UT, CT, FT}:
             var b = pd.typ
             inc b
             if b.kind == IntLit: bits = int(b.intVal)
@@ -68,7 +68,7 @@ proc intrinsicOfCallee*(m: var MainModule; callee: Cursor;
         skip p
     while n.hasMore: skip n
 
-proc cBuiltinFor*(op: IntrinsicOp; bits: int): string =
+func cBuiltinFor*(op: IntrinsicOp; bits: int): string =
   ## The C name a *portable* opcode lowers to: a GCC/clang builtin, or — for the
   ## one row whose spelling is the C compiler's target to choose — a prelude
   ## macro. Target-pinned rows have no portable C spelling by construction and
@@ -103,13 +103,26 @@ proc cBuiltinFor*(op: IntrinsicOp; bits: int): string =
   of AtomicThreadFenceOp: "__atomic_thread_fence"
   of AtomicSignalFenceOp: "__atomic_signal_fence"
   # Not a `__builtin_*` but a PRELUDE macro, and it has to be: which spelling a
-  # spin hint has is a property of the C compiler's TARGET, and this side does
+  # spin hint has is a property of the C compiler's target, and this side does
   # not know it. `__builtin_ia32_pause` does not exist off x86 and there is no
   # portable ARM equivalent to name instead, so the choice belongs in the `#if`
   # the C compiler itself evaluates (`cprelude.NIM_CPU_RELAX`). The call shape is
   # what matters here, and a function-like macro has exactly the one `genInstr`
   # emits.
   of CpuRelaxOp: "NIM_CPU_RELAX"
+  # Location operands render as `&L`; see `genInstr` for the optional size.
+  of ZeroMemOp: "__builtin_memset"
+  of CopyMemOp: "__builtin_memcpy"
+  of CmpMemOp: "__builtin_memcmp"
+  # gcc/clang expand these inline (`sqrtsd`), with an errno slow path for a
+  # negative operand unless `-fno-math-errno`.
+  of SqrtOp: (if bits == 32: "__builtin_sqrtf" else: "__builtin_sqrt")
+  # Inline (`frintm`, `roundsd`) only where the target has the instruction;
+  # elsewhere a libm call, which is why `std/math` uses these on arm64 alone.
+  of FloorOp: (if bits == 32: "__builtin_floorf" else: "__builtin_floor")
+  of CeilOp: (if bits == 32: "__builtin_ceilf" else: "__builtin_ceil")
+  of TruncOp: (if bits == 32: "__builtin_truncf" else: "__builtin_trunc")
+  of RoundOp: (if bits == 32: "__builtin_roundf" else: "__builtin_round")
   else: ""
 
 proc isImportC*(m: var MainModule; n: Cursor): bool =
@@ -139,8 +152,7 @@ proc createIntegralType*(c: var MainModule; name: string): Cursor =
   result = c.builtinTypes.getOrDefault(name, default(Cursor))
   if cursorIsNil(result):
     var buf = parseFromBuffer(name, "<builtin>", 8, c.pool, c.tags)
-    c.mem.add ensureMove(buf)
-    result = cursorAt(c.mem[c.mem.len-1], 0)
+    result = cursorAt(buf, 0)
     c.builtinTypes[name] = result
 
 proc ptrTypeOf(c: var MainModule; elem: Cursor): Cursor =
@@ -148,8 +160,7 @@ proc ptrTypeOf(c: var MainModule; elem: Cursor): Cursor =
   buf.openTag TagId(ord(PtrTagId))
   buf.addSubtree elem
   buf.closeTag()
-  c.mem.add ensureMove(buf)
-  result = cursorAt(c.mem[c.mem.len-1], 0)
+  result = cursorAt(buf, 0)
 
 # ---- field lookup ---------------------------------------------------------
 
@@ -211,6 +222,42 @@ proc navigateToObjectBody*(c: var MainModule; n: Cursor): Cursor =
     else:
       break
 
+proc inheritedType*(c: var MainModule; typ: Cursor; depth: int): Cursor =
+  ## The object type `depth` levels up `typ`'s inheritance chain: the type
+  ## that declares a field reached through `depth` `.Q` hops.
+  result = typ
+  var d = depth
+  while d > 0:
+    let body = navigateToObjectBody(c, result)
+    if body.typeKind != ObjectT: break
+    let base = firstChild(body)
+    if base.kind != Symbol: break
+    result = base
+    dec d
+
+proc fixedArrayLen*(c: var MainModule; n: Cursor): int =
+  ## The length of the `(array T N)` that `n` names, or -1 if `n` is not one.
+  result = -1
+  var t = navigateToObjectBody(c, n)
+  if t.typeKind == ArrayT:
+    inc t
+    skip t
+    if t.kind == IntLit:
+      result = int(intVal(t))
+    elif t.kind == UIntLit:
+      result = int(uintVal(t))
+
+proc isZeroSized*(c: var MainModule; n: Cursor): bool =
+  ## Whether the array type `n` names occupies no storage: its length is 0,
+  ## or its element type is zero-sized by the same rule. Any other type
+  ## counts as sized.
+  var t = navigateToObjectBody(c, n)
+  if t.typeKind == ArrayT:
+    inc t
+    result = fixedArrayLen(c, n) == 0 or isZeroSized(c, t)
+  else:
+    result = false
+
 # ---- the navigator --------------------------------------------------------
 
 proc getTypeImpl(c: var MainModule; n: Cursor): Cursor =
@@ -248,10 +295,10 @@ proc getTypeImpl(c: var MainModule; n: Cursor): Cursor =
       result = createIntegralType(c, "(i +8)")
     of InfC, NeginfC, NanC:
       result = createIntegralType(c, "(f +64)")
-    of TrueC, FalseC, AndC, OrC, NotC, EqC, NeqC, LeC, LtC, ErrvC, OvfC:
+    of TrueC, FalseC, DefinedC, AndC, OrC, NotC, EqC, NeqC, LeC, LtC, ErrvC, OvfC:
       result = createIntegralType(c, "(bool)")
     of CallC, InstrC:
-      # `(instr SYM …)` is typed EXACTLY like `(call SYM …)` — the callee's
+      # `(instr SYM …)` is typed exactly like `(call SYM …)` — the callee's
       # signature drives everything. Only the *cost* differs, which is what the
       # separate tag exists to make visible.
       var procType = navigateToObjectBody(c, getTypeImpl(c, firstChild(n)))

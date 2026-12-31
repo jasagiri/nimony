@@ -28,6 +28,13 @@ predict, so `lengc` nodes carry `(inputsof optimize ".oc.idx.nif")`. Naming
 the files one by one would be N² strings for N modules; this is one token per
 node.
 
+nifmake does not expand the reference either. Each distinct
+`(inputsof cmd "suffix")` becomes one phase, shared by all the nodes that name
+it: a barrier node that waits for every producer orders the consumers, and the
+phase's newest mtime is computed once per build (and again only after one of
+its producers wrote or re-stamped a file of it) for the consumers' staleness
+checks. Set-up and a no-op build stay linear in the number of nodes.
+
 The optional string keeps only the outputs that end in it. A node that has an
 interface file next to its main output (see Nimony's `doc/internals/ic.md`)
 is depended on through the interface alone, so the consumers of the main
@@ -128,7 +135,7 @@ After the indexes a suffix can be written: `(input 0 -1 ".nim")` produces `<inpu
 
 `(args)` stands for all arguments that are passed to the command via `(args)`. These are separated by spaces.
 
-`(argsext)` is the file extension that the tool supports so that additional command line arguments can be provided to the tool as long as the `--base` command line option of `nifmake` is used. `(argsext)` defaults to `.args` but for linkers is typically set to `.linker.args`.
+`(argsext)` is the file extension that the tool supports so that additional command line arguments can be provided to the tool as long as the `--base` command line option of `nifmake` is used. `(argsext)` defaults to `.args` but for linkers is typically set to `.linker.args`. Such a file is line-based NIF; its lines have the form `args "-flag" ...`.
 
 
 ## Build File Format

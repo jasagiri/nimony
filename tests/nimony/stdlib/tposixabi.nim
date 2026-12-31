@@ -39,6 +39,10 @@ when defined(posix):
     int64(cast[int](field) - cast[int](base))
 
   proc main =
+    when (defined(i386) or defined(arm)) and defined(linux):
+      # glibc selects the 32-bit `struct stat` unless large-file support is
+      # requested; the bindings always use the LFS layout.
+      src.add "#define _FILE_OFFSET_BITS 64\n"
     when defined(illumos):
       # Match the __xnet_* socket ABI, not the historical msg_accrights ABI.
       src.add "#define _XOPEN_SOURCE 600\n#define __EXTENSIONS__ 1\n"
@@ -58,9 +62,11 @@ when defined(posix):
     src.add "#include <sys/mman.h>\n"
     src.add "#include <sys/socket.h>\n"
     src.add "#include <sys/stat.h>\n"
+    src.add "#include <sys/file.h>\n"
+    src.add "#include <poll.h>\n"
     src.add "#include <sys/types.h>\n"
     src.add "#include <sys/wait.h>\n"
-    when defined(illumos):
+    when defined(illumos) or defined(osx):
       src.add "#include <spawn.h>\n"
       type
         AttrAlignment = object
@@ -134,8 +140,20 @@ when defined(posix):
     ck("O_NONBLOCK", int64(O_NONBLOCK)); ck("O_CLOEXEC", int64(O_CLOEXEC))
     ck("F_GETFL", int64(F_GETFL)); ck("F_SETFL", int64(F_SETFL))
 
+    # ---- access modes / file locks / poll events ----
+    ck("F_OK", int64(F_OK)); ck("R_OK", int64(R_OK))
+    ck("W_OK", int64(W_OK)); ck("X_OK", int64(X_OK))
+    ck("LOCK_SH", int64(LOCK_SH)); ck("LOCK_EX", int64(LOCK_EX))
+    ck("LOCK_NB", int64(LOCK_NB)); ck("LOCK_UN", int64(LOCK_UN))
+    ck("POLLIN", int64(POLLIN)); ck("POLLPRI", int64(POLLPRI))
+    ck("POLLOUT", int64(POLLOUT)); ck("POLLERR", int64(POLLERR))
+    ck("POLLHUP", int64(POLLHUP)); ck("POLLNVAL", int64(POLLNVAL))
+    when defined(linux):
+      ck("SO_PEERCRED", int64(SO_PEERCRED))
+
     # ---- mmap ----
     ck("PROT_READ", int64(PROT_READ)); ck("PROT_WRITE", int64(PROT_WRITE))
+    ck("PROT_EXEC", int64(PROT_EXEC))
     ck("MAP_SHARED", int64(MAP_SHARED)); ck("MAP_PRIVATE", int64(MAP_PRIVATE))
     ck("MAP_ANONYMOUS", int64(MAP_ANONYMOUS))
     when defined(linux):
@@ -157,7 +175,9 @@ when defined(posix):
     ck("SIGABRT", int64(SIGABRT)); ck("SIGCONT", int64(SIGCONT))
     ck("SIGKILL", int64(SIGKILL)); ck("SIGSTOP", int64(SIGSTOP))
     ck("SIGTERM", int64(SIGTERM))
+    ck("SIGHUP", int64(SIGHUP)); ck("SIGINT", int64(SIGINT))
     ck("WNOHANG", int64(WNOHANG)); ck("WCONTINUED", int64(WCONTINUED))
+    ck("WUNTRACED", int64(WUNTRACED))
     ck("SEEK_SET", int64(SEEK_SET)); ck("SEEK_CUR", int64(SEEK_CUR))
     ck("SEEK_END", int64(SEEK_END))
     ck("_IOFBF", int64(IOFBF))
@@ -181,6 +201,8 @@ when defined(posix):
     ck("sizeof(ino_t)", int64(sizeof(Ino)))
     ck("sizeof(time_t)", int64(sizeof(Time)))
     ck("sizeof(pid_t)", int64(sizeof(Pid)))
+    ck("sizeof(uid_t)", int64(sizeof(Uid)))
+    ck("sizeof(gid_t)", int64(sizeof(Gid)))
     ck("sizeof(socklen_t)", int64(sizeof(SockLen)))
     ck("sizeof(sa_family_t)", int64(sizeof(TSa_Family)))
 
@@ -196,6 +218,21 @@ when defined(posix):
     ck("offsetof(struct iovec, iov_base)", off(iov, addr iov.iov_base))
     ck("offsetof(struct iovec, iov_len)", off(iov, addr iov.iov_len))
 
+    # ---- struct pollfd ----
+    let pfd = cast[ptr PollFd](addr scratch[0])
+    ck("sizeof(struct pollfd)", int64(sizeof(PollFd)))
+    ck("offsetof(struct pollfd, fd)", off(pfd, addr pfd.fd))
+    ck("offsetof(struct pollfd, events)", off(pfd, addr pfd.events))
+    ck("offsetof(struct pollfd, revents)", off(pfd, addr pfd.revents))
+
+    # ---- struct ucred (linux) ----
+    when defined(linux):
+      let cred = cast[ptr UCred](addr scratch[0])
+      ck("sizeof(struct ucred)", int64(sizeof(UCred)))
+      ck("offsetof(struct ucred, pid)", off(cred, addr cred.pid))
+      ck("offsetof(struct ucred, uid)", off(cred, addr cred.uid))
+      ck("offsetof(struct ucred, gid)", off(cred, addr cred.gid))
+
     # ---- struct stat (exported fields anchor the layout; total size pins
     #      the private padding) ----
     let st = cast[ptr Stat](addr scratch[0])
@@ -203,6 +240,8 @@ when defined(posix):
     ck("offsetof(struct stat, st_dev)", off(st, addr st.st_dev))
     ck("offsetof(struct stat, st_ino)", off(st, addr st.st_ino))
     ck("offsetof(struct stat, st_mode)", off(st, addr st.st_mode))
+    ck("offsetof(struct stat, st_uid)", off(st, addr st.st_uid))
+    ck("offsetof(struct stat, st_gid)", off(st, addr st.st_gid))
     ck("offsetof(struct stat, st_size)", off(st, addr st.st_size))
     when defined(osx):
       ck("offsetof(struct stat, st_mtimespec)", off(st, addr st.st_mtim))

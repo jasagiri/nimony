@@ -26,6 +26,7 @@ from ".." / lengc / leng_model import takeProcDecl
 from ".." / models / leng_tags import nil
 import ".." / lib / symparser
 import passes
+import ".." / lib / lengaa
 
 type
   BasicBlockKind = enum
@@ -49,6 +50,7 @@ type
     toDelete: IntSet
     jmpTargets: IntSet
     source: ptr TokenBuf
+    facts: LocalFacts ## `exposed`: locals whose address is taken
 
 const
   NoLabel = SymId(0)
@@ -73,7 +75,7 @@ proc getAttachedOp(symId: SymId; attachedOp: var AttachedOp): bool =
     else: return false
   result = true
 
-proc peelComparableArg(n: Cursor): Cursor =
+func peelComparableArg(n: Cursor): Cursor =
   result = n
   while result.isTagLit:
     case result.exprKind
@@ -98,7 +100,7 @@ proc sameLocation(a, b: Cursor): bool {.inline.} =
   var b = peelComparableArg(b)
   result = sameTrees(a, b)
 
-proc nestedBlock(parent: var BasicBlock; kind = BbOther): BasicBlock =
+func nestedBlock(parent: var BasicBlock; kind = BbOther): BasicBlock =
   BasicBlock(
     wasMovedLocs: @[],
     kind: kind,
@@ -159,8 +161,9 @@ proc mergeBasicBlockInfo(parent: var BasicBlock; this: BasicBlock) {.inline.} =
     parent.wasMovedLocs.setLen 0
     parent.hasReturn = true
   elif this.symToDel.len > 0:
-    parent.symToDel = this.symToDel
     for i in this.symToDel:
+      # added to the parent's own uses, which still count for its parent
+      parent.symToDel.add i
       invalidateWasMoved(parent, i)
 
 proc wasMovedTarget(matches: var IntSet; branch: seq[WasMovedLoc];
@@ -182,7 +185,7 @@ proc intersect(summary: var seq[WasMovedLoc]; branch: seq[WasMovedLoc]) =
   for m in matches:
     summary.add branch[m]
 
-proc isExhaustive(n: Cursor; exhaustiveKind: SubstructureKind): bool =
+func isExhaustive(n: Cursor; exhaustiveKind: SubstructureKind): bool =
   var it = n
   if not it.isTagLit:
     return false
@@ -250,10 +253,18 @@ proc analyse(c: var Con; b: var BasicBlock; n: var Cursor) =
     if getCallInfo(n, op, callArg):
       case op
       of attachedWasMoved:
-        b.wasMovedLocs.add WasMovedLoc(
-          callPos: cursorToPosition(c.source[], n),
-          target: peelComparableArg(callArg)
-        )
+        # Only a whole local is tracked: the duplifier's pairs move and
+        # destroy full variables, and a mention of the symbol in between is
+        # what the `Symbol` case sees as a use. A path (a field, an element,
+        # a coroutine frame slot) can be reached in between without naming
+        # it, and a global by any call.
+        let target = peelComparableArg(callArg)
+        if target.kind == Symbol and isLocalName(pool.syms[target.symId]) and
+            not c.facts.isExposed(target.symId):
+          b.wasMovedLocs.add WasMovedLoc(
+            callPos: cursorToPosition(c.source[], n),
+            target: target
+          )
         # Do not descend into the children of `=wasMoved`/`=destroy`. Their
         # argument *is* the location being tracked, and the `Symbol` case
         # counts every occurrence as a use and calls `invalidateWasMoved` —
@@ -286,6 +297,35 @@ proc analyse(c: var Con; b: var BasicBlock; n: var Cursor) =
       if c.jmpTargets.contains(int(labelOf(n))):
         joinStmt(b)
       skip n
+      return
+    if tag == TagId(leng_tags.IteS):
+      # `(ite C T E|.)`: `IfS` below with one condition. The condition is not a
+      # branch of its own; with a real else-branch the two arms are exhaustive.
+      var wasMovedSet: seq[WasMovedLoc] = @[]
+      n.into:
+        if n.hasMore: analyse(c, b, n)        # the condition
+        var thenB = nestedBlock(b)
+        if n.hasMore: analyse(c, thenB, n)
+        mergeBasicBlockInfo(b, thenB)
+        if n.hasMore and n.kind != DotToken:
+          var elseB = nestedBlock(b)
+          analyse(c, elseB, n)
+          mergeBasicBlockInfo(b, elseB)
+          wasMovedSet = move(thenB.wasMovedLocs)
+          wasMovedSet.intersect(elseB.wasMovedLocs)
+        while n.hasMore: skip n
+      for x in wasMovedSet:
+        b.wasMovedLocs.add x
+      return
+    if tag == TagId(leng_tags.LoopS):
+      # `(loop (stmts … (continue .X)))`: `WhileS` below; the `continue`'s
+      # condition is read inside the body.
+      n.into:
+        if n.hasMore:
+          var loopBody = nestedBlock(b, BbWhileStmt)
+          analyse(c, loopBody, n)
+          mergeBasicBlockInfo(b, loopBody)
+        while n.hasMore: skip n
       return
 
     case n.stmtKind
@@ -381,17 +421,21 @@ proc analyse(c: var Con; b: var BasicBlock; n: var Cursor) =
   else: # atoms and suffix kinds; classic: also a physical ParRi
     inc n
 
-proc opt(c: Con; n: var Cursor; dest: var TokenBuf) =
+proc opt(c: Con; n: var Cursor; dest: var TokenBuf; inList = false) =
+  ## `inList`: `n` is a child of a `(stmts …)`/`(scope …)`. A deleted statement
+  ## there simply goes — Leng lists carry no `.` holes. Anywhere else the node
+  ## fills a fixed slot, and a `.` keeps the arity.
   case n.kind
   of TagLit:
     let pos = cursorToPosition(c.source[], n)
     if c.toDelete.contains(pos):
-      dest.addDotToken(n.info)
+      if not inList: dest.addDotToken(n.info)
       skip n
     else:
+      let isList = n.stmtKind in {StmtsS, ScopeS}
       takeInto dest, n:
         while n.hasMore:
-          opt(c, n, dest)
+          opt(c, n, dest, isList)
   else:
     dest.takeTree n
 
@@ -401,7 +445,8 @@ proc optimizeArc*(pass: var Pass) =
     inFinally: 0,
     toDelete: initIntSet(),
     jmpTargets: initIntSet(),
-    source: addr pass.buf
+    source: addr pass.buf,
+    facts: analyseLocals(pass.n)
   )
   var targetScan = pass.n
   collectJmpTargets(c.jmpTargets, targetScan)

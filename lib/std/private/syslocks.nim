@@ -103,7 +103,7 @@ elif defined(genode):
   func broadcastSysCond*(cond: var SysCond) {.
     noSideEffect, importcpp.}
 
-elif defined(nimNativeIo) and not defined(illumos):
+elif not defined(illumos):
   # Freestanding, libc-header-free locks built directly on the kernel futex
   # primitive instead of pthread. `SysLock`/`SysCond` are plain 32-bit words, so
   # there is no opaque libc struct to `importc` and no fixed ABI layout to track.
@@ -166,7 +166,7 @@ elif defined(nimNativeIo) and not defined(illumos):
       # `SYS_futex` number — no libc `futex` symbol required.
       const SYS_futex = when defined(amd64): clong(202)
                         elif defined(arm64): clong(98)
-                        elif defined(i386): clong(240)
+                        elif defined(i386) or defined(arm): clong(240)
                         else: clong(202)
       proc syscall(number: clong): clong {.
         importc: "syscall", varargs, sideEffect.}
@@ -244,15 +244,15 @@ elif defined(nimNativeIo) and not defined(illumos):
   # `std/rlocks` declares its wrappers as `func`, so these must be `noSideEffect`
   # like the pthread branch's `importc` ops; the underlying syscalls/atomics are
   # cast accordingly (the same convention `posix.nim` uses for raw syscalls).
-  proc initSysLock*(L: var SysLock, attr: ptr SysLockAttr = nil) {.noSideEffect.} =
+  func initSysLock*(L: var SysLock, attr: ptr SysLockAttr = nil) =
     L.state = 0'u32
     L.owner = 0
     L.count = 0
     L.recursive = attr != nil and attr.recursive
 
-  proc deinitSys*(L: SysLock) {.noSideEffect.} = discard
+  func deinitSys*(L: SysLock) = discard
 
-  proc acquireSys*(L: var SysLock) {.noSideEffect.} =
+  func acquireSys*(L: var SysLock) =
     {.cast(noSideEffect).}:
       if L.recursive:
         let me = selfToken()
@@ -265,7 +265,7 @@ elif defined(nimNativeIo) and not defined(illumos):
       else:
         rawAcquire(L)
 
-  proc tryAcquireSys*(L: var SysLock): bool {.noSideEffect.} =
+  func tryAcquireSys*(L: var SysLock): bool =
     {.cast(noSideEffect).}:
       if L.recursive:
         let me = selfToken()
@@ -280,7 +280,7 @@ elif defined(nimNativeIo) and not defined(illumos):
       else:
         result = rawTryAcquire(L)
 
-  proc releaseSys*(L: var SysLock) {.noSideEffect.} =
+  func releaseSys*(L: var SysLock) =
     {.cast(noSideEffect).}:
       if L.recursive:
         dec L.count
@@ -291,11 +291,13 @@ elif defined(nimNativeIo) and not defined(illumos):
         rawRelease(L)
 
   # ---- rlocks attribute machinery (used by std/rlocks under `posix`) ----
-  proc initSysLockAttr*(a: var SysLockAttr) {.noSideEffect.} = a.recursive = false
-  proc setSysLockType*(a: var SysLockAttr, t: SysLockType) {.noSideEffect.} =
+  func initSysLockAttr*(a: var SysLockAttr) = a.recursive = false
+  func setSysLockType*(a: var SysLockAttr, t: SysLockType) =
     a.recursive = cint(t) == cint(SysLockType_Reentrant)
 
   # ---- condition variables (sequence-counter futex) ----
+  # Deliberate procs: these are synchronization primitives, not pure helpers,
+  # even when the current implementation only touches the `var` parameter.
   proc initSysCond*(cond: var SysCond, cond_attr: ptr SysCondAttr = nil) =
     cond.gen = 0'u32
   proc deinitSysCond*(cond: SysCond) = discard
@@ -335,7 +337,7 @@ else:
   elif defined(arm64):
     type
       SysLockObj {.pure, final, byref.} = object ## pthread_mutex_t: 48 B on
-        abi: array[6, int64]                     ## aarch64 glibc (NOT x86_64's
+        abi: array[6, int64]                     ## aarch64 glibc (not x86_64's
                                                  ## 40; musl's 40 fits inside)
       SysCondObj {.pure, final, byref.} = object ## pthread_cond_t (48 B)
         abi: array[6, int64]

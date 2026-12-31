@@ -1,5 +1,5 @@
 type HasDefault* = concept
-  proc default(_: typedesc[Self]): Self
+  func default(_: typedesc[Self]): Self
 
 template default*(x: typedesc[bool]): bool = false
 template default*(x: typedesc[char]): char = '\0'
@@ -17,6 +17,9 @@ template default*(x: typedesc[float32]): float32 = 0.0'f32
 template default*(x: typedesc[float64]): float64 = 0.0'f64
 template default*(x: typedesc[string]): string = ""
 template default*[T: enum](x: typedesc[T]): T = low(T)
+template default*[T: SumTypeEnum](x: typedesc[T]): T = low(T)
+  ## A sum type's selector: its first branch, so a sum type's `default` is
+  ## that branch with its fields defaulted.
 template default*[T: range](x: typedesc[T]): T = low(T)
   ## The low bound, which is the one value a `range` is guaranteed to hold.
   ## Zero would be the obvious answer but `range[1..10]` does not contain it,
@@ -33,9 +36,11 @@ func default*[T: distinct](x: typedesc[T]): T {.magic: DefaultDistinct.}
 func default*[T: object](x: typedesc[T]): T {.magic: DefaultObj.}
 func default*[T: tuple](x: typedesc[T]): T {.magic: DefaultTup.}
 
-func default*[I: Ordinal; T: HasDefault](x: typedesc[array[I, T]]): array[I, T] {.inline, noinit, nodestroy.} =
-  for i in low(array[I, T]) .. high(array[I, T]):
-    result[i] = default(T)
+func default*[I: Ordinal; T: HasDefault](x: typedesc[array[I, T]]): array[I, T] {.inline, noinit, nodestroy, semantics: "arrayDefault".} =
+  # Not `for i in low(I)..high(I)`: `I` may be a `distinct` ordinal, which has
+  # no `<=` for `..` unless it borrows one.
+  for x in mitems(result):
+    x = default(T)
 
 template default*[T](x: typedesc[set[T]]): set[T] =
   ## Returns the default value for `set[T]` (the empty set).

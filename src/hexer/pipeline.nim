@@ -14,7 +14,7 @@ include ".." / lib / compat2
 import ".." / nimony / [nimony_model, programs, decls]
 import hexer_context, iterinliner, desugar, xelim, duplifier, lifter, destroyer,
   constparams, vtables_backend, eraiser, lambdalifting, cps, passes,
-  funcsummary, intramodinliner, arcopt
+  funcsummary, inliner, arcopt
 import ".." / finalir / finalir
 # `arcopt` runs on the final NIFC (try/finally already lowered to explicit
 # control flow). It is the BasicBlock-based pass ported from the battle-tested
@@ -44,7 +44,11 @@ proc publishHooks*(n: var Cursor) =
   else:
     inc n
 
-proc transform*(c: var EContext; n: Cursor; moduleSuffix: string; bits: int): TokenBuf =
+proc transform*(c: var EContext; n: Cursor; moduleSuffix: string; bits: int;
+                checkOnly = false): TokenBuf =
+  ## `checkOnly` stops after the vtables pass, the last one that reports an error
+  ## to the user (the duplifier's `.error` hooks, `cps`'s `delay()` misuse, the vtables'
+  ## missing methods); the result is then not a module.
   # The input is already the Final IR (`doc/final_ir.md`): nimsem lowers a
   # module before publishing it. Every pass here reads and writes that form.
   var input = createTokenBuf(300)
@@ -63,10 +67,10 @@ proc transform*(c: var EContext; n: Cursor; moduleSuffix: string; bits: int): To
   pass.prepareForNext("lambdalift")
   elimLambdas(pass)
 
-  # Pass 5: Exception Handling — ALL of it. A raising call becomes a temp plus
+  # Pass 5: Exception Handling — all of it. A raising call becomes a temp plus
   # a check, and the success tuple lands in the same pass: signatures, the
   # `result` slot, the temps, and every use projected onto its value half.
-  # Emitted as STATEMENTS in front of the enclosing statement, so it does not
+  # Emitted as statements in front of the enclosing statement, so it does not
   # re-introduce the `(expr (stmts ...) tmp)` nesting that used to require a
   # second `xelim` run right after it.
   #
@@ -134,27 +138,31 @@ proc transform*(c: var EContext; n: Cursor; moduleSuffix: string; bits: int): To
   var needsXelimAgain = false
   pass.prepareForNext("vtables")
   transformVTables(pass, needsXelimAgain)
+  if checkOnly:
+    pass.finishPass()
+    return ensureMove(pass.dest)
 
   # Pass 10: Inject Const Param Dereferences
   pass.prepareForNext("constparams")
   injectConstParamDerefs(pass, c.bits div 8, needsXelimAgain)
 
-  # Pass 11: the remaining REAL lowering step, not a repair pass: `LowerCasts`
+  # Pass 11: the remaining real lowering step, not a repair pass: `LowerCasts`
   # unnests calls (the Final-IR "calls are unnested statements" rule) and binds
   # a cast's source and result to variables. `vtables`/`constparams` still emit
   # `(expr (stmts ...) v)` for their temps, so this run also flattens those —
   # converting them to the `hoisted` discipline is what would leave this pass
   # with nothing but its own two jobs. See `doc/final_ir.md`.
   pass.prepareForNext("xelim_final")
-  lowerExprs(pass, LowerCasts)
+  lowerExprs(pass, LowerCasts, bitCastsInBackend = c.nativeBackend)
   pass.finishPass()
 
   result = ensureMove(pass.dest)
 
-proc optimizeLengOutput*(buf: var TokenBuf; moduleSuffix: string; bits: int) =
+proc optimizeLengOutput*(buf: var TokenBuf; moduleSuffix: string; bits: int; inlining: bool) =
   ## Optimizations over the generated Lengc tree. These run after `lengcgen`
   ## has emitted the final Lengc module, so they never see pre-Leng constructs
   ## such as try/finally.
   runArcopt(buf, moduleSuffix, bits)
   annotateFunctionSummaries(buf)
-  intraModuleInline(moduleSuffix, buf)
+  if inlining:
+    discard inlineModule(buf, moduleSuffix, hexerStage)

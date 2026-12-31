@@ -24,7 +24,7 @@ import ".." / finalir / finalir_model
 import nimony_model, builtintypes, decls, programs, typeprops
 
 const
-  # `.00`, not `.0`: a disambiguator is a NUMBER and a number has no leading
+  # `.00`, not `.0`: a disambiguator is a number and a number has no leading
   # zero, so `r.00` is a name no user symbol can collide with -- which is the
   # point, since these three are injected into types the user also writes
   # fields into. The pool keeps such a name whole rather than reading `00` as a
@@ -43,6 +43,7 @@ type
   LocalInfo* = object
     kind*: SymKind
     crossedProc*: int16
+    used*: int32 ## how often `markUsed` saw the local referenced
     typ*: Cursor
     val*: Cursor
   ScopeKind* = enum
@@ -55,7 +56,6 @@ type
 
   TypeCache* = object
     builtins*: BuiltinTypes
-    mem: seq[TokenBuf]
     current: TypeScope
     keepOwned: bool ## `getType` answers `owned T` as `T` unless set: only the
                     ## passes that implement the ownership rules (RFC #575)
@@ -64,22 +64,14 @@ type
 proc createTypeCache*(bits: int; keepOwned = false): TypeCache =
   TypeCache(builtins: createBuiltinTypes(bits), keepOwned: keepOwned)
 
-proc keepAlive*(c: var TypeCache; buf: sink TokenBuf): Cursor =
-  ## Hand out a cursor into a type that had to be synthesized, transferring the
-  ## buffer to the cache so the cursor stays valid for as long as the cache
-  ## does. Every invented type goes through here -- including hexer's
-  ## `closuretypes.closureValueType`, which is why this is exported.
-  c.mem.add ensureMove(buf)
-  result = cursorAt(c.mem[c.mem.len-1], 0)
-
 proc registerLocal*(c: var TypeCache; s: SymId; kind: SymKind; typ: Cursor;
                     val: Cursor = default(Cursor)) =
   c.current.locals[s] = LocalInfo(kind: kind, typ: typ, val: val)
 
-proc openScope*(c: var TypeCache; kind = OtherScope) =
+func openScope*(c: var TypeCache; kind = OtherScope) =
   c.current = TypeScope(locals: initOrderedTable[SymId, LocalInfo](), parent: c.current, kind: kind)
 
-proc closeScope*(c: var TypeCache) =
+func closeScope*(c: var TypeCache) =
   c.current = c.current.parent
 
 const
@@ -152,7 +144,16 @@ proc getInitValueImpl(c: var TypeCache; s: SymId): Cursor =
       return default(Cursor)
   return default(Cursor)
 
-proc getLocalInfo*(c: var TypeCache; s: SymId): LocalInfo =
+proc markUsed*(c: var TypeCache; s: SymId) =
+  ## Counts a reference of the local `s`; see `LocalInfo.used`.
+  var it {.cursor.} = c.current
+  while it != nil:
+    if it.locals.hasKey(s):
+      inc it.locals.mgetOrPut(s, default(LocalInfo)).used
+      return
+    it = it.parent
+
+func getLocalInfo*(c: var TypeCache; s: SymId): LocalInfo =
   ## `crossedProc` is the number of routine boundaries between the use and the
   ## declaration; nonzero means a capture. That includes a local of a module
   ## level statement such as a `block` (#2555); a global is never captured.
@@ -379,14 +380,14 @@ proc tupatType(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
         buf.addParLe(RefT, n.info)
         buf.addSymUse pool.symId(BareRootObjName), n.info
         buf.addParRi()
-        result = c.keepAlive(buf)
+        result = cursorAt(buf, 0)
   elif BeStrict in flags:
     assert false, "wanted tuple type but got: " & toString(tupType, false)
 
 proc typeofBranchBody(c: var TypeCache; br: Cursor; flags: set[GetTypeFlag]): Cursor =
   ## The type of an if/case/try/block branch body. Sem wraps expression
   ## branches in `(stmts …)` in some shapes (template-expanded bodies), so a
-  ## stmts-wrapped branch takes the type of its TRAILING item; an empty
+  ## stmts-wrapped branch takes the type of its trailing item; an empty
   ## `(stmts)` is void.
   var br = br
   while br.isTagLit and stmtKind(br) == StmtsS:
@@ -424,8 +425,8 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
       of IfS:
         # Walk all branches and pick the first non-void branch's type. A
         # branch body may be `(stmts ...)` — sem emits that shape for
-        # template-expanded if-EXPRESSIONS too, so the branch's value is its
-        # TRAILING item, not blanket void (typing it void made xelim declare
+        # template-expanded if-expressions too, so the branch's value is its
+        # trailing item, not blanket void (typing it void made xelim declare
         # a typeless temp and drop the branch values — deps.nim's wasmInput).
         # A branch that genuinely yields nothing (trailing `return`/call of a
         # void proc) still types void through the recursion.
@@ -464,15 +465,24 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
             break
           skip n
       of TryS:
+        # Like `if`: a body that ends in `return`/`raise` is void, so the
+        # first non-void `except` arm decides.
         var n = n
-        inc n
+        inc n # skip `try`
         result = typeofBranchBody(c, n, flags)
+        skip n
+        while result.typeKind == VoidT and n.substructureKind == ExceptU:
+          var br = n
+          inc br # `except`
+          skip br # exception type, `let` or `.`
+          result = typeofBranchBody(c, br, flags)
+          skip n
       of BlockS:
         var n = n
         inc n
         skip n # label or DotToken
         result = typeofBranchBody(c, n, flags)
-      of StmtsS, RetS, CommentS:
+      of StmtsS, RetS, RaiseS, BreakS, ContinueS, CommentS:
         result = c.builtins.voidType
       else:
         case finalIrKind(n)
@@ -494,6 +504,9 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
     result = getTypeImpl(c, m, flags)
   of AtX, ArratX:
     result = getTypeImpl(c, n.childCursor, flags)
+    # a `sink array` parameter, say: the modifier only says how it is passed
+    while typeKind(result) in {SinkT, LentT, MutT, OutT}:
+      inc result
     case typeKind(result)
     of ArrayT, SetT:
       inc result # to the element type
@@ -539,7 +552,7 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
         if not n.hasMore:
           result = getTypeImpl(c, prev, flags)
   of CallX, CallstrlitX, InfixX, PrefixX, CmdX, HcallX, ProccallX:
-    result = skipOwned getTypeImpl(c, n.childCursor, flags)
+    result = skipModifierAndOwned getTypeImpl(c, n.childCursor, flags)
     if result.typeKind in RoutineTypes:
       skipToReturnType result
   of FalseX, TrueX, AndX, OrX, XorX, NotX, DefinedX, DeclaredX, IsmainmoduleX, EqX, NeqX, LeX, LtX,
@@ -559,11 +572,11 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
     result = c.builtins.autoType
   of SizeofX, CardX, AlignofX, OffsetofX:
     result = c.builtins.intType
-  of CanFormCyclesX:
+  of CanFormCyclesX, SupportsCopyMemX:
     result = c.builtins.boolType
   of DelayX, Delay0X, SuspendX:
     result = c.builtins.continuationType
-  of AddX, SubX, MulX, DivX, ModX, ShlX, ShrX, AshrX, BitandX, BitorX, BitxorX, BitnotX, NegX,
+  of AddX, SubX, SuccX, PredX, MulX, DivX, ModX, ShlX, ShrX, AshrX, BitandX, BitorX, BitxorX, BitnotX, NegX,
      PlussetX, MinussetX, MulsetX, XorsetX,
      CastX, ConvX, HconvX, DconvX, BaseobjX,
      OconstrX, NewobjX, AconstrX, SetconstrX, TupconstrX, NewrefX:
@@ -590,7 +603,7 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
       elif pool.symString(fld) == DataField and
             obj.exprKind in {DerefX, HderefX}:
         inc obj
-        var t = skipOwned getTypeImpl(c, obj, flags)
+        var t = skipModifierAndOwned getTypeImpl(c, obj, flags)
         if t.isSymbol:
           var counter = 20
           while counter > 0 and t.isSymbol:
@@ -630,15 +643,18 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
      InternalFieldPairsX:
     discard "keep the error type"
   of ErrX:
-    # determining the type of `(err)` is not an error by itself:
-    result = n
+    # determining the type of `(err)` is not an error by itself. A symbol the
+    # error is about keeps its type, so passes after the error still type the
+    # expression around it (see derefs).
+    let orig = n.childCursor
+    result = if orig.kind == Symbol: getTypeImpl(c, orig, flags) else: n
   of AddrX, HaddrX:
     let elemType = getTypeImpl(c, n.childCursor, flags)
     var buf = createTokenBuf(4)
     buf.addParLe(PtrT, n.info)
     buf.addSubtree elemType
     buf.addParRi()
-    result = c.keepAlive(buf)
+    result = cursorAt(buf, 0)
   of CurlyX:
     # should not be encountered but keep this code for now
     let elemType = getTypeImpl(c, n.childCursor, flags)
@@ -646,7 +662,7 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
     buf.addParLe(SetT, n.info)
     buf.addSubtree elemType
     buf.addParRi()
-    result = c.keepAlive(buf)
+    result = cursorAt(buf, 0)
   of TupX:
     # should not be encountered but keep this code for now
     var buf = createTokenBuf(4)
@@ -661,7 +677,7 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
         buf.addSubtree getTypeImpl(c, val, flags)
         skip n
     buf.addParRi()
-    result = c.keepAlive(buf)
+    result = cursorAt(buf, 0)
   of TupatX:
     result = tupatType(c, n, flags)
   of BracketX:
@@ -679,7 +695,7 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
         inc arrayLen
     buf.addIntLit(arrayLen, info)
     buf.addParRi()
-    result = c.keepAlive(buf)
+    result = cursorAt(buf, 0)
   of DestroyX, CopyX, WasmovedX, SinkhX, TraceX:
     result = c.builtins.voidType
   of DupX:
@@ -712,11 +728,13 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
   of EnvpX:
     result = c.builtins.autoType
   of ToClosureX:
-    # `sigmatch.procTypeMatch` wraps *any* nimcall source in `(toClosure X)`,
-    # not only a routine symbol: a variable, field or parameter of nimcall proc
-    # type lands here too (nim-lang/nimony#2404). Whatever the source is, the
-    # type of the wrapper is a proctype/itertype carrying `(closure)` -- the
-    # same shape `sigmatch.procTypeOfRoutineSym` builds for the matching side.
+    # `sigmatch.procTypeMatch` wraps an argument in `(toClosure X)` only when
+    # the argument's own type is a nimcall proc type matched against a
+    # `.closure` one and the argument is a routine (a proc literal included);
+    # a proc value, or a proc type nested in the argument's type, never gets
+    # it. The type of the wrapper is a proctype/itertype carrying `(closure)`
+    # -- the same shape `sigmatch.procTypeOfRoutineSym` builds for the
+    # matching side.
     var t = skipTypeAliases(getTypeImpl(c, n.childCursor, flags))
     let kind = t.typeKind
     if kind notin RoutineTypes:
@@ -741,7 +759,7 @@ proc getTypeImpl(c: var TypeCache; n: Cursor; flags: set[GetTypeFlag]): Cursor =
           loopInto t:
             buf.takeTree t
         buf.addParPair(ClosureP)
-    result = c.keepAlive(buf)
+    result = cursorAt(buf, 0)
 
   assert result.hasMore, "ParRi for expression: " & toString(n, false)
 
@@ -790,4 +808,4 @@ proc registerLocalPtrOf*(c: var TypeCache; name: SymId; kind: SymKind; elemType:
   buf.addParLe(PtrT, elemType.info)
   buf.addSubtree elemType
   buf.addParRi()
-  c.registerLocal(name, kind, c.keepAlive(buf))
+  c.registerLocal(name, kind, cursorAt(buf, 0))

@@ -118,9 +118,26 @@ else:
   from std / os import sleep
   proc vfsSleepMs*(ms: uint32) = sleep(int(ms))
 
+proc isTransientMoveError(code: int32): bool =
+  ## Windows refuses `MoveFileEx(REPLACE_EXISTING)` while either file is open
+  ## without `FILE_SHARE_DELETE`: 5 (access denied, e.g. a running
+  ## executable), 32 (sharing violation, e.g. a scanner holding the fresh
+  ## temp), 33 (lock violation). All three can clear on their own. POSIX
+  ## `rename` has no transient failure here (the temp is a sibling, so no
+  ## `EXDEV` either), so nothing retries there.
+  when defined(windows):
+    # An array, not a set: a `set[int32]` is rejected when this file is
+    # recompiled for a Windows target.
+    result = code in [5'i32, 32, 33]
+  else:
+    result = false
+
 when defined(nimony):
   import std / [os, dirs, paths]
   import std / private / oscommons
+  when defined(windows):
+    import std / windows / winlean
+    import std / widestrs
   # Nimony's stdlib procs are `.raises`. Wrap them so vfs.nim stays
   # non-raising (the rest of the compiler is wired that way).
   proc unixModTime(p: string): int64 =
@@ -133,7 +150,37 @@ when defined(nimony):
   proc rmPath(p: string) =
     try: removeFile(path(p)) except: discard
   proc moveIntoImpl(src, dst: string): bool =
-    try: tryMoveFSObject(src, dst, false) except: false
+    # Retry while the failure may clear on its own (see
+    # `isTransientMoveError`); POSIX `rename` cannot fail transiently here.
+    # Windows moves directly instead of via `tryMoveFSObject`: its
+    # `ErrorCode` mapping has no entry for 32, so the exact code is read
+    # from `getLastError` instead.
+    result = false
+    var delayMs = 10'u32
+    for attempt in 1 .. 13:
+      var code = 0'i32
+      when defined(windows):
+        var source = src
+        var dest = dst
+        let s = newWideCString(source)
+        let d = newWideCString(dest)
+        if (int32 moveFileExW(s.toWideCString, d.toWideCString,
+                              MOVEFILE_COPY_ALLOWED or
+                              MOVEFILE_REPLACE_EXISTING)) != 0'i32:
+          result = true
+        else:
+          code = int32(getLastError())
+      else:
+        try:
+          result = tryMoveFSObject(src, dst, false)
+        except:
+          result = false
+      if result:
+        break
+      if attempt == 13 or not isTransientMoveError(code):
+        break
+      vfsSleepMs(delayMs)
+      delayMs = min(delayMs * 2, 200'u32)
   proc removeTreeImpl(d: string) =
     try:
       for it in walkDir(path(d)):
@@ -174,7 +221,22 @@ else:
     toUnix(t) * nanosPerSec + int64(t.nanosecond)
   proc rmPath(path: string) = removeFile(path)
   proc moveIntoImpl(src, dst: string): bool =
-    try: moveFile(src, dst); true except CatchableError: false
+    # Retry while the failure may clear on its own (see
+    # `isTransientMoveError`); POSIX `rename` cannot fail transiently here.
+    result = false
+    var delayMs = 10'u32
+    for attempt in 1 .. 13:
+      try:
+        moveFile(src, dst)
+        result = true
+        break
+      except OSError as e:
+        if attempt == 13 or not isTransientMoveError(e.errorCode):
+          break
+      except CatchableError:
+        break
+      vfsSleepMs(delayMs)
+      delayMs = min(delayMs * 2, 200'u32)
   proc removeTreeImpl(d: string) =
     try: removeDir(d) except CatchableError: discard
   proc readBytes(p: string): string = readFile(p)
@@ -191,12 +253,41 @@ else:
       try: removeFile(tmp) except CatchableError: discard   # no `.tmp.NNN` litter
       raise
   proc fileMaybeExists(p: string): bool = fileExists(p)
-  proc openMmapImpl(p: string): MemFile = memfiles.open(p)
+  when defined(windows):
+    import std / [winlean, widestrs]
+    proc openMmapImpl(p: string): MemFile =
+      # `memfiles.open` shares a read-only file for reading only, so it fails
+      # with a sharing violation while another process moves a file into its
+      # place (how every artifact is published, see `vfsMoveInto`). Same
+      # mapping, with the sharing a reader of a replaceable file needs.
+      let h = createFileW(newWideCString(p), GENERIC_READ,
+                          FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE,
+                          nil, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_READONLY or FILE_FLAG_RANDOM_ACCESS, 0)
+      if h == INVALID_HANDLE_VALUE: raiseOSError(osLastError(), p)
+      var hi: DWORD = 0
+      let lo = getFileSize(h, addr hi)
+      let m = createFileMappingW(h, nil, PAGE_READONLY, 0, 0, nil)
+      if m == 0:
+        let e = osLastError()
+        discard closeHandle(h)
+        raiseOSError(e, p)
+      let mem = mapViewOfFileEx(m, FILE_MAP_READ, 0, 0, 0, nil)
+      if mem == nil:
+        let e = osLastError()
+        discard closeHandle(m)
+        discard closeHandle(h)
+        raiseOSError(e, p)
+      discard closeHandle(h)  # the mapping keeps the file open
+      result = MemFile(mem: mem, size: int((int64(hi) shl 32) or int64(uint32(lo))),
+                       fHandle: INVALID_HANDLE_VALUE, mapHandle: m, wasOpened: true)
+  else:
+    proc openMmapImpl(p: string): MemFile = memfiles.open(p)
 
 proc vfsMoveInto*(src, dst: string): bool =
   ## Move `src` onto `dst` as a single filesystem operation, replacing whatever
   ## was there. The point is that `dst` is never opened for writing: a reader
-  ## that mmap'd it, or a process currently EXECUTING it, keeps the old inode
+  ## that mmap'd it, or a process currently executing it, keeps the old inode
   ## and is undisturbed, while everyone who opens the path afterwards sees the
   ## complete new file. There is no window in which `dst` is half-written.
   ##
@@ -204,6 +295,10 @@ proc vfsMoveInto*(src, dst: string): bool =
   ## at once. Writing one in place is not: a concurrent `execve` of a partially
   ## written executable fails with ETXTBSY ("Text file busy"), and so does
   ## writing one that somebody else is executing.
+  ##
+  ## A Windows sharing violation clears on its own (the fresh temp being
+  ## scanned, say), so a transient failure is retried here with backoff.
+  ## Whether an already-published `dst` may stand in for ours is the caller's policy.
   moveIntoImpl(src, dst)
 
 proc vfsTryLock*(lock: string): bool =
@@ -245,7 +340,7 @@ type
     cookie*: pointer
     cleanup: proc (b: var VfsBlob) {.nimcall.}
 
-proc initBlob*(data: pointer; size: int;
+func initBlob*(data: pointer; size: int;
                cookie: pointer = nil;
                cleanup: proc (b: var VfsBlob) {.nimcall.} = nil): VfsBlob =
   ## Constructor for non-MemFile backends.
@@ -269,7 +364,7 @@ proc closeBlob*(b: var VfsBlob) =
 proc closeMemFileBlob(b: var VfsBlob) {.nimcall.} =
   try: memfiles.close(b.mf) except: discard
 
-proc fromMemFile*(mf: sink MemFile): VfsBlob =
+func fromMemFile*(mf: sink MemFile): VfsBlob =
   ## Wrap an already-opened MemFile in a blob whose cleanup closes it.
   result = VfsBlob(data: mf.mem, size: mf.size, mf: mf,
                    cookie: nil, cleanup: closeMemFileBlob)
@@ -346,3 +441,10 @@ else:
   proc vfsMtime*(path: string): int64 {.inline.} = mtimeRelay(path)
   proc vfsNow*(): int64 {.inline.} = nowRelay()
   proc vfsRemove*(path: string) {.inline.} = removeRelay(path)
+
+proc vfsWriteIfChanged*(path, content: string) =
+  ## Leaves `path` and its mtime alone when it already holds `content`, so a
+  ## consumer of it does not run again for nothing. nifmake notices a node
+  ## that rewrote none of its outputs and re-stamps them itself.
+  if not (vfsExists(path) and vfsRead(path) == content):
+    vfsWrite(path, content)
