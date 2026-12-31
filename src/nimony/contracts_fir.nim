@@ -7028,25 +7028,32 @@ proc refPeers(c: var FirContext; name: SymId): seq[SymId] =
       if b.refOrigin and b.borrower != name and toUniqueId(b.loc) == toUniqueId(origin.loc):
         if b.borrower notin result: result.add b.borrower
 
-proc immutableRefRoot(c: var FirContext; name: SymId): SymId =
-  ## Two lets copied from a var need not name the same object. Only
-  ## collapse a chain whose intermediate bindings cannot be changed.
+proc stableRefRoot(c: var FirContext; name: SymId): SymId =
+  ## Two snapshots of a var may point at different objects. Follow
+  ## copies only while each binding still denotes its initial value.
   result = name
+  var current = name
   for depth in 0 ..< 64:
-    let local = getLocalInfo(c.typeCache, result)
-    if local.kind != LetY or cursorIsNil(local.val) or not local.val.isSymbol: break
-    let source = local.val.symId
-    if getLocalInfo(c.typeCache, source).kind != LetY: break
-    result = source
+    let local = getLocalInfo(c.typeCache, current)
+    if local.kind notin {LetY, VarY} or local.crossedProc > 0: break
+    if local.kind == VarY:
+      if c.loopDepth > 0 or current in c.p.aliased: break
+      for i in 0 ..< c.p.writes.len:
+        let w = c.p.writes[i]
+        if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == current:
+          return result
+    result = current
+    if cursorIsNil(local.val) or not local.val.isSymbol: break
+    current = local.val.symId
 
 proc endStoredField(c: var FirContext; holder: SymId; slots: openArray[BorrowSlot]) =
   c.p.flow.borrows.endBorrowsOf(holder, slots)
   if slots.len == 0: return
   let local = getLocalInfo(c.typeCache, holder)
-  if local.kind != LetY or not isViewRef(local.typ): return
-  let root = immutableRefRoot(c, holder)
+  if local.kind notin {LetY, VarY} or not isViewRef(local.typ): return
+  let root = stableRefRoot(c, holder)
   for peer in refPeers(c, holder):
-    if immutableRefRoot(c, peer) == root:
+    if stableRefRoot(c, peer) == root:
       c.p.flow.borrows.endBorrowsOf(peer, slots)
 
 proc includeStoredBorrow(c: var FirContext; b: BorrowInfo) =
@@ -8854,7 +8861,8 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   let localType = n
   skip n # type
   let initStart = n
-  c.typeCache.registerLocal(name, kind, localType, if kind == LetY: initStart else: default(Cursor))
+  let keepInit = kind == LetY or (kind == VarY and initStart.isSymbol and isViewRef(localType))
+  c.typeCache.registerLocal(name, kind, localType, if keepInit: initStart else: default(Cursor))
   for frame in c.p.tries.mitems: frame.locals.incl name
   if destroyIsBarrier(c, kind, localType): c.p.destroysAtExit = true
   if not n.isDotToken or skipInitCheck:
