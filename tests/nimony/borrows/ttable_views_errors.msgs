@@ -1,0 +1,8 @@
+tests/nimony/borrows/ttable_views_errors.nim(10, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/ttable_views_errors.nim(18, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/ttable_views_errors.nim(26, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/ttable_views_errors.nim(33, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/ttable_views_errors.nim(39, 14) Error: borrow of 'a' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/ttable_views_errors.nim(44, 12) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/ttable_views_errors.nim(60, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/ttable_views_errors.nim(68, 3) Error: 't' is borrowed and cannot be mutated [pass --verbose for the Final IR]

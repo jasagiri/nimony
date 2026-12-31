@@ -118,6 +118,11 @@ type
       ## The proposition is about the scope being analysed (no callee's
       ## parameter in it), so the facts here describe its locations.
 
+  SliceAccess = object
+    ## A proven outer bound for a system slice. NoSymId means unknown.
+    owner: SymId
+    first, last: int64
+
   CallContext = object
     ## What the calls of one statement established about the locations they
     ## wrote. The lowering puts an `(unknown x)` after that statement for every
@@ -133,6 +138,7 @@ type
     views: seq[SymId]
       ## `var openArray` arguments: their elements are unknown now, never their
       ## length (`isElementView`).
+    slice: SliceAccess
     borrower: SymId
       ## What the statement stored the call's result in. A view of a `var`
       ## argument, `let v = toMutOpenArray(s)`, is made after the call wrote `s`:
@@ -762,9 +768,48 @@ proc readsInlineTemp(c: var FirContext; n: Cursor): bool =
     if r.isSymbol and r.symId in c.p.inlineVars: return true
     r = locInner(c, r, false)
 
+proc sliceAccess(c: var FirContext; args: Cursor): SliceAccess =
+  ## Only direct views on one named storage object use the same index space.
+  ## In particular, indices on a second slice are relative to that slice.
+  result = SliceAccess()
+  if not args.hasMore: return
+  let base = if args.exprKind == HaddrX: args.childCursor else: args
+  if not base.isSymbol or base.symId in c.p.inlineVars: return
+  var lo = args
+  skip lo
+  if not lo.hasMore: return
+  var hi = lo
+  skip hi
+  if not hi.hasMore: return
+  var stop = hi
+  skip stop
+  if stop.hasMore: return
+  let typ = skipModifier(getType(c.typeCache, base))
+  if not isSeqContainer(typ) and typ.typeKind != ArrayT: return
+  # An unknown outer endpoint need not prevent proving disjointness at
+  # the other end. Never reuse a mutable bound from a previous statement.
+  result = SliceAccess(owner: base.symId, first: low(int64), last: high(int64))
+  if lo.isIntLit: result.first = lo.intVal
+  if hi.isIntLit: result.last = hi.intVal
+
+proc disjointSlice(c: var FirContext; access: SliceAccess; write, held: Cursor): bool =
+  ## Standard slices take inclusive bounds. Compare without adding one to a
+  ## possibly maximal index. Unknown ranges keep the full storage borrow.
+  if access.owner == NoSymId or not write.isSymbol or write.symId != access.owner or
+      held.exprKind notin CallKinds: return false
+  var args = held.childCursor
+  if not args.isSymbol or pool.symIsLocal(args.symId): return false
+  let res = tryLoadSym(args.symId)
+  if res.status != LacksNothing or
+      systemInstanceName(res.decl) notin ["toMutOpenArray", "toOpenArray"]: return false
+  skip args
+  let old = sliceAccess(c, args)
+  result = old.owner == access.owner and
+    (old.last < access.first or access.last < old.first)
+
 proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
                          action = "mutated"; lentTemps: openArray[SymId] = [];
-                         held = true; justBorrowed = NoSymId) =
+                         held = true; justBorrowed = NoSymId; slice = SliceAccess()) =
   ## `held`: also the borrows `flow.borrows` holds; a read that may move `mut`
   ## (`held = false`) conflicts only with the `lentTemps`. `justBorrowed`: a
   ## borrower that got its view after `mut` was written.
@@ -772,7 +817,7 @@ proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
   if held:
     for b in c.p.flow.borrows.held:
       if (justBorrowed == NoSymId or b.borrower != justBorrowed) and
-          overlaps(c, mut, true, b.loc, true):
+          overlaps(c, mut, true, b.loc, true) and not disjointSlice(c, slice, mut, b.loc):
         conflict = true
         break
   if not readsInlineTemp(c, mut):
@@ -1208,6 +1253,23 @@ proc borrowedName(c: var FirContext; root: SymId): string =
   if root in c.p.inlineVars: "a temporary"
   else: "'" & asNimCode(root) & "'"
 
+proc tableViewOp(decl: Cursor): string =
+  ## Recognize std/tables specializations by their original symbol, never
+  ## by an overload's spelling. Restrict strong updates to plain keys:
+  ## a user-supplied equality operator could group distinct literals.
+  if cursorIsNil(decl) or not isRoutine(decl.symKind): return ""
+  let origin = asRoutine(decl, SkipInclBody).typevars
+  if origin.typeKind != AtT: return ""
+  var key = origin.childCursor
+  if not key.isSymbol or pool.symModule(key.symId) != "tabcr240b1": return ""
+  let op = pool.symBasename(key.symId)
+  if op notin ["[]=", "del", "clear", "rawPut", "mgetOrPut"]: return ""
+  skip key
+  if not key.hasMore or (key.typeKind != IntT and not isStringType(key)): return ""
+  skip key
+  if key.hasMore and isArrayView(key): return op
+  result = ""
+
 proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
                             carried: openArray[BorrowInfo]; target = NoSymId;
                             rawStore = false) =
@@ -1248,6 +1310,13 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
     if target != NoSymId and target != c.p.resultSym and
         isParamLike(localInfoOf(c, root).kind):
       if liftedTransfer(c): continue # `dest = =dup(src)`
+      # The caller tracks these exact Table operations. A replacement
+      # writes its sink value to an existing entry, and del moves the
+      # final entry within the very same table.
+      let op = tableViewOp(c.p.currentProcStart)
+      if op == "del" and target == root: continue
+      if op == "[]=" and localInfoOf(c, root).typ.typeKind == SinkT and
+          localInfoOf(c, target).typ.typeKind == MutT: continue
       if b.loc.exprKind notin CallKinds:
         if target == root: continue
         if isParamLike(localInfoOf(c, target).kind):
@@ -5099,6 +5168,52 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor) =
         buildErr c, w.info, "'" & asNimCode(locRootSym(c, w)) &
           "' is borrowed and cannot be mutated"
 
+proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
+  ## system.swap exchanges bits without hooks. System seq, array and view
+  ## indices designate disjoint elements or exactly the same element (a
+  ## no-op), including Table.del swapping the last element with itself.
+  if not isSystemSwap(decl): return false
+  var n = args
+  for i in 0 .. 1:
+    if not n.hasMore or not n.isSymbol or n.symId notin c.p.inlineVars: return false
+    let init = c.p.inlineVars.getOrQuit(n.symId)
+    if init.exprKind notin CallKinds: return false
+    var source = init.childCursor
+    if not systemInstance(getType(c.typeCache, source), "[]"): return false
+    skip source
+    if not source.hasMore: return false
+    let storage = skipModifier(getType(c.typeCache, source))
+    if storage.typeKind != ArrayT and not isSeqContainer(storage) and
+        not isMutOpenArray(storage): return false
+    skip n
+  result = true
+
+proc indexedArg(c: var FirContext; value: Cursor; owner: var SymId; index: var int64): bool =
+  ## Hoisted results of the system indexer still designate their element.
+  ## Only compare indices relative to the very same descriptor.
+  var call = value
+  if call.exprKind == HderefX: call = call.childCursor
+  if call.isSymbol and call.symId in c.p.inlineVars:
+    call = c.p.inlineVars.getOrQuit(call.symId)
+  if call.exprKind notin CallKinds: return false
+  var n = call.childCursor
+  if not systemInstance(getType(c.typeCache, n), "[]"): return false
+  skip n
+  if not n.hasMore: return false
+  let storage = if n.exprKind == HderefX: n.childCursor else: n
+  if not storage.isSymbol: return false
+  owner = storage.symId
+  skip n
+  if not n.hasMore or not n.isIntLit: return false
+  index = n.intVal
+  result = true
+
+proc argumentsOverlap(c: var FirContext; a, b: Cursor; follow: bool): bool =
+  if not overlaps(c, a, true, b, follow): return false
+  var x, y = NoSymId
+  var i, j = 0'i64
+  result = not (indexedArg(c, a, x, i) and indexedArg(c, b, y, j) and x == y and i != j)
+
 proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
                         captured: openArray[Cursor]; info: NifLineInfo) =
   ## `modes[i]` is how argument `i` is passed. A forwarded `var` parameter is
@@ -5150,13 +5265,13 @@ proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
   # Check aliasing: a mutable argument must not overlap with any other argument:
   for i in 0 ..< muts.len:
     for arg in imms:
-      if overlaps(c, muts[i], true, arg.loc, arg.follow):
+      if argumentsOverlap(c, muts[i], arg.loc, arg.follow):
         buildErr c, muts[i].info, "mutable argument aliases with immutable parameter"
         break
   # Mutable argument must not overlap with any other mutable argument:
   for i in 0 ..< muts.len:
     for j in 0 ..< muts.len:
-      if i != j and overlaps(c, muts[i], true, muts[j], true):
+      if i != j and argumentsOverlap(c, muts[i], muts[j], true):
         buildErr c, muts[i].info, "mutable argument aliases with mutable parameter"
         break
 
@@ -5329,6 +5444,8 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
                           carried: openArray[BorrowInfo])
 proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[BorrowSlot];
                        carried: openArray[BorrowInfo]): bool
+
+proc updateTableBorrows(c: var FirContext; op: string; args: Cursor)
 
 proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
   for old in dest:
@@ -5833,6 +5950,10 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var paramMap = initTable[SymId, Cursor]()
   # Collect argument paths for aliasing check
   let args = n
+  # The compiler emits an unknown write for this var argument even though
+  # the standard constructor only creates a descriptor over its interval.
+  let slice = if systemInstance(tt, "toMutOpenArray"): sliceAccess(c, args)
+              else: SliceAccess()
   var needsBorrowCheck = false
   var written: seq[Cursor] = @[]
   var modes: seq[ArgMode] = @[]
@@ -5906,14 +6027,12 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       if not isMut and not isElementView(c, param.typ):
         let tracked = borrowMode(c, n).isTracked
         if tracked:
-          checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
-        # ... and against the other arguments of this call. Only a forwarded
-        # parameter: an inline temp holding a `var T` call result (`s[i]`)
-        # was never judged as a location for a local either.
-        if n.kind == Symbol and
-            isParamLike(getLocalInfo(c.typeCache, n.symId).kind) and tracked:
-          needsBorrowCheck = true
-          modes[modes.len-1] = amForwardedMut
+          checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower, slice = slice)
+      # The ABI passes a var result or mutable view without a fresh haddr.
+      # Compare the location behind it with the other actual arguments.
+      if not isMut and borrowMode(c, n).isTracked and not indexedSwap(c, tt, args):
+        needsBorrowCheck = true
+        modes[modes.len-1] = amForwardedMut
       if firstArg and isLinear:
         # A `system.linear` mutator (such as `seq`/`openArray` `[]=`) writes
         # only element storage: container `len` and enclosing sibling fields
@@ -6028,13 +6147,14 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   # Creating the standard mutable view takes an address but does not
   # move a descriptor to another element of the array.
   let sharedElements = mutatedArgs.len == 1 and systemInstance(tt, "toMutOpenArray")
+  let tableOp = tableViewOp(tt)
   for w in written:
     if trackCalls and c.p.branchDepth == 0 and c.p.tr.live and w.isSymbol and
         w.symId in c.p.initialSeqLengths and mutatedArgs.len == 1 and written.len == 1 and
         systemInstanceName(knownDecl) in ["delete", "del", "pop"]:
       c.p.seqRemovals.incl c.p.writes.len
     c.p.writes.add (w, DirectWrite)
-    if not exchanged and not sharedElements and borrowMode(c, w).isTracked:
+    if not exchanged and not sharedElements and tableOp.len == 0 and borrowMode(c, w).isTracked:
       forgetBorrowFields(c, w)
     # The callee can have made the objects it leads to now.
     if sharesViews(getType(c.typeCache, w)):
@@ -6053,6 +6173,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
         else: forgetSharedBorrows(c, arg)
   if canExchange:
     exchangeViewBorrows(c, mutatedArgs[0], mutatedArgs[1], exchanged)
+  if tableOp.len > 0: updateTableBorrows(c, tableOp, args)
   # A sink can transfer a view into a mutable element, as in v[i] = x.
   # Track the transfer in the caller, where both lifetimes are known.
   if viewSinks.len > 0:
@@ -6125,6 +6246,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     else:
       invalidateFactsAbout(c.facts, getVarId(c, root))
       invalidateDerivedFrom(c, root)
+  call.slice = slice
   call.mutated = mutatedRoots
   if mutatesUnknown:
     invalidateAllDerived(c)
@@ -7307,6 +7429,46 @@ proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[Bo
     # even if only a descriptor or iterator binder names it here.
     c.p.writes.add (arg, ElementStore)
 
+proc updateTableBorrows(c: var FirContext; op: string; args: Cursor) =
+  ## Slots here denote logical keys, not the hash table's physical indices.
+  ## A dynamic key can add an origin, but never retire one. Keep a wildcard
+  ## on an opaque container or when a call can have copied the entry.
+  let t = if args.exprKind == HaddrX: args.childCursor else: args
+  let direct = t.isSymbol and t.symId notin c.p.inlineVars and
+    not outlivesProc(c, t.symId) and localInfoOf(c, t.symId).kind == VarY
+  var key = args
+  skip key
+  if op == "clear":
+    if direct: endStoredField(c, t.symId, [])
+    return
+  if not key.hasMore: return
+  var slot = BorrowSlot(index: -1)
+  if key.isIntLit and key.intVal >= 0: slot.index = key.intVal
+  elif key.isStringLit: slot.index = int64(key.strId)
+  var carried: seq[BorrowInfo] = @[]
+  if op != "del":
+    var value = key
+    skip value
+    if not value.hasMore: return
+    carried = borrowsCarriedBy(c, value)
+    let owner = escapingStoreRoot(c, t)
+    if owner != NoSymId:
+      checkBorrowOutlivesProc(c, value, carried, owner)
+      if owner == c.p.resultSym: checkResultBorrow(c, value, carried)
+    if not direct:
+      storeThroughVarResult(c, t, carried)
+      return
+  if not direct: return
+  if op in ["del", "[]="] and slot.index >= 0:
+    endStoredField(c, t.symId, [slot])
+  for b in carried:
+    if borrowMode(c, b.loc).isTracked:
+      var extra = b
+      extra.borrower = t.symId
+      extra.slots = @[slot]
+      c.p.flow.borrows.incl extra
+  if carried.len != 0: c.p.writes.add (t, ElementStore)
+
 proc storeThroughElements(c: var FirContext; view, value: Cursor;
                           carried: openArray[BorrowInfo]) =
   ## A write to v[i].data changes the elements, not the descriptor v.
@@ -8402,7 +8564,10 @@ proc borrowIteration(c: var FirContext; name: SymId; argument: Cursor;
   let arg = if argument.exprKind == HaddrX: argument.childCursor else: argument
   let typ = skipModifier(getType(c.typeCache, arg))
   let view = carriesViews(typ)
-  if (loopOnly and not view) or borrowMode(c, argument) == HasAddr: return
+  # String iterators can yield characters by value but keep reading the
+  # same string storage on their subsequent iterations.
+  if (loopOnly and not view and not isStringType(typ)) or
+      borrowMode(c, argument) == HasAddr: return
   var sources = @[BorrowInfo(loc: argument)]
   if view:
     borrowsCarriedBy(c, arg, sources)
@@ -9422,7 +9587,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     # Check borrow conflicts: passing a borrowed path to a var param is a mutation.
     n.into:
       if borrowMode(c, n).isTracked:
-        checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
+        checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower, slice = call.slice)
       # The location's contents are now unknown: every fact we knew about it is
       # stale. Dropping them is what makes e.g. `move(a)` correctly forget the
       # `a != nil` proof — `a` was passed by `haddr` and reset to a moved-from

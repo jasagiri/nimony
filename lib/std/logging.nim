@@ -305,7 +305,9 @@ proc newFileLogger*(filename = defaultFilename(); mode: FileMode = fmAppend;
 
 proc countLogLines(logger: RollingFileLogger): int =
   result = 0
-  for line in lines(logger.baseName):
+  # Keep the filename stable across the iterator, independent of logger aliases.
+  let filename = logger.baseName
+  for line in lines(filename):
     inc result
 
 proc countFiles(filename: string): int =
