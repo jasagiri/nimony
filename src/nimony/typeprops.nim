@@ -483,6 +483,11 @@ proc carriesViews*(n: Cursor): bool =
   ## The seq itself still owns its allocation.
   result = isViewType(n) or isSeqOfViews(n)
 
+proc isViewRef*(n: Cursor): bool =
+  ## Copying a ref to a holder keeps its descriptors alive, but does
+  ## not extend the lifetime of the storage those descriptors point to.
+  result = n.typeKind == RefT and carriesViews(n.childCursor)
+
 proc borrowsByValue*(typ: Cursor): bool =
   ## Copying a descriptor does not copy the referenced storage.
   typ.typeKind == VarargsT or carriesViews(skipModifier(typ))

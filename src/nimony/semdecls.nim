@@ -2399,10 +2399,10 @@ proc markHasView(c: var SemContext; dest: var TokenBuf; declStart, typeStart: in
   ## does not become a `.view` itself: a `var` of it is an ordinary pointer
   ## (see `varIsTheView`), so its other fields stay writable. A generic
   ## instance is decided here too, as whether `Option[T]` holds a view depends
-  ## on `T`. The inner object of a `ref object` lives on the heap and is not
-  ## checked.
+  ## on `T`. Mark the inner object too: copying a ref keeps the holder
+  ## alive, but not the data behind a view stored inside it.
   let body = readonlyCursorAt(dest, typeStart)
-  if body.typeKind notin {ObjectT, DistinctT} or c.refObjOwners.hasKey(sym):
+  if body.typeKind notin {ObjectT, DistinctT}:
     return
   var pragmasPos = declStart + tokenWidth(readonlyCursorAt(dest, declStart))
   for i in 0 ..< 3: # name, export marker, generic params

@@ -476,7 +476,7 @@ proc canCarryBorrow(c: var FirContext; n: Cursor; includeSequences = true): bool
   let t = getType(c.typeCache, n)
   let value = skipModifier(t)
   result = t.typeKind in {MutT, LentT, OutT} or isViewType(value) or
-    (includeSequences and isSeqOfViews(value))
+    (includeSequences and (isSeqOfViews(value) or isViewRef(value)))
 
 proc isFreshCall(c: var FirContext; n: Cursor): bool =
   ## A call whose result is a new value owned by the caller: not `var`/`lent`,
@@ -1018,7 +1018,7 @@ iterator constructorItems(value: Cursor): tuple[val: Cursor, slot: BorrowSlot] {
     var slot = BorrowSlot(index: index)
     if v.substructureKind == KvU:
       v = v.childCursor
-      if value.exprKind == OconstrX: slot = BorrowSlot(field: v.symId)
+      if value.exprKind in {OconstrX, NewobjX}: slot = BorrowSlot(field: v.symId)
       skip v # the field
     yield (v, slot)
     inc index
@@ -1145,7 +1145,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       for i in first ..< dest.len:
         if toUniqueId(dest[i].loc) == toUniqueId(base):
           dest[i].loc = value
-    of OconstrX, TupconstrX, AconstrX:
+    of OconstrX, NewobjX, TupconstrX, AconstrX:
       for v, slot in constructorItems(value):
         if canCarryBorrow(c, v):
           let start = dest.len
