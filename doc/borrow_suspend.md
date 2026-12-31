@@ -67,3 +67,25 @@ a failed submission. The local flag and continuation slot here implement
 none of those cross-thread guarantees. Borrowing a caller buffer directly
 would require a scoped API that proves every exit, including cancellation
 and failure, joins the work before the buffer can go away.
+
+## A scoped read on an OS thread
+
+`std/borrowtasks.runBorrowed(source, read, cancel)` holds the caller in
+scope while one OS thread reads a view of integer elements. Both callbacks
+use the noncapturing Nim calling convention and are side-effect free.
+Only the caller's cancellation check can raise. The read returns an integer.
+
+The private job contains the descriptor and is kept in the caller's frame.
+An atomic compare-and-exchange changes pending to reading on the worker
+or to cancelled on the caller. Only the first transition succeeds. If
+reading has started, cancellation no longer interrupts it. Failed thread
+creation propagates the error before a join is owed. Once created, the
+worker joins on every path, including when the cancellation check raises.
+The parent reads the result after joining. The raw pointer passed to
+`RawThread.create` stays internal to this scope.
+
+This is a fork/join API. It does not permit a detached task to keep a
+caller-owned view. The separate single-thread `delay` example above still
+uses cooperative cancellation. See `tborrow_threads` for a read, a race
+with cancellation and an exceptional return, and
+`tborrow_threads_errors` for a rejected capturing callback.

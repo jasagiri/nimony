@@ -26,6 +26,7 @@ import std/base64
 import std/bitops
 import std/borrowed
 import std/borrowregions
+import std/borrowtasks
 import std/borrowsources
 import std/broadcast
 import std/channels
