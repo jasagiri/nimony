@@ -94,6 +94,7 @@ type
     first*, size*: int        ## within the proc
     room*: int                ## bytes before `first` where it is entered from outside
     state*: string            ## digest of all code before the loop, and the frame
+    views*, moved*: seq[int]  ## what it does with views, see `liveviews`
   LiveProc* = object
     vaddr*: uint64
     size*: int
@@ -154,6 +155,8 @@ type
     ranges*: OrderedTable[string, seq[string]]
                               ## a global or a type -> what its type says about the values
                               ## and asm-NIF does not know: see `compareMarks`
+    viewTypes*: OrderedTable[string, bool]
+                              ## not in the record: `openArray` and what has one in it
     fields*: OrderedTable[string, LiveFields]
                               ## not in the record: a type -> what is in it; "" has the
                               ## variables
@@ -239,6 +242,12 @@ proc takeTexts*(n: var Cursor): seq[string] =
   ## All there are from here on.
   result = @[]
   while n.hasMore: result.add takeText(n)
+
+proc takeInts(n: var Cursor; tag: string): seq[int] =
+  ## What `addInts` wrote.
+  result = @[]
+  if not n.hasMore or not isNode(n, tag): malformed()
+  n.loopInto: result.add takeInt(n)
 
 proc addType(b: var TokenBuf; t: Type) =
   ## `t` structurally, stopping at NAMED pointees: those are compared
@@ -903,7 +912,7 @@ proc writeNif*(b: var TokenBuf; path: string) {.canRaise.} =
   # closed. The runner would trust the file, and end together with the program.
   if getFileSize(path) != int64(text.len): quit "nifasm: cannot write all of " & path
 
-const LiveVersion = 8
+const LiveVersion = 9
 
 proc addTree(b: var TokenBuf; typ: Cursor) =
   if cursorIsNil(typ): b.addDotToken
@@ -943,6 +952,8 @@ proc save*(s: LiveState; path: string) {.canRaise.} =
             b.addIntLit l.size
             b.addIntLit l.room
             b.addText l.state
+            b.addInts "views", l.views
+            b.addInts "moved", l.moved
     for k in s.casts.keys:
       entry "cast", k: discard
     for k, v in s.classes:
@@ -1023,6 +1034,8 @@ proc load*(path: string): LiveState =
         l.size = takeInt(f)
         l.room = takeInt(f)
         l.state = takeText(f)
+        l.views = takeInts(f, "views")
+        l.moved = takeInts(f, "moved")
         p.loops.add l
         skip c
       result.procs[name] = p
