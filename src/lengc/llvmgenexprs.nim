@@ -603,7 +603,8 @@ proc genCallWithType(c: var LLVMCode; n: var Cursor; retType: LLType;
       let decl = c.m.getDeclOrNil(calleeSym)
       if decl != nil and decl.kind == ProcY:
         let bare = mangleSym(c, calleeSym)
-        let ftype = genFuncTypeLLVM(c, decl.pos)
+        let pos = decl.pos # `decl` points into `c`
+        let ftype = genFuncTypeLLVM(c, pos)
         callee = llGlobalRef(bare, ftype)
         inc n
       else:
