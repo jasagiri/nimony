@@ -52,7 +52,7 @@ proc render(src: string): string =
       result.add "/"
       result.add sp
 
-var failures = 0
+var failures {.threadvar.}: int
 
 proc check(name, src, expected: string) =
   let got = render(src)

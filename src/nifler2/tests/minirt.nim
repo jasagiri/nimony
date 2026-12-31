@@ -53,7 +53,7 @@ type
     buf*: seq[BufTok]
     errors*: seq[string]
 
-proc tok*(p: Parser): Token = p.toks[p.pos]
+func tok*(p: Parser): Token = p.toks[p.pos]
 
 # --------------------------------------------------------------- lexing
 
@@ -126,31 +126,31 @@ proc openParser*(src: string): Parser =
 
 # --------------------------------------------------------------- primitives
 
-proc error*(p: var Parser; msg: string) =
+func error*(p: var Parser; msg: string) =
   let t = p.tok
   p.errors.add "(" & $t.line & "," & $t.col & ") " & msg &
                ", got '" & (if t.s.len > 0: t.s else: $t.kind) & "'"
 
-proc getTok*(p: var Parser) =
+func getTok*(p: var Parser) =
   if p.pos < p.toks.high: inc p.pos
 
-proc ruleError*(p: var Parser; rule: string; misplaced: bool) =
+func ruleError*(p: var Parser; rule: string; misplaced: bool) =
   error p, (if misplaced: "invalid indentation in " else: "expected ") & rule
 
-proc indentError*(p: var Parser) =
+func indentError*(p: var Parser) =
   error p, "invalid indentation"
 
-proc indClass*(p: Parser): IndClass =
+func indClass*(p: Parser): IndClass =
   let ind = p.tok.indent
   if ind < 0: icNoInd
   elif ind < p.currInd: icLt
   elif ind == p.currInd: icEq
   else: icGt
 
-proc afterOperator*(p: var Parser) =
+func afterOperator*(p: var Parser) =
   if indClass(p) == icLt: indentError p
 
-proc checkInd*(p: var Parser; allowed: set[IndClass]) =
+func checkInd*(p: var Parser; allowed: set[IndClass]) =
   if indClass(p) notin allowed:
     var shown = ""
     for c in low(IndClass) .. high(IndClass):
@@ -159,27 +159,27 @@ proc checkInd*(p: var Parser; allowed: set[IndClass]) =
         shown.add $c
     error p, "invalid indentation (" & $indClass(p) & " not in {" & shown & "})"
 
-proc pushInd*(p: var Parser) =
+func pushInd*(p: var Parser) =
   checkInd p, {icGt}
   p.indStack.add p.currInd
   p.currInd = p.tok.indent
 
-proc popInd*(p: var Parser) =
+func popInd*(p: var Parser) =
   p.currInd = p.indStack.pop()
 
-proc expect*(p: var Parser; k: TokKind) =
+func expect*(p: var Parser; k: TokKind) =
   if p.tok.kind == k: getTok p
   else: error p, "expected '" & $k & "'"
 
-proc mark*(p: Parser): Mark = Mark(pos: p.buf.len)
+func mark*(p: Parser): Mark = Mark(pos: p.buf.len)
 
 # ---- what the generated code needs for `binary(...)` and `&predicates`
 
-proc noSpaceBefore*(p: Parser): bool =
+func noSpaceBefore*(p: Parser): bool =
   ## `f(x)` is a call, `f (x)` a command -- the same rule Nim uses.
   not p.tok.spaceBefore
 
-proc getPrecedence*(p: Parser): int =
+func getPrecedence*(p: Parser): int =
   ## Precedence from the operator's spelling, as Nim does it. Anything that is
   ## not an operator scores below every `limit`, which is what stops the loop.
   if p.tok.kind != tkOpr: return -1000
@@ -192,46 +192,46 @@ proc getPrecedence*(p: Parser): int =
   of '=', '<', '>', '!': 5
   else: 4
 
-proc isRightAssoc*(p: Parser): bool =
+func isRightAssoc*(p: Parser): bool =
   p.tok.kind == tkOpr and p.tok.s[0] == '^'
 
-proc insertAt(buf: var seq[BufTok]; t: BufTok; pos: int) =
+func insertAt(buf: var seq[BufTok]; t: BufTok; pos: int) =
   buf.add t
   var i = buf.len - 1
   while i > pos:
     swap buf[i], buf[i-1]
     dec i
 
-proc insertLeafAt*(p: var Parser; m: Mark; text: string) =
+func insertLeafAt*(p: var Parser; m: Mark; text: string) =
   p.buf.insertAt(BufTok(kind: bLeaf, text: text), m.pos)
 
-proc insertOpLeafAt*(p: var Parser; m: Mark) =
+func insertOpLeafAt*(p: var Parser; m: Mark) =
   let text = p.tok.s
   insertLeafAt p, m, text
 
-proc emitLeaf*(p: var Parser) =
+func emitLeaf*(p: var Parser) =
   p.buf.add BufTok(kind: bLeaf, text: p.tok.s)
   getTok p
 
-proc openTag*(p: var Parser; tag: string) =
+func openTag*(p: var Parser; tag: string) =
   p.buf.add BufTok(kind: bOpen, text: tag)
 
-proc closeTag*(p: var Parser) =
+func closeTag*(p: var Parser) =
   p.buf.add BufTok(kind: bClose, text: "")
 
-proc wrap*(p: var Parser; m: Mark; tag: NiflerKind) =
+func wrap*(p: var Parser; m: Mark; tag: NiflerKind) =
   ## Insert the opening token at the mark and close at the end. The whole
   ## point of the design: the tag is decided after the fact.
   p.buf.insertAt(BufTok(kind: bOpen, text: $tag), m.pos)
   p.buf.add BufTok(kind: bClose, text: "")
 
-proc wrapAt*(p: var Parser; m: Mark; tag: NiflerKind; info: int) =
+func wrapAt*(p: var Parser; m: Mark; tag: NiflerKind; info: int) =
   ## Positions are not modelled here, so this is `wrap`.
   wrap p, m, tag
 
-proc info*(p: Parser): int {.inline.} = 0
+func info*(p: Parser): int {.inline.} = 0
 
-proc discardUnused*(m: Mark) = discard
+func discardUnused*(m: Mark) = discard
 
 proc render*(p: Parser): string =
   result = ""
