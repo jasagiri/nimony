@@ -3039,8 +3039,10 @@ The compiler does not check that an argument converted to the parameter's type,
 such as a `range[0..5]` passed as an `int`, keeps to its own range when it is
 written through the result.
 
-Overloads that build a view out of something with no owner do not carry it —
-borrowing from a raw pointer would be meaningless:
+A raw pointer does not own its pointee. The caller remains responsible for
+its lifetime. If the checker can follow a stored address or a copy, a view
+of the pointee still conflicts with writes through aliases. See
+[Borrow checking through pointer aliases](borrow_pointers.md).
 
   ```nim
   func toOpenArray*[T](x: ptr UncheckedArray[T]; first, last: int): openArray[T] =
@@ -3187,8 +3189,9 @@ that nothing mutates `x` while the loop runs:
     echo key
   ```
 
-`uncheckedBorrow(x)` is `addr(x)[]`: the explicit `addr` is what the borrow
-checker trusts.
+`uncheckedBorrow(x)` uses the immediate expression `addr(x)[]`. Storing
+`addr(x)` in a pointer variable and dereferencing it later keeps the alias
+visible to the borrow checker.
 
 
 ## `out` parameters
