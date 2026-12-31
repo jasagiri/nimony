@@ -1,0 +1,5 @@
+tests/nimony/borrows/tregion_split_errors.nim(7, 3) Error: 'root' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_split_errors.nim(13, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_split_errors.nim(23, 19) Error: mutable argument aliases with mutable parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_split_errors.nim(23, 31) Error: mutable argument aliases with mutable parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_split_errors.nim(30, 8) Error: 'parts' is borrowed and cannot be mutated [pass --verbose for the Final IR]
