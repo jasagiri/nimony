@@ -78,3 +78,19 @@ Run `bin/hastur --no-build test tests/nimony/borrows`. The four
 windows, rejected intervals, ordinary and indexed table paths, and six
 rejected mutations. The no-copy case forbids element duplication via both
 `=copy` and `=dup`.
+
+## Multiple sources in std/tables
+
+A local `Table[int, openArray[T]]` or `Table[string, openArray[T]]`
+can keep descriptors from different owners. Writes by `[]=` store each
+owner at the logical key. Replacing a known key or deleting it ends the
+previous entry's borrow, and `clear` ends all entries of the local table.
+The same source at another key or in a copy is still protected.
+
+The checker recognizes standard library generic specializations. Only a
+literal nonnegative integer or string can identify a key for removal.
+Other keys add a possible borrow. A write to a captured or caller-owned
+table needs the existing outliving checks. Opaque mutations and views
+from `getOrQuit` keep conservative dependencies. Physical hash slots and
+the positions swapped by `del` do not identify an entry across calls.
+See `ttable_views` and `ttable_views_errors`.

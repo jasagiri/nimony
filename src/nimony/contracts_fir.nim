@@ -1253,6 +1253,23 @@ proc borrowedName(c: var FirContext; root: SymId): string =
   if root in c.p.inlineVars: "a temporary"
   else: "'" & asNimCode(root) & "'"
 
+proc tableViewOp(decl: Cursor): string =
+  ## Recognize std/tables specializations by their original symbol, never
+  ## by an overload's spelling. Restrict strong updates to plain keys:
+  ## a user-supplied equality operator could group distinct literals.
+  if cursorIsNil(decl) or not isRoutine(decl.symKind): return ""
+  let origin = asRoutine(decl, SkipInclBody).typevars
+  if origin.typeKind != AtT: return ""
+  var key = origin.childCursor
+  if not key.isSymbol or pool.symModule(key.symId) != "tabcr240b1": return ""
+  let op = pool.symBasename(key.symId)
+  if op notin ["[]=", "del", "clear", "rawPut", "mgetOrPut"]: return ""
+  skip key
+  if not key.hasMore or (key.typeKind != IntT and not isStringType(key)): return ""
+  skip key
+  if key.hasMore and isArrayView(key): return op
+  result = ""
+
 proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
                             carried: openArray[BorrowInfo]; target = NoSymId;
                             rawStore = false) =
@@ -1293,6 +1310,13 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
     if target != NoSymId and target != c.p.resultSym and
         isParamLike(localInfoOf(c, root).kind):
       if liftedTransfer(c): continue # `dest = =dup(src)`
+      # The caller tracks these exact Table operations. A replacement
+      # writes its sink value to an existing entry, and del moves the
+      # final entry within the very same table.
+      let op = tableViewOp(c.p.currentProcStart)
+      if op == "del" and target == root: continue
+      if op == "[]=" and localInfoOf(c, root).typ.typeKind == SinkT and
+          localInfoOf(c, target).typ.typeKind == MutT: continue
       if b.loc.exprKind notin CallKinds:
         if target == root: continue
         if isParamLike(localInfoOf(c, target).kind):
@@ -5568,6 +5592,8 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
 proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[BorrowSlot];
                        carried: openArray[BorrowInfo]): bool
 
+proc updateTableBorrows(c: var FirContext; op: string; args: Cursor)
+
 proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
   for old in dest:
     if old.onCall == b.onCall and sameTrees(old.loc, b.loc) and old.slots == b.slots: return
@@ -6270,13 +6296,14 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   # Creating the standard mutable view takes an address but does not
   # move a descriptor to another element of the array.
   let sharedElements = mutatedArgs.len == 1 and systemInstance(tt, "toMutOpenArray")
+  let tableOp = tableViewOp(tt)
   for w in written:
     if trackCalls and c.p.branchDepth == 0 and c.p.tr.live and w.isSymbol and
         w.symId in c.p.initialSeqLengths and mutatedArgs.len == 1 and written.len == 1 and
         systemInstanceName(knownDecl) in ["delete", "del", "pop"]:
       c.p.seqRemovals.incl c.p.writes.len
     c.p.writes.add (w, DirectWrite)
-    if not exchanged and not sharedElements and borrowMode(c, w).isTracked:
+    if not exchanged and not sharedElements and tableOp.len == 0 and borrowMode(c, w).isTracked:
       forgetBorrowFields(c, w)
     # The callee can have made the objects it leads to now.
     if sharesViews(getType(c.typeCache, w)):
@@ -6295,6 +6322,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
         else: forgetSharedBorrows(c, arg)
   if canExchange:
     exchangeViewBorrows(c, mutatedArgs[0], mutatedArgs[1], exchanged)
+  if tableOp.len > 0: updateTableBorrows(c, tableOp, args)
   # A sink can transfer a view into a mutable element, as in v[i] = x.
   # Track the transfer in the caller, where both lifetimes are known.
   if viewSinks.len > 0:
@@ -7549,6 +7577,46 @@ proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[Bo
     # A finally must propagate the change to the underlying storage
     # even if only a descriptor or iterator binder names it here.
     c.p.writes.add (arg, ElementStore)
+
+proc updateTableBorrows(c: var FirContext; op: string; args: Cursor) =
+  ## Slots here denote logical keys, not the hash table's physical indices.
+  ## A dynamic key can add an origin, but never retire one. Keep a wildcard
+  ## on an opaque container or when a call can have copied the entry.
+  let t = if args.exprKind == HaddrX: args.childCursor else: args
+  let direct = t.isSymbol and t.symId notin c.p.inlineVars and
+    not outlivesProc(c, t.symId) and localInfoOf(c, t.symId).kind == VarY
+  var key = args
+  skip key
+  if op == "clear":
+    if direct: endStoredField(c, t.symId, [])
+    return
+  if not key.hasMore: return
+  var slot = BorrowSlot(index: -1)
+  if key.isIntLit and key.intVal >= 0: slot.index = key.intVal
+  elif key.isStringLit: slot.index = int64(key.strId)
+  var carried: seq[BorrowInfo] = @[]
+  if op != "del":
+    var value = key
+    skip value
+    if not value.hasMore: return
+    carried = borrowsCarriedBy(c, value)
+    let owner = escapingStoreRoot(c, t)
+    if owner != NoSymId:
+      checkBorrowOutlivesProc(c, value, carried, owner)
+      if owner == c.p.resultSym: checkResultBorrow(c, value, carried)
+    if not direct:
+      storeThroughVarResult(c, t, carried)
+      return
+  if not direct: return
+  if op in ["del", "[]="] and slot.index >= 0:
+    endStoredField(c, t.symId, [slot])
+  for b in carried:
+    if borrowMode(c, b.loc).isTracked:
+      var extra = b
+      extra.borrower = t.symId
+      extra.slots = @[slot]
+      c.p.flow.borrows.incl extra
+  if carried.len != 0: c.p.writes.add (t, ElementStore)
 
 proc storeThroughElements(c: var FirContext; view, value: Cursor;
                           carried: openArray[BorrowInfo]) =
