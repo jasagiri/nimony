@@ -2921,6 +2921,11 @@ The compiler does not record which of the objects inside `job` was
 changed. Such a borrow lasts until `job` as a whole is replaced or goes
 out of scope.
 
+The type of a value decides whether it is checked for borrows. A `ref`
+whose object borrows can therefore not be converted to a base type that
+has no view. As an argument it can, if the routine is known to only read
+the object.
+
 ### Sequences of views and closures
 
 A sequence owns its buffer. A view stored in that buffer still borrows

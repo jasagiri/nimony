@@ -212,6 +212,8 @@ type
       ## `lent` temps already have their own move check.
     tempStart: Table[SymId, int]       # inline temp -> `writes.len` when it
                                        # was declared
+    hiddenViews: seq[tuple[conv, source: Cursor]]
+      ## Conversions of this statement to a base type that shows no view.
     lentTemps: seq[SymId]              # inline `lent` temps not read yet: their
                                        # call still borrows its first argument
     aliased: HashSet[SymId]            # locals of the routine whose address is
@@ -5103,8 +5105,43 @@ proc noteBorrowCapture(c: var FirContext; symId: SymId; x: LocalInfo) =
     c.p.captures.add ViewCapture(routine: c.p.currentProcStart.childCursor.symId,
                                  view: symId, levels: x.crossedProc)
 
+proc noteHiddenView(c: var FirContext; conv: Cursor) =
+  ## The type decides whether a value is checked for borrows. A `ref` to a
+  ## base object does not tell that the object has a view.
+  if c.p.inHook: return
+  let typ = getType(c.typeCache, conv)
+  if typ.typeKind != RefT or isViewRef(typ): return
+  let source = locInner(c, conv, true)
+  if not isViewRef(skipModifier(getType(c.typeCache, source))): return
+  for b in borrowsCarriedBy(c, source):
+    if borrowMode(c, b.loc).isTracked:
+      c.p.hiddenViews.add (conv, b.loc)
+      break
+
+proc noteHiddenViews(c: var FirContext; n: Cursor) =
+  if n.exprKind == BaseobjX:
+    noteHiddenView(c, n)
+  elif n.exprKind in {OconstrX, NewobjX, TupconstrX, AconstrX}:
+    # `traverseExpr` does not visit the parts of a constructor.
+    for item, slot in constructorItems(n): noteHiddenViews(c, item)
+
+proc allowHiddenView(c: var FirContext; arg: Cursor) =
+  ## The callee only reads the object, so the borrow stays with the caller.
+  var i = 0
+  while i < c.p.hiddenViews.len:
+    if toUniqueId(c.p.hiddenViews[i].conv) == toUniqueId(arg): c.p.hiddenViews.del i
+    else: inc i
+
+proc reportHiddenViews(c: var FirContext) =
+  let hidden = c.p.hiddenViews
+  c.p.hiddenViews.setLen 0
+  for h in hidden:
+    buildErr c, h.conv.info, "cannot convert to '" & typeToString(getType(c.typeCache, h.conv)) &
+      "': that type hides the borrow of " & borrowedName(c, locRootSym(c, h.source))
+
 proc traverseExpr(c: var FirContext; pc: var Cursor; call: var CallContext) =
   let start = pc
+  noteHiddenViews(c, pc)
   case pc.kind
   of Symbol:
     checkSharedAccess c, pc
@@ -6210,6 +6247,9 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     if sharesViews(getType(c.typeCache, w)):
       shareRefs(c, w, [callCursor])
       if not exchanged: forgetSharedBorrows(c, w)
+  if c.p.hiddenViews.len > 0:
+    for (arg, param) in viewRefs:
+      if arg.exprKind == BaseobjX and calleeOnlyReads(c, knownDecl, param): allowHiddenView(c, arg)
   # The same goes for the fields of an object the callee gets as a ref.
   if c.p.flow.borrows.len > 0:
     for (arg, param) in viewRefs:
@@ -9712,6 +9752,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
       skip n
   if conditional: dec c.p.branchDepth
   if c.p.lentTemps.len > 0: readTemps c, start
+  if c.p.hiddenViews.len > 0: reportHiddenViews c
 
 proc traverseToplevel(c: var FirContext; n: var Cursor; call: var CallContext) =
   ## `call` as for `traverseStmt`.
