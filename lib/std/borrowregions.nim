@@ -1,6 +1,6 @@
 ## Scoped, mutable access to consecutive elements of a sequence or array.
 ## Region indices start at zero even if the underlying array does not.
-## Use a nested block to return access to the parent.
+## A nested block returns full access to the parent.
 
 import std/assertions
 
@@ -39,8 +39,8 @@ func regionPart[T](data: MutOpenArray[T]; first, past: int): MutRegion[T] =
   MutRegion[T](data: data.toMutOpenArray(first, past - 1))
 
 func reborrow*[T](r: var MutRegion[T]; first, past: int): MutRegion[T] {.establishesBorrow.} =
-  ## Temporarily borrow [first, past). Writes through r must wait for
-  ## the child to leave scope. Invalid boundaries fail even in danger mode.
+  ## Temporarily borrow [first, past). Overlapping writes through r must
+  ## wait for the child to die. Invalid boundaries fail even in danger mode.
   doAssert first >= 0 and first <= past and past <= r.len, "invalid region interval"
   regionPart(r.data, first, past)
 

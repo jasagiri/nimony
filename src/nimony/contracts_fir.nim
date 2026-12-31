@@ -121,7 +121,8 @@ type
   SliceAccess = object
     ## A proven outer bound for a system slice. NoSymId means unknown.
     owner: SymId
-    first, last: int64
+    first, last: Cursor
+    halfOpen: bool # std/borrowregions uses [first, past)
 
   CallContext = object
     ## What the calls of one statement established about the locations they
@@ -200,6 +201,7 @@ type
     seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
     callbackViews: Table[int, Cursor]  # unconditional slice assignments by write index
     branchDepth: int
+    stableBounds: HashSet[SymId] # by-value integer parameters and non-repeating lets
     mutableChildren: Table[int, Cursor] # reslice identity -> original call
     readHolders: HashSet[SymId] # locals eligible for lastViewRead
     liveViews: Table[int, HashSet[SymId]] # live-in sets by statement identity
@@ -771,44 +773,7 @@ proc readsInlineTemp(c: var FirContext; n: Cursor): bool =
     if r.isSymbol and r.symId in c.p.inlineVars: return true
     r = locInner(c, r, false)
 
-proc sliceAccess(c: var FirContext; args: Cursor): SliceAccess =
-  ## Only direct views on one named storage object use the same index space.
-  ## In particular, indices on a second slice are relative to that slice.
-  result = SliceAccess()
-  if not args.hasMore: return
-  let base = if args.exprKind == HaddrX: args.childCursor else: args
-  if not base.isSymbol or base.symId in c.p.inlineVars: return
-  var lo = args
-  skip lo
-  if not lo.hasMore: return
-  var hi = lo
-  skip hi
-  if not hi.hasMore: return
-  var stop = hi
-  skip stop
-  if stop.hasMore: return
-  let typ = skipModifier(getType(c.typeCache, base))
-  if not isSeqContainer(typ) and typ.typeKind != ArrayT: return
-  # An unknown outer endpoint need not prevent proving disjointness at
-  # the other end. Never reuse a mutable bound from a previous statement.
-  result = SliceAccess(owner: base.symId, first: low(int64), last: high(int64))
-  if lo.isIntLit: result.first = lo.intVal
-  if hi.isIntLit: result.last = hi.intVal
-
-proc disjointSlice(c: var FirContext; access: SliceAccess; write, held: Cursor): bool =
-  ## Standard slices take inclusive bounds. Compare without adding one to a
-  ## possibly maximal index. Unknown ranges keep the full storage borrow.
-  if access.owner == NoSymId or not write.isSymbol or write.symId != access.owner or
-      held.exprKind notin CallKinds: return false
-  var args = held.childCursor
-  if not args.isSymbol or pool.symIsLocal(args.symId): return false
-  let res = tryLoadSym(args.symId)
-  if res.status != LacksNothing or
-      systemInstanceName(res.decl) notin ["toMutOpenArray", "toOpenArray"]: return false
-  skip args
-  let old = sliceAccess(c, args)
-  result = old.owner == access.owner and
-    (old.last < access.first or access.last < old.first)
+proc disjointSlice(c: var FirContext; access: SliceAccess; write: Cursor; loan: BorrowInfo): bool
 
 proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
                          action = "mutated"; lentTemps: openArray[SymId] = [];
@@ -820,7 +785,7 @@ proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
   if held:
     for b in c.p.flow.borrows.held:
       if (justBorrowed == NoSymId or b.borrower != justBorrowed) and
-          overlaps(c, mut, true, b.loc, true) and not disjointSlice(c, slice, mut, b.loc):
+          overlaps(c, mut, true, b.loc, true) and not disjointSlice(c, slice, mut, b):
         conflict = true
         break
   if not readsInlineTemp(c, mut):
@@ -5309,6 +5274,7 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
           return true
   result = false
 
+include borrowslices
 include borrowchildren
 
 proc borrowsForStore(c: var FirContext; value: Cursor): seq[BorrowInfo] =
@@ -6080,8 +6046,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   let args = n
   # The compiler emits an unknown write for this var argument even though
   # the standard constructor only creates a descriptor over its interval.
-  let slice = if systemInstance(tt, "toMutOpenArray"): sliceAccess(c, args)
-              else: SliceAccess()
+  let slice = sliceAccess(c, tt, args, false)
   var needsBorrowCheck = false
   var written: seq[Cursor] = @[]
   var modes: seq[ArgMode] = @[]
@@ -9123,11 +9088,14 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   # default-value question below is not its to answer.
   let isForeignStorage = hasPragma(n, ImportcP) or hasPragma(n, ImportcppP)
   let isInline = hasPragma(n, InlineP)
+  let plainLet = kind == LetY and n.isDotToken and c.loopDepth == 0
   if kind == CursorY or hasPragma(n, CursorP): c.p.cursorLocals.incl name
   skip n # pragmas
   let localType = n
   skip n # type
   let initStart = n
+  if plainLet and not initStart.isDotToken and localType.typeKind == IntT:
+    c.p.stableBounds.incl name
   let keepInit = kind == LetY or (kind == VarY and initStart.isSymbol and isViewRef(localType))
   c.typeCache.registerLocal(name, kind, localType, if keepInit: initStart else: default(Cursor))
   for frame in c.p.tries.mitems: frame.locals.incl name
@@ -9468,6 +9436,9 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
           if (r.typ.typeKind in {MutT, OutT} and not isElementView(c, r.typ)) or
               r.typ.typeKind == LentT:
             c.p.borrowedParams.incl r.name.symId
+          if r.typ.typeKind == IntT and not hasPragma(r.pragmas, ByrefP) and
+              (r.name.symId in c.p.laterParams or not firstParamPassedByRef(n)):
+            c.p.stableBounds.incl r.name.symId
           c.typeCache.registerLocal(r.name.symId, ParamY, r.typ)
           if r.typ.typeKind == OutT and not hasPragma(r.pragmas, NoinitP):
             outParams.add r.name.symId

@@ -55,7 +55,8 @@ provides a lifetime boundary.
 With this feature enabled, a direct copy of a named `MutOpenArray` borrows
 the entire parent. A system `toMutOpenArray(first, last)` re-slice borrows
 the inclusive range in the parent's index space. The checker permits
-simultaneous siblings if their constant bounds prove they are disjoint.
+simultaneous siblings when [their bounds](borrow_regions.md) prove
+they are disjoint, including on a branch that establishes the ordering.
 A write through the parent outside that range is allowed too. The check
 uses each live loan's own range, including after a branch rebinds a child.
 
