@@ -1,0 +1,1 @@
+tests/nimony/borrows/tborrow_scalar_write_errors.nim(9, 8) Error: cannot mutate expression get(b).value
