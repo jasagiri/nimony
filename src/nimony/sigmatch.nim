@@ -36,6 +36,7 @@ type
     ClosureMismatch
     NotARoutineToClosure
     PassiveMismatch
+    CallbackEffectMismatch
     UnavailableSubtypeRelation
     ImplicitConversionNotMutable
     VarNeeded
@@ -292,6 +293,8 @@ proc getErrorMsg*(m: Match): string =
   of NotARoutineToClosure:
     "only a routine converts implicitly to " & typeToString(m.error.expected) &
       "; wrap the value in a proc literal that calls it"
+  of CallbackEffectMismatch:
+    "`.noSideEffect` mismatch"
   of PassiveMismatch:
     "`.passive` mismatch"
   of UnavailableSubtypeRelation:
@@ -1772,6 +1775,7 @@ proc procTypeMatch(m: var Match; f, a: var Cursor) =
   skipRoutinePrefix f, fKind
   assert a.typeKind in RoutineTypes
   let aKind = a.typeKind
+  let aStart = a
   a = sub(a)
   skipRoutinePrefix a, aKind
   var hasParams = 0
@@ -1825,7 +1829,12 @@ proc procTypeMatch(m: var Match; f, a: var Cursor) =
     skip a
   else:
     linearMatch m, f, a
-  # match calling conventions:
+  # A pure callback can fill an ordinary value slot. A writable slot
+  # could be assigned an impure callback through that weaker type, and
+  # nested function types must preserve their own parameter contracts.
+  let formalPure = calleeEffect(fStart, f) == HasNoSideEffect
+  let actualPure = calleeEffect(aStart, a) == HasNoSideEffect
+  let invariant = cursorIsNil(arg) or m.skippedMod in {MutT, OutT} or FlippedMatch in m.flags
   let fcc = extractProcProps(f)
   let acc = extractProcProps(a)
   if fcc.cc != acc.cc:
@@ -1837,6 +1846,8 @@ proc procTypeMatch(m: var Match; f, a: var Cursor) =
     m.error ClosureMismatch, f, a
   elif fcc.usesPassive != acc.usesPassive:
     m.error PassiveMismatch, f, a
+  elif fKind notin {ItertypeT, IteratorT} and formalPure != actualPure and (formalPure or invariant):
+    m.error CallbackEffectMismatch, fStart, aStart
   if not m.err and fcc.usesClosure and not acc.usesClosure and
       not isRoutineValue(arg):
     m.error NotARoutineToClosure, fStart, a
@@ -2005,6 +2016,35 @@ proc tryMatchEnumChoice*(choice: Cursor; enumTypeSym: SymId): SymId =
   if matchCount != 1:
     result = SymId(0)
 
+proc hasCallConv*(pragmas: Cursor): bool =
+  result = false
+  if pragmas.substructureKind == PragmasU:
+    var n = pragmas
+    n.loopInto:
+      if callConvKind(n) != NoCallConv: result = true
+      skip n
+
+proc addRoutineTypePragmas*(dest: var TokenBuf; routine: Routine) =
+  ## Both value inference and overload selection turn declarations into
+  ## proc types. Preserve the effect supplied by a declaration's keyword
+  ## before the conversion loses that keyword.
+  let pragmas = routine.pragmas
+  let pure = routine.kind in {FuncY, ConverterY, IteratorY} and
+    not hasPragma(pragmas, SideEffectP) and not hasPragma(pragmas, NoSideEffectP)
+  let explicitConv = hasCallConv(pragmas)
+  if explicitConv and not pure:
+    dest.addSubtree pragmas
+  else:
+    let info = routine.params.info
+    dest.addParLe PragmasU, info
+    if pragmas.substructureKind == PragmasU:
+      var n = pragmas
+      n.loopInto:
+        dest.takeTree n
+    if pure: dest.addParPair NoSideEffectP, info
+    if not explicitConv: dest.addParPair Nimcall, info
+    dest.addParRi()
+
 proc procTypeOfRoutineSym(sym: SymId; buf: var TokenBuf): bool =
   ## Build the structural proc type of a routine symbol into `buf` so it can be
   ## compared against a formal proc type with `procTypeMatch`.
@@ -2017,7 +2057,7 @@ proc procTypeOfRoutineSym(sym: SymId; buf: var TokenBuf): bool =
     buf.addDotToken() # nilability tag
     buf.addSubtree r.params
     buf.addSubtree r.retType
-    buf.addSubtree r.pragmas
+    addRoutineTypePragmas buf, r
     buf.addParRi()
     result = true
 

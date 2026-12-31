@@ -1,0 +1,8 @@
+tests/nimony/errmsgs/tcallbackpurity.nim(14, 6) Error: Type mismatch at [position]
+apply(noisy)
+[1] `.noSideEffect` mismatch (declared in tests/nimony/errmsgs/tcallbackpurity.nim(4, 1))
+tests/nimony/errmsgs/tcallbackpurity.nim(16, 8) Error: Type mismatch at [position]
+replace(slot)
+[1] `.noSideEffect` mismatch (declared in tests/nimony/errmsgs/tcallbackpurity.nim(7, 1))
+tests/nimony/errmsgs/tcallbackpurity.nim(17, 17) Error: type mismatch: got: proc () but wanted: proc () {.noSideEffect.}
+tests/nimony/errmsgs/tcallbackpurity.nim(18, 9) Error: cannot cast a side-effecting proc to a `.noSideEffect` callback
