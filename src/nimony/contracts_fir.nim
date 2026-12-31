@@ -859,7 +859,7 @@ proc arrayBound(c: var FirContext; n: Cursor; res: var xint): bool
 proc borrowSlot(c: var FirContext; n: Cursor): BorrowSlot =
   var key = n.childCursor
   skip key # base
-  if n.exprKind == DotX:
+  if n.exprKind in {DotX, DdotX}:
     result = BorrowSlot(field: key.symId)
   elif n.exprKind == TupatX:
     result = BorrowSlot(index: key.intVal)
@@ -1055,7 +1055,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       let typ = skipModifier(getType(c.typeCache, value))
       # The generated sink moves dest into old, replaces dest, then
       # destroys old. The transfer does not create a borrow of dest.
-      if isViewType(typ) or (isSeqOfViews(typ) and not liftedSink(c)):
+      if isViewType(typ) or ((isSeqOfViews(typ) or isViewRef(typ)) and not liftedSink(c)):
         # The bitwise transfer in system.swap is checked at its call,
         # where the actual owners of both arguments are known.
         if not (isParamLike(local.kind) and isSystemSwap(c.p.currentProcStart)):
@@ -1135,7 +1135,11 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
         if not known or b.slots.len == 0 or b.slots[^1].field == NoSymId or
             not cursorIsNil(lookupField(c.typeCache, base, b.slots[^1].field)):
           dest.add b
-    of DotX, TupatX, ArratX:
+    of DerefX:
+      if derefsPointer(c, value, {RefT}):
+        borrowsCarriedBy(c, value.childCursor, dest)
+    of DotX, DdotX, TupatX, ArratX:
+      if value.exprKind == DdotX and not derefsPointer(c, value, {RefT}): return
       borrowsCarriedBy(c, value.childCursor, dest)
       projectBorrows(dest, first, borrowSlot(c, value))
       # A view selected directly from an incoming holder borrows that
