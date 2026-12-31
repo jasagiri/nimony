@@ -36,6 +36,7 @@ type
     ClosureMismatch
     NotARoutineToClosure
     PassiveMismatch
+    ResultSourcesMismatch
     UnavailableSubtypeRelation
     ImplicitConversionNotMutable
     VarNeeded
@@ -282,6 +283,8 @@ proc getErrorMsg*(m: Match): string =
   of NotARoutineToClosure:
     "only a routine converts implicitly to " & typeToString(m.error.expected) &
       "; wrap the value in a proc literal that calls it"
+  of ResultSourcesMismatch:
+    "result borrow sources do not match"
   of PassiveMismatch:
     "`.passive` mismatch"
   of UnavailableSubtypeRelation:
@@ -1825,6 +1828,8 @@ proc procTypeMatch(m: var Match; f, a: var Cursor) =
     m.error ClosureMismatch, f, a
   elif fcc.usesPassive != acc.usesPassive:
     m.error PassiveMismatch, f, a
+  elif fHasParamsList and aHasParamsList and not sameResultSources(fps, aps):
+    m.error ResultSourcesMismatch, fStart, aps
   if not m.err and fcc.usesClosure and not acc.usesClosure and
       not isRoutineValue(arg):
     m.error NotARoutineToClosure, fStart, a

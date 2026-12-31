@@ -916,13 +916,13 @@ proc checkImportLib*(tgt: CallTarget) =
       "`dynlib` (e.g. `dynlib: \"kernel32\"`)"
 
 proc embeddedTypeRefs(c: Cursor; acc: var seq[SymId]) =
-  ## The named types the type tree at `c` contains BY VALUE: an object's base
-  ## and its fields' types, an array's element. A pointer's pointee and a proc
-  ## type's signature are not embedded — nifasm resolves those lazily.
+  ## nifasm reads the types of by-value parameters and results while parsing
+  ## a proc signature. Emit their named types first, just like the fields
+  ## of an object or the element of an array. Only pointees resolve lazily.
   if c.kind == Symbol:
     acc.add c.symId
   elif c.kind == TagLit:
-    if c.typeKind in {PtrT, AptrT, ProctypeT}: return
+    if c.typeKind in {PtrT, AptrT}: return
     var cc = c
     cc.into:
       while cc.hasMore:
@@ -934,8 +934,8 @@ proc orderTypesByEmbedding(list: var seq[(SymId, Cursor)]) =
   ## declared after it (`C = object of Base` before `Base`). arkham inlines a
   ## field's object type but names a BASE type, and nifasm resolves such a name
   ## as it reads the declaration — so a derived type ahead of its base was
-  ## "Unknown type". Each type is emitted after every type it embeds; otherwise
-  ## the declaration order stands. Leng has no by-value cycles to break.
+  ## "Unknown type". Emit each declaration after the types needed to parse it.
+  ## Keep the visitation guard for recursive callback signatures.
   var index = initTable[SymId, int]()
   for i, (name, _) in list: index[name] = i
   var state = newSeq[int](list.len)             # 0 unvisited, 1 on stack, 2 done

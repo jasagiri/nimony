@@ -1,0 +1,2 @@
+tests/nimony/borrows/tresult_source_callback_view_errors.nim(9, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tresult_source_callback_view_errors.nim(10, 3) Error: 'c' is borrowed and cannot be mutated [pass --verbose for the Final IR]

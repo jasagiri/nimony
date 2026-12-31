@@ -373,7 +373,8 @@ grammar:
 
   doBlock(atBody: bool) "'do' posMarker (NO_IND paramList)?. (NO_IND '->' optInd typeDesc)?. pragma?. colcom stmt posMarker":
     doLayout p, m, atBody
-  routineSig "(NO_IND paramList)?. (NO_IND ':' optInd typeDesc)?. (validInd pragma)?."
+  routineSig """(NO_IND paramList)?. (NO_IND ':' optInd namedResult)?.
+          (NO_IND resultSources)?. (validInd pragma)?."""
   routineExpr(mode: PrimaryMode) "'proc' %at routineSig (&routineBodyAllowed(mode) '=' trailComment? stmt)?.":
     procLayout p, m, ProcL
   routineExpr(mode: PrimaryMode) "'func' %at routineSig (&routineBodyAllowed(mode) '=' trailComment? stmt | . funcType)":
@@ -694,7 +695,7 @@ grammar:
   # indented form *demanding* the comment. The demand is the only part not
   # modelled.
 
-  # A named routine can declare the parameter(s) backing its result.
+  # Routines and proc types can declare the parameters backing their result.
   # NO_IND keeps a following `from m import x` a separate statement.
   namedResult "typeDesc":
     enter: inc p.inNamedResult
