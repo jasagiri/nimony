@@ -823,6 +823,17 @@ proc escapingStoreRoot(c: var FirContext; dest: Cursor): SymId =
   for depth in 0 ..< 64:
     let local = localInfoOf(c, root)
     if isParamLike(local.kind): return root
+    if local.kind in {LetY, VarY} and isViewRef(local.typ):
+      # A copy of a ref parameter carries the whole parameter, unlike a
+      # fresh object whose individual fields merely borrow its data.
+      # The borrow set already follows reassignments and control-flow joins.
+      for b in c.p.flow.borrows.held:
+        if b.borrower == root and b.slots.len == 0 and b.loc.isSymbol:
+          let source = b.loc.symId
+          let origin = localInfoOf(c, source)
+          if (isParamLike(origin.kind) or outlivesProc(c, source)) and
+              isViewRef(skipModifier(origin.typ)):
+            return source
     if local.kind != LetY or cursorIsNil(local.val): break
     root = locRootSym(c, local.val)
     if root == NoSymId or outlivesProc(c, root): return root
