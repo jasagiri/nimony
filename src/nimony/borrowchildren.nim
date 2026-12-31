@@ -7,6 +7,7 @@ proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string) =
   var access = SliceAccess()
   if operation in ["[]=", "[]", "toMutOpenArray", "toOpenArray"]:
     access = sliceBounds(arg, operation in ["[]=", "[]"])
+    access.current = true
   var conflict = NoSymId
   for loan in c.p.flow.borrows.held:
     if loan.borrower == arg.symId or loan.childView notin c.p.mutableChildren: continue
@@ -20,6 +21,7 @@ proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string) =
         continue
       skip source
       held = sliceBounds(source, false)
+      held.holder = loan.borrower
     if source.symId == arg.symId and not disjointIntervals(c, access, held):
       conflict = loan.borrower
       break
