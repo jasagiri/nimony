@@ -1552,12 +1552,24 @@ func fieldMode(k: TypeKind; outerE: Expects): Expects {.inline.} =
 proc fieldSource(c: var Context; n: Cursor): bool =
   ## The compiler must be able to pin the storage for the entire life
   ## of the holder. Follow paths into inline objects and arrays and the
-  ## system sequence subscript, never a pointer, ref or temporary.
+  ## system sequence subscript. Only immutable local pointer copies
+  ## ending at the address of another stable location can be followed.
   var part = n
   while not part.isSymbol:
     case part.exprKind
     of DotX, TupatX, ArratX, AtX, ParX:
       part = part.childCursor
+    of DerefX, DdotX:
+      var source = part.childCursor
+      if not source.isSymbol: return false
+      for depth in 0 ..< 24:
+        if not source.isSymbol: break
+        let binding = getLocalInfo(c.typeCache, source.symId)
+        if binding.kind != LetY or binding.crossedProc > 0 or cursorIsNil(binding.val):
+          return false
+        source = binding.val
+      if source.exprKind != AddrX: return false
+      part = source.childCursor
     of CallKinds:
       if getType(c.typeCache, part).typeKind notin {MutT, LentT}: return false
       var arg = part.childCursor

@@ -34,8 +34,10 @@ example()
 A constructor must give an explicit location for every `lent` field.
 A local `let` or `var`, a `var` or `out` parameter, an inline field, an
 array element, or a sequence element selected by the system subscript
-can supply the location. A temporary, a constant, a captured owner, a
-value parameter or a location reached through a pointer or `ref` cannot.
+can supply the location. An immutable chain of local `let` pointers may
+also refer to such a location. The chain must end in a known `addr`.
+A temporary, constant, captured owner, by-value parameter, unknown
+pointer or `ref` cannot establish a stable location.
 To store an existing `openArray`, declare the field as that view directly.
 
 The compiler inserts the address when constructing the holder and a
@@ -46,7 +48,8 @@ location borrowed. Reassign the whole holder to select new storage.
 Scope and result checks also apply to local holders allocated as refs.
 The reference count protects the heap object, while the borrow protects
 the original storage. The restriction is shallow, as for a `lent` return.
-Explicit raw pointer operations retain their normal unchecked semantics.
+A write through a tracked [pointer alias](borrow_pointers.md) conflicts
+with the same loan. The immediate `uncheckedBorrow` escape is unchanged.
 
 The tests in `tests/nimony/borrows/tborrow_fields*` exercise a generic
 holder over a non-copyable element, rebinding, arrays, sequences,

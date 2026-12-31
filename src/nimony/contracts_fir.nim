@@ -1242,7 +1242,8 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
           let temp = if address.isSymbol and address.symId in c.p.inlineVars:
                        address.symId
                      else: NoSymId
-          dest.add BorrowInfo(borrower: temp, loc: address, info: v.info, slots: @[slot])
+          addPointerLoan(c, BorrowInfo(borrower: temp, loc: address, info: v.info,
+                                       slots: @[slot]), dest)
         elif canCarryBorrow(c, v):
           let start = dest.len
           borrowsCarriedBy(c, v, dest)
