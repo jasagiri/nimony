@@ -313,6 +313,14 @@ proc addPointerLoan(c: var FirContext; b: BorrowInfo; dest: var seq[BorrowInfo])
     # later does not move a view which was already handed out.
     for place in places:
       var loan = b
+      # Keep the original call's bound cursors. Reconstructing the call
+      # would sever their identities from the captured integer facts.
+      if b.loc.exprKind in CallKinds and place.ptrKind == AddressPointer and
+          place.loc.isSymbol:
+        var arg = b.loc.childCursor
+        skip arg
+        if arg.exprKind == HaddrX: arg = arg.childCursor
+        if arg.exprKind == DerefX: loan.pointerView = b.loc
       loan.loc = place.loc
       dest.add loan
 
