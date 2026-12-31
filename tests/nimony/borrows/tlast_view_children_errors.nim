@@ -64,3 +64,12 @@ proc copyWhileHeld() =
 
 copied()
 copyWhileHeld()
+
+proc convertedRead() =
+  var data = @[1, 2, 3]
+  var parent = data.toMutOpenArray()
+  let left = parent.toOpenArray(0, 1)
+  let right = parent.toMutOpenArray(1, 2)
+  right[0] = left[0]
+
+convertedRead()
