@@ -5893,6 +5893,73 @@ proc invokesArgument(c: var FirContext; decl, args: Cursor; effects: var seq[Bor
   addInvocations(effects, paths)
   result = true
 
+proc passedViewRef(c: var FirContext; arg: Cursor): Cursor =
+  ## The local ref to a holder of views that `arg` denotes, or nil. A call
+  ## can forward its first argument, see `refOrigins`.
+  result = default(Cursor)
+  var n = arg
+  for depth in 0 ..< 64:
+    if n.isSymbol:
+      if n.symId notin c.p.inlineVars:
+        if isViewRef(skipModifier(getType(c.typeCache, n))): result = n
+        break
+      n = c.p.inlineVars.getOrQuit(n.symId)
+    elif n.exprKind in {HconvX, ConvX, DconvX, BaseobjX}:
+      n = locInner(c, n, false)
+    elif n.exprKind in CallKinds:
+      n = n.childCursor
+      skip n # fn
+      if not n.hasMore: break
+    else:
+      break
+
+proc mentions(n: Cursor; name: SymId): bool =
+  if n.isSymbol: return n.symId == name
+  result = false
+  if n.isTagLit:
+    var child = sub(n)
+    while child.hasMore and not result:
+      result = mentions(child, name)
+      skip child
+
+proc refSelection(c: var FirContext; n: Cursor; param: Local): Cursor =
+  ## The type of what is reached from `param` through selections only.
+  result = default(Cursor)
+  if n.isSymbol:
+    if n.symId == param.name.symId: result = skipModifier(param.typ)
+  elif n.exprKind in {DotX, DdotX, DerefX}:
+    var typ = refSelection(c, n.childCursor, param)
+    if cursorIsNil(typ): return
+    if n.exprKind in {DdotX, DerefX}:
+      if typ.typeKind != RefT: return default(Cursor)
+      typ = typ.childCursor
+    if n.exprKind == DerefX: return typ
+    var field = n.childCursor
+    skip field
+    let decl = lookupFieldDecl(c.typeCache, typ, field.symId)
+    if not cursorIsNil(decl.typ): result = skipModifier(decl.typ)
+
+proc onlyReadsRef(c: var FirContext; n: Cursor; param: Local): bool =
+  if n.isSymbol: return n.symId != param.name.symId
+  if not n.isTagLit: return true
+  if n.stmtKind == AsgnS or n.exprKind in {HaddrX, AddrX}:
+    if mentions(n.childCursor, param.name.symId): return false
+  let typ = refSelection(c, n, param)
+  if not cursorIsNil(typ):
+    # Neither a view nor plain data leads back to the object.
+    return isViewType(typ) or ownsNoHeap(c, typ, 0)
+  result = true
+  var child = sub(n)
+  while child.hasMore and result:
+    result = onlyReadsRef(c, child, param)
+    skip child
+
+proc calleeOnlyReads(c: var FirContext; decl: Cursor; param: Local): bool =
+  ## Whether the callee can neither store to the object that `param` refers
+  ## to nor hand the ref on. Code that is not known can do both.
+  let body = callbackBody(decl)
+  result = not cursorIsNil(body) and onlyReadsRef(c, body, param)
+
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
   ## `named`: the variables the call writes by name (`isBarrierCall`).
@@ -5929,6 +5996,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var linearRoots: seq[SymId] = @[]
   var mutatedArgs: seq[Cursor] = @[]
   var viewSinks: seq[Cursor] = @[]
+  var viewRefs: seq[tuple[arg: Cursor, param: Local]] = @[]
   var mutatesUnknown = false
   var heldTemps: seq[SymId] = @[] # `lent` temps an earlier argument passes on
   while n.hasMore:
@@ -6037,6 +6105,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       # The callee may free what it is given, like an assignment to `n` would,
       # under a borrow or a `lent` temp not read yet or passed on before.
       checkMovedOut c, n, "passed to a 'sink' parameter", heldTemps & c.p.lentTemps, true
+    if pk notin {MutT, OutT}: viewRefs.add (n, param)
     # An ordinary argument need not own its value. A constructor in
     # it does own its fields, even under a conversion or selection.
     if n.isTagLit: preserveBorrowedOwner(c, n, constructorOnly = true)
@@ -6122,6 +6191,12 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     c.p.writes.add (w, DirectWrite)
     if not exchanged and not sharedElements and borrowMode(c, w).isTracked:
       forgetBorrowFields(c, w)
+  # The same goes for the fields of an object the callee gets as a ref.
+  if c.p.flow.borrows.len > 0:
+    for (arg, param) in viewRefs:
+      let holder = passedViewRef(c, arg)
+      if not cursorIsNil(holder) and not calleeOnlyReads(c, knownDecl, param):
+        forgetBorrowFields(c, holder)
   if canExchange:
     exchangeViewBorrows(c, mutatedArgs[0], mutatedArgs[1], exchanged)
   # A sink can transfer a view into a mutable element, as in v[i] = x.
@@ -7117,7 +7192,9 @@ proc includeViewFields(c: var FirContext; n: Cursor; depth: int;
   ## Any view field of n can hold these borrows. Retain the enclosing
   ## path of each one, including any known array index.
   if affected.len == 0: return
-  let paths = viewPaths(c, getType(c.typeCache, n))
+  var typ = skipModifier(getType(c.typeCache, n))
+  if isViewRef(typ): typ = typ.childCursor
+  let paths = viewPaths(c, typ)
   for b in affected:
     let start = b.slots.len - depth
     for i in 0 ..< max(1, paths.len):
