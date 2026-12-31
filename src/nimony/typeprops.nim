@@ -698,6 +698,22 @@ proc isResultSource*(sources: Cursor; position: int): bool =
     skip n
   result = false
 
+proc sameResultSources*(formal, actual: Cursor): bool =
+  ## A procedure value must preserve its source contract. Parameter names
+  ## and the order of alternative sources are immaterial, positions are not.
+  let f = resultSources(formal)
+  let a = resultSources(actual)
+  if cursorIsNil(f) or cursorIsNil(a):
+    return cursorIsNil(f) and cursorIsNil(a)
+  var x = f
+  var y = a
+  while x.hasMore and y.hasMore:
+    if not isResultSource(a, int(x.intVal)): return false
+    skip x
+    skip y
+  # Source declarations cannot contain duplicates.
+  result = not x.hasMore and not y.hasMore
+
 proc primarySource*(params: Cursor; first: Cursor): Cursor =
   ## A scalar location always has one source. For a read-only view with
   ## several possible sources, use borrowsCarriedBy to collect them all.

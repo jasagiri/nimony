@@ -1280,11 +1280,7 @@ proc trCall(c: var Context; n: var Cursor; e: Expects; dangerous: var bool) =
   # (call) at the `fn`'s position; a `fn` without one (a plugin's `bindSym`
   # choice) leaves the call's own
   c.dest.addParLe(head.tagId, if n.info.isValid: n.info else: info)
-  if n.isSymbol and not cursorIsNil(resultSources(fnType)):
-    c.typeCache.markUsed(n.symId)
-    takeTree c, n
-  else:
-    tr c, n, WantT # `fn` part of the call
+  tr c, n, WantT # `fn` part of the call
 
   var needHderef = false
   var root = NoSymId
@@ -2358,13 +2354,6 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
   case n.kind
   of Symbol:
     c.typeCache.markUsed(n.symId)
-    # Plain proc types carry no result source contract. Until it participates
-    # in type identity, a conversion must not erase a named source.
-    if c.typeCache.fetchSymKind(n.symId) in {ProcY, FuncY} and
-        not cursorIsNil(resultSources(skipProcTypeToParams(getType(c.typeCache, n)))):
-      buildLocalErr c.dest, n.info, "a routine with explicit result sources requires a direct call", n
-      skip n
-      return
     # Closures are now implemented
     let localInfo = c.typeCache.getLocalInfo(n.symId)
     if localInfo.crossedProc > 0 and localInfo.kind in {VarY, LetY, ParamY, ResultY} and

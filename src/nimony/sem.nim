@@ -1116,6 +1116,14 @@ proc semCast(c: var SemContext; dest: var TokenBuf; it: var Item) =
     it.typ = destType
   elif sameTrees(destBase, srcBase):
     commonType c, dest, it, beforeExpr, destType
+  elif (destBase.typeKind == ProctypeT and
+        not cursorIsNil(resultSources(skipProcTypeToParams(destBase)))) or
+       (srcBase.typeKind == ProctypeT and
+        not cursorIsNil(resultSources(skipProcTypeToParams(srcBase)))):
+    # Reinterpretation bypasses signature matching, including conversions
+    # through a raw code pointer. Use an ordinary, checked conversion.
+    dest.shrink beforeExpr
+    c.buildErr dest, info, "cannot cast a proc with explicit result borrow sources"
   elif destBase.typeKind == ProctypeT and srcBase.typeKind == ProctypeT and
       procHasPragma(destBase, NoSideEffectP) and not procHasPragma(srcBase, NoSideEffectP):
     dest.shrink beforeExpr

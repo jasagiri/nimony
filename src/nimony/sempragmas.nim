@@ -770,6 +770,8 @@ proc semPragmas*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: 
             takeTree dest, n # nil annotations, pass through
           else:
             if checkedPragmas.isChecked(n, kind):
+              if pushedPragmaKind(n) == EstablishesBorrowP and kind.isRoutine:
+                c.buildErr dest, n.info, "duplicate result borrow contract"
               skip n
             else:
               semPragma c, dest, n, crucial, kind, checkedPragmas

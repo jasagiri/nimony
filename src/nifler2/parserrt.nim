@@ -89,7 +89,7 @@ type
     file: FileId
     currInd*: int32
     indStack: seq[int32]
-    inNamedResult*: int    ## `from` ends a named routine result type
+    inNamedResult*: int    ## `from` ends a routine result type
     inPragma*: int         ## `{.` ... `.}` nesting; a pragma has no indentation
     prevKind*: TokKind     ## the token before `tok`; `tkInvalid` at the start
     filterFailed*: bool    ## a source filter reported an error
@@ -967,8 +967,21 @@ proc addParams(p: var Parser; c: Node; info: NifLineInfo) =
   else:
     p.append c
 
+proc addResultPragmas(p: var Parser; sources, pragmas: Node) =
+  ## Keep a source clause in the same slot for a declaration and its type.
+  if sources.isEmpty:
+    p.append pragmas
+  elif pragmas.isEmpty:
+    let ps = openNode(p)
+    p.append sources
+    closeNode p, ps, PragmasL, sources.info
+  else:
+    sources.next = pragmas.down
+    pragmas.down = sources
+    p.append pragmas
+
 proc procLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
-  ## An anonymous routine, parsed as `params ret pragmas body` with `.` for
+  ## An anonymous routine, parsed as `params ret sources pragmas body` with `.` for
   ## each one that is absent. With a body it is a lambda,
   ## `(proc . . . . params ret pragmas . body)`, and `(params)` is always there.
   ## Without one it is a type, and a type keeps what the source had: nothing
@@ -978,14 +991,15 @@ proc procLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
   if p.failed: return
   let params = kids[0]
   let ret = kids[1]
-  let pragmas = kids[2]
-  let body = kids[3]
+  let sources = kids[2]
+  let pragmas = kids[3]
+  let body = kids[4]
   if not body.isEmpty:
     let x = openNode(p)
     for i in 0 .. 3: emitEmpty p
     addParams p, params, m.info
     p.append ret
-    p.append pragmas
+    addResultPragmas p, sources, pragmas
     emitEmpty p
     p.append body
     closeNode p, x, keyword, m.info
@@ -993,14 +1007,14 @@ proc procLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
     let t = if keyword == IteratorL: ItertypeL else: ProctypeL
     let x = openNode(p)
     let hasSig = not params.isEmpty or not ret.isEmpty
-    if hasSig or not pragmas.isEmpty:
+    if hasSig or not pragmas.isEmpty or not sources.isEmpty:
       for i in 0 .. 3: emitEmpty p
       if hasSig:
         addParams p, params, m.info
         p.append ret
       else:
         emitEmpty p
-      p.append pragmas
+      addResultPragmas p, sources, pragmas
       emitEmpty p
       emitEmpty p
     closeNode p, x, t, m.info
@@ -1029,16 +1043,7 @@ proc routineLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
   p.append kids[5]
   let sources = kids[6]
   let pragmas = kids[7]
-  if sources.isEmpty:
-    p.append pragmas
-  elif pragmas.isEmpty:
-    let ps = openNode(p)
-    p.append sources
-    closeNode p, ps, PragmasL, sources.info
-  else:
-    sources.next = pragmas.down
-    pragmas.down = sources
-    p.append pragmas
+  addResultPragmas p, sources, pragmas
   emitEmpty p
   p.append kids[8]
   closeNode p, x, keyword, info
