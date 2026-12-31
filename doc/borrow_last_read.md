@@ -1,37 +1,80 @@
-# Last scalar read of a local view
+# Last use of a local view
 
 Enable the experimental rule in one module with `{.feature: "lastViewRead".}`.
-It is off by default, including in the v2 preset. No runtime code is inserted.
+It is off by default, including in the v2 preset. The compiler changes when it
+checks for conflicts. It inserts no runtime code and leaves destruction at
+the ordinary scope exit.
 
 ```nim
 {.feature: "lastViewRead".}
-import std/syncio
+import std/[borrowregions, syncio]
+
 proc demo() =
   var s = @[10, 20]
   let v = s.toOpenArray()
-  echo v[0]
-  s.add 30
-  echo s.len
-demo()
+  let copy = v
+  let n = copy[0]
+  s.add n
+  var parent = s.borrowMut()
+  var child = parent.reborrow(1, 2)
+  child[0] = 30
+  parent[0] = 40
+  s.add 50
+  echo s[0], " ", s[1], " ", s.len
+
+demo() # 40 30 4
 ```
 
-An immutable, read-only openArray built by system.toOpenArray from a local
-sequence in the procedure body may release its storage borrow after the last
-statement that consumes it. Recognized uses are system.len and integer reads
-through system.[] lowered to inline lent temporaries. The analysis follows those
-temporaries through a scalar load into an integer local or a value argument.
-It does not release a borrow while another argument is still being evaluated.
+## Recognized lifetimes
 
-The analysis plans releases before the ordinary forward contract pass. It keys
-uses by symbol and statements by IR cursor identity. A read anywhere in a loop
-keeps the borrow through the entire loop. Captures, view copies, uses inside a
-try, mutable views and unrecognized forms retain the usual lifetime. Other
-holders, loop guards, allocation identities and callback effects keep their
-own lifetimes. Use a lexical block where the experiment cannot prove the
-last read. See tests/nimony/borrows/tlast_view* for the boundary.
+The checker tracks locals initialized by the system's `toOpenArray` and
+`toMutOpenArray`, immutable descriptor copies, and the `borrowMut`, `reborrow`
+and `splitAtMut` constructors from `std/borrowregions`. It follows a direct
+source or a field path. A read of a copy keeps the original live too.
+Each descendant keeps its ancestors live, so a write through a child cannot
+end the loan that prevents the grandparent from being resized. Each side
+of a split keeps the split alive. The ordinary conflict checks still
+distinguish the two fields.
 
-If the last enclosing statement is an if, each arm is checked against its
-own last use. A branch without reads can update the owner immediately. The
-existing flow journal rolls back that release before scanning the sibling.
-A use after the join disables this refinement. Loops remain atomic and
-the pass does not attempt a general control-flow fixed point.
+Uses the checker understands include length, indexed writes, and indexed
+reads of built-in integer, floating-point, Boolean or character elements.
+It follows the compiler's inline `lent` and `var` temporaries through the
+load, including a load into a scalar local, a primitive binary expression
+or a by-value argument. This keeps a loan active during the evaluation of
+later arguments of the same call.
+
+A capture, reassignment, address escape or unrecognized use preserves the
+usual lifetime of that holder and its ancestors. General `var` references,
+arbitrary user-declared containers and user-defined operations with the
+same names as the library routines do not get this rule. Iterator bodies
+are excluded. Where the proof is insufficient an explicit block still
+provides a lifetime boundary.
+
+## Control flow
+
+The pass builds predecessor edges over the procedure's Final IR, before
+the forward contract pass. A worklist seeded with uses propagates each
+live holder to its predecessors until reaching its definition. Each
+(statement, holder) pair is inserted once, including on back edges.
+Statement identity comes from the IR cursor and holder identity from the
+symbol. The forward journal retires dead descriptors at statement entry
+and rolls those retirements back when checking a sibling. It preserves
+loop guards, captured-call effects, allocation identities and field loans.
+
+* An `if` or `case` arm may mutate the owner if every continuation from
+  the mutation has finished reading the view. A later join that still
+  reads the view keeps it live on all incoming paths.
+* A loop back edge keeps the next iteration's uses live. A path leaving by
+  `break` or `return` can have a different last use. A fresh declaration
+  inside a loop starts a new lifetime. A `for` also has an exit when its
+  iterator is exhausted.
+* Raising calls and explicit raises can reach exception handlers. Unknown
+  targets and early exits are treated conservatively. A `finally` or a
+  lowered `defer` has to be safe on all exits. Cleanup is treated as a
+  single use, without attempting to shorten a loan inside the cleanup.
+  Unmodeled transfers disable shortening for the procedure.
+
+Run `bin/hastur --no-build test tests/nimony/borrows` after rebuilding.
+See `tlast_view_flow.nim` and `tlast_view_flow_errors.nim` for branch, loop,
+exception, descriptor-copy and reborrow cases, and `tlast_view_read_errors`
+for captures, defer and argument evaluation.
