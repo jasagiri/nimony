@@ -1146,6 +1146,36 @@ proc handleNilableType(c: var SemContext; dest: var TokenBuf; nn: var Cursor; co
       nn = n
       result = true
 
+proc resultSourcesError(c: var SemContext; dest: var TokenBuf; paramsAt: int;
+                        allowed: bool; crucial: CrucialPragma): string =
+  let params = readonlyCursorAt(dest, paramsAt)
+  let sources = resultSources(params)
+  if cursorIsNil(sources): return ""
+  if not allowed or
+      crucial.flags * {ImportcP, ImportcppP, ImportjsP, ClosureP, MagicP} != {}:
+    return "result sources require a proc or func with a checked body"
+  if c.routine.inGeneric > 0: return "" # check concrete types on instantiation
+  var ret = params
+  skip ret
+  let location = ret.typeKind in {MutT, LentT}
+  if not location and (not isArrayView(ret) or isArrayView(ret, mutableOnly = true)):
+    return "result sources require a var, lent or read-only openArray result"
+  if location and not isLastSon(sources):
+    return "a var or lent result requires exactly one borrow source"
+  var p = sub(params)
+  var i = 0
+  while p.hasMore:
+    let param = takeLocal(p, SkipFinalParRi)
+    if isResultSource(sources, i):
+      let typ = param.typ
+      if location:
+        if typ.typeKind != MutT and not (ret.typeKind == LentT and typ.typeKind == LentT):
+          return "a location result requires a var source or a lent source for lent"
+      elif not isArrayView(typ) or isArrayView(typ, mutableOnly = true):
+        return "a read-only openArray result requires openArray sources"
+    inc i
+  result = ""
+
 proc semLocalTypeImpl*(c: var SemContext; dest: var TokenBuf; n: var Cursor;
                       context: TypeDeclContext; exported: bool = false; ownerSym: SymId = SymId(0)) =
   let info = n.info
@@ -1442,7 +1472,7 @@ proc semLocalTypeImpl*(c: var SemContext; dest: var TokenBuf; n: var Cursor;
       c.openScope()
       semParams c, dest, n
       semLocalTypeImpl c, dest, n, InReturnTypeDecl
-      var crucial = default CrucialPragma
+      var crucial = CrucialPragma(paramsAt: beforeParams)
       let beforePragmas = dest.len
       semPragmas c, dest, n, crucial, ProcY, forProcType = true
       if tk == ItertypeT and AutoClosuresFeature in c.features and
@@ -1484,9 +1514,15 @@ proc semLocalTypeImpl*(c: var SemContext; dest: var TokenBuf; n: var Cursor;
         # while the routine tree is still open — see `addVarargsParameter`
         addVarargsParameter c, dest, beforeParams, crucial.hasVarargs
       let bareInside = bareVarargsInside(dest, beforeParams)
+      let sourcesError = if EstablishesBorrowP in crucial.flags:
+        resultSourcesError(c, dest, beforeParams, tk in {ProcT, FuncT, ProctypeT}, crucial)
+      else: ""
       dest.addParRi(n.endInfo)
       n = routineStart; skip n
-      if bareInside:
+      if sourcesError.len > 0:
+        dest.shrink typeStart
+        c.buildErr dest, info, sourcesError
+      elif bareInside:
         dest.shrink typeStart
         c.buildErr dest, info, BareVarargsErr
       elif varargsIter:

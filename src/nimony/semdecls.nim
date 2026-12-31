@@ -1550,36 +1550,6 @@ proc takeRawMacroBody(dest: var TokenBuf; n: var Cursor) =
       while n.hasMore:
         takeRawMacroBody dest, n
 
-proc resultSourcesError(c: var SemContext; dest: var TokenBuf; paramsAt: int;
-                        kind: SymKind; hasBody: bool; crucial: CrucialPragma): string =
-  let params = readonlyCursorAt(dest, paramsAt)
-  let sources = resultSources(params)
-  if cursorIsNil(sources): return ""
-  if kind notin {ProcY, FuncY} or not hasBody or
-      crucial.flags * {ImportcP, ImportcppP, ImportjsP, ClosureP, MagicP} != {}:
-    return "result sources require a proc or func with a checked body"
-  if c.routine.inGeneric > 0: return "" # check concrete types on instantiation
-  var ret = params
-  skip ret
-  let location = ret.typeKind in {MutT, LentT}
-  if not location and (not isArrayView(ret) or isArrayView(ret, mutableOnly = true)):
-    return "result sources require a var, lent or read-only openArray result"
-  if location and not isLastSon(sources):
-    return "a var or lent result requires exactly one borrow source"
-  var p = sub(params)
-  var i = 0
-  while p.hasMore:
-    let param = takeLocal(p, SkipFinalParRi)
-    if isResultSource(sources, i):
-      let typ = param.typ
-      if location:
-        if typ.typeKind != MutT and not (ret.typeKind == LentT and typ.typeKind == LentT):
-          return "a location result requires a var source or a lent source for lent"
-      elif not isArrayView(typ) or isArrayView(typ, mutableOnly = true):
-        return "a read-only openArray result requires openArray sources"
-    inc i
-  result = ""
-
 proc checkVarResultSignature(c: var SemContext; dest: var TokenBuf; beforeParams: int;
                              crucial: CrucialPragma) =
   ## A `var T` result cannot borrow from a plain first parameter (see
@@ -1925,7 +1895,8 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
         elif EstablishesBorrowP in crucial.flags:
           var body = it.n
           skip body # effects
-          resultSourcesError(c, dest, beforeParams, kind, not body.isDotToken, crucial)
+          resultSourcesError(c, dest, beforeParams,
+            kind in {ProcY, FuncY} and not body.isDotToken, crucial)
         else:
           ""
       if it.n.isDotToken:

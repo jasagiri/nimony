@@ -1,2 +1,4 @@
-tests/nimony/borrows/tresult_source_indirect_errors.nim(6, 44) Error: a routine with explicit result sources requires a direct call
-tests/nimony/borrows/tresult_source_indirect_errors.nim(10, 9) Error: a routine with explicit result sources requires a direct call
+tests/nimony/borrows/tresult_source_indirect_errors.nim(6, 44) Error: type mismatch: got: proc (a: var int64, b: var int64): var int64 from b but wanted: proc (a: var int64, b: var int64): var int64
+tests/nimony/borrows/tresult_source_indirect_errors.nim(10, 8) Error: Type mismatch at [position]
+consume(second)
+[1] result borrow sources do not match (declared in tests/nimony/borrows/tresult_source_indirect_errors.nim(9, 1))

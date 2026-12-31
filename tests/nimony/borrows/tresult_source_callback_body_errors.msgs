@@ -1,0 +1,1 @@
+tests/nimony/borrows/tresult_source_callback_body_errors.nim(4, 13) Error: cannot borrow from f(0, a, b)
