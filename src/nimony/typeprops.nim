@@ -490,7 +490,8 @@ proc isViewRef*(n: Cursor): bool =
 
 proc borrowsByValue*(typ: Cursor): bool =
   ## Copying a descriptor does not copy the referenced storage.
-  typ.typeKind == VarargsT or carriesViews(skipModifier(typ))
+  let value = skipModifier(typ)
+  typ.typeKind == VarargsT or carriesViews(value) or isViewRef(value)
 
 proc borrowsFrameParam*(typ: Cursor): bool =
   ## A delayed call or an iterator value can retain a parameter after
