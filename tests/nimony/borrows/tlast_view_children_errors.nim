@@ -73,3 +73,20 @@ proc convertedRead() =
   right[0] = left[0]
 
 convertedRead()
+
+proc overlappingRead() =
+  var data = [1, 2, 3]
+  var parent = data.toMutOpenArray()
+  let left = parent.toMutOpenArray(0, 1)
+  let right = parent.toOpenArray(1, 2)
+  left[0] = right[0]
+
+proc explicitConversion() =
+  var data = @[1, 2, 3]
+  var parent = data.toMutOpenArray()
+  let read = parent.toOpenArray().toOpenArray(0, 1)
+  parent[1] = 9
+  discard read[1]
+
+overlappingRead()
+explicitConversion()

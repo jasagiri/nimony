@@ -18,11 +18,12 @@ proc childParent(c: var FirContext; source: Cursor): Cursor =
           if not arg.hasMore and isMutOpenArray(skipModifier(getType(c.typeCache, parent))):
             result = parent
 
-proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string) =
+proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string; receiver = default(Cursor)) =
   ## Only compare siblings with the exact same parent symbol.
   var access = SliceAccess()
   if operation in ["[]=", "[]", "toMutOpenArray", "toOpenArray"]:
-    access = sliceBounds(arg, operation in ["[]=", "[]"])
+    let bounds = if cursorIsNil(receiver): arg else: receiver
+    access = sliceBounds(bounds, operation in ["[]=", "[]"])
     access.current = true
   var conflict = NoSymId
   for loan in c.p.flow.borrows.held:
@@ -46,7 +47,7 @@ proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string) =
       asNimCode(conflict) & "'"
 
 proc checkMutableChildren(c: var FirContext; call: Cursor) =
-  if c.p.mutableChildren.len == 0: return
+  if c.p.mutableChildren.len == 0 or toUniqueId(call) in c.p.boundedConversions: return
   var arg = call.childCursor
   let decl = getType(c.typeCache, arg)
   var params = skipProcTypeToParams(decl)
@@ -57,7 +58,11 @@ proc checkMutableChildren(c: var FirContext; call: Cursor) =
   if operation == "len": return
   while params.hasMore and arg.hasMore:
     let formal = takeLocal(params, SkipFinalParRi)
-    if arg.isSymbol and isMutOpenArray(skipModifier(formal.typ)):
+    if operation == "toOpenArray" and arg.isSymbol and arg.symId in c.p.inlineVars and
+        toUniqueId(c.p.inlineVars.getOrQuit(arg.symId)) in c.p.boundedConversions:
+      let parent = childParent(c, arg)
+      if parent.symId != arg.symId: checkChildAccess(c, parent, call, operation, arg)
+    elif arg.isSymbol and isMutOpenArray(skipModifier(formal.typ)):
       # A mutable index expression can yield a var result that the caller
       # writes through, even when the call itself only computes an address.
       checkChildAccess(c, arg, call, operation)

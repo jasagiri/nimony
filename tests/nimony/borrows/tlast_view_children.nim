@@ -48,3 +48,12 @@ proc readSibling() =
   parent[0] = 9
 
 readSibling()
+
+proc writeThenRead() =
+  var data = [1, 2, 3]
+  var parent = data.toMutOpenArray()
+  let left = parent.toMutOpenArray(0, 0)
+  let right = parent.toOpenArray(1, 2)
+  left[0] = right[0]
+
+writeThenRead()
