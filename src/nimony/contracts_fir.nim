@@ -118,6 +118,11 @@ type
       ## The proposition is about the scope being analysed (no callee's
       ## parameter in it), so the facts here describe its locations.
 
+  SliceAccess = object
+    ## A proven outer bound for a system slice. NoSymId means unknown.
+    owner: SymId
+    first, last: int64
+
   CallContext = object
     ## What the calls of one statement established about the locations they
     ## wrote. The lowering puts an `(unknown x)` after that statement for every
@@ -133,6 +138,7 @@ type
     views: seq[SymId]
       ## `var openArray` arguments: their elements are unknown now, never their
       ## length (`isElementView`).
+    slice: SliceAccess
     borrower: SymId
       ## What the statement stored the call's result in. A view of a `var`
       ## argument, `let v = toMutOpenArray(s)`, is made after the call wrote `s`:
@@ -764,9 +770,48 @@ proc readsInlineTemp(c: var FirContext; n: Cursor): bool =
     if r.isSymbol and r.symId in c.p.inlineVars: return true
     r = locInner(c, r, false)
 
+proc sliceAccess(c: var FirContext; args: Cursor): SliceAccess =
+  ## Only direct views on one named storage object use the same index space.
+  ## In particular, indices on a second slice are relative to that slice.
+  result = SliceAccess()
+  if not args.hasMore: return
+  let base = if args.exprKind == HaddrX: args.childCursor else: args
+  if not base.isSymbol or base.symId in c.p.inlineVars: return
+  var lo = args
+  skip lo
+  if not lo.hasMore: return
+  var hi = lo
+  skip hi
+  if not hi.hasMore: return
+  var stop = hi
+  skip stop
+  if stop.hasMore: return
+  let typ = skipModifier(getType(c.typeCache, base))
+  if not isSeqContainer(typ) and typ.typeKind != ArrayT: return
+  # An unknown outer endpoint need not prevent proving disjointness at
+  # the other end. Never reuse a mutable bound from a previous statement.
+  result = SliceAccess(owner: base.symId, first: low(int64), last: high(int64))
+  if lo.isIntLit: result.first = lo.intVal
+  if hi.isIntLit: result.last = hi.intVal
+
+proc disjointSlice(c: var FirContext; access: SliceAccess; write, held: Cursor): bool =
+  ## Standard slices take inclusive bounds. Compare without adding one to a
+  ## possibly maximal index. Unknown ranges keep the full storage borrow.
+  if access.owner == NoSymId or not write.isSymbol or write.symId != access.owner or
+      held.exprKind notin CallKinds: return false
+  var args = held.childCursor
+  if not args.isSymbol or pool.symIsLocal(args.symId): return false
+  let res = tryLoadSym(args.symId)
+  if res.status != LacksNothing or
+      systemInstanceName(res.decl) notin ["toMutOpenArray", "toOpenArray"]: return false
+  skip args
+  let old = sliceAccess(c, args)
+  result = old.owner == access.owner and
+    (old.last < access.first or access.last < old.first)
+
 proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
                          action = "mutated"; lentTemps: openArray[SymId] = [];
-                         held = true; justBorrowed = NoSymId) =
+                         held = true; justBorrowed = NoSymId; slice = SliceAccess()) =
   ## `held`: also the borrows `flow.borrows` holds; a read that may move `mut`
   ## (`held = false`) conflicts only with the `lentTemps`. `justBorrowed`: a
   ## borrower that got its view after `mut` was written.
@@ -774,7 +819,7 @@ proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
   if held:
     for b in c.p.flow.borrows.held:
       if (justBorrowed == NoSymId or b.borrower != justBorrowed) and
-          overlaps(c, mut, true, b.loc, true):
+          overlaps(c, mut, true, b.loc, true) and not disjointSlice(c, slice, mut, b.loc):
         conflict = true
         break
   if not readsInlineTemp(c, mut):
@@ -6028,6 +6073,10 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var paramMap = initTable[SymId, Cursor]()
   # Collect argument paths for aliasing check
   let args = n
+  # The compiler emits an unknown write for this var argument even though
+  # the standard constructor only creates a descriptor over its interval.
+  let slice = if systemInstance(tt, "toMutOpenArray"): sliceAccess(c, args)
+              else: SliceAccess()
   var needsBorrowCheck = false
   var written: seq[Cursor] = @[]
   var modes: seq[ArgMode] = @[]
@@ -6101,7 +6150,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       if not isMut and not isElementView(c, param.typ):
         let tracked = borrowMode(c, n).isTracked
         if tracked:
-          checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
+          checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower, slice = slice)
         # ... and against the other arguments of this call. Only a forwarded
         # parameter: an inline temp holding a `var T` call result (`s[i]`)
         # was never judged as a location for a local either.
@@ -6320,6 +6369,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     else:
       invalidateFactsAbout(c.facts, getVarId(c, root))
       invalidateDerivedFrom(c, root)
+  call.slice = slice
   call.mutated = mutatedRoots
   if mutatesUnknown:
     invalidateAllDerived(c)
@@ -9629,7 +9679,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     # Check borrow conflicts: passing a borrowed path to a var param is a mutation.
     n.into:
       if borrowMode(c, n).isTracked:
-        checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
+        checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower, slice = call.slice)
       # The location's contents are now unknown: every fact we knew about it is
       # stale. Dropping them is what makes e.g. `move(a)` correctly forget the
       # `a != nil` proof — `a` was passed by `haddr` and reset to a moved-from

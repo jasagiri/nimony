@@ -1,0 +1,4 @@
+tests/nimony/borrows/tdisjoint_views_errors.nim(4, 11) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tdisjoint_views_errors.nim(10, 11) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tdisjoint_views_errors.nim(17, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tdisjoint_views_errors.nim(26, 11) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
