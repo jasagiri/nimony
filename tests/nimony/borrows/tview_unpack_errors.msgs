@@ -1,0 +1,3 @@
+tests/nimony/borrows/tview_unpack_errors.nim(10, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_unpack_errors.nim(18, 16) Error: borrow of 'a' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_unpack_errors.nim(30, 4) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

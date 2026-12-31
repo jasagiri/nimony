@@ -1,0 +1,3 @@
+tests/nimony/borrows/tview_ref_alias_errors.nim(11, 16) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_alias_errors.nim(17, 19) Error: borrow of 'xs' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_alias_errors.nim(21, 16) Error: borrow of 'input' escapes the proc; a parameter borrow can only escape via the result [pass --verbose for the Final IR]

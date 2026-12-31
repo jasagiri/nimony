@@ -1,0 +1,3 @@
+tests/nimony/cps/tdelay_view_ref_errors.nim(11, 16) Error: `delay` hands `consume` to a scheduler, so its continuation can outlive this frame; parameter `x: ref Reader.Obj not nil` would alias a location that is already gone. Pass the owned data instead
+tests/nimony/cps/tdelay_view_ref_errors.nim(12, 16) Error: `delay` hands `f` to a scheduler, so its continuation can outlive this frame; parameter `x: ref Reader.Obj not nil` would alias a location that is already gone. Pass the owned data instead
+tests/nimony/cps/tdelay_view_ref_errors.nim(13, 16) Error: `delay` hands `store` to a scheduler, so its continuation can outlive this frame; parameter `x: sink ref Reader.Obj not nil` would alias a location that is already gone. Pass the owned data instead

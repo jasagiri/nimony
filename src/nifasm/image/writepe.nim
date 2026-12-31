@@ -67,10 +67,8 @@ proc writeExe*(a: var GenContext; outfile: string) =
     if labelPos.hasKey(it.labelId):
       absSites.add pe.AbsSite(inData: false, pos: labelPos.getOrQuit(it.labelId) + it.blobOff)
 
-  # The patch hook below runs inside `writePE`, so it cannot capture the `var
-  # GenContext` itself — take the site lists it needs (cheap ref-counted seqs) and a
-  # pointer to the code buffer, all of which ARE capturable.
-  let codeBuf = addr a.buf
+  # Capture only the site lists. The hook gets the writable buffers
+  # from writePE once their layout is known.
   let gvarSites = a.gvarSites
   let bssSymInits = a.bssSymInits
   let rodataSymInits = a.rodataSymInits
@@ -86,7 +84,8 @@ proc writeExe*(a: var GenContext; outfile: string) =
     of skGvar: lay.imageBase + lay.dataRva.uint64 + sym.size.uint64
     else: 0'u64
 
-  proc patchAddrs(lay: pe.PeLayout) {.closure.} =
+  proc patchAddrs(lay: pe.PeLayout; code: var Buffer;
+                  dataImage: var seq[byte]) {.closure.} =
     ## Bake every address that only the final layout determines. The ELF twin of this
     ## lives in `writeElf`; both are driven by the same three site lists.
     # Each global's RIP-relative `lea` placeholder: a 7-byte instruction with a disp32
@@ -96,7 +95,7 @@ proc writeExe*(a: var GenContext; outfile: string) =
       let targetRva = lay.dataRva + uint32(sym.size)
       let disp = int32(int64(targetRva) - int64(instrRva + 7))
       for i in 0 ..< 4:
-        codeBuf[].data[pos + 3 + i] = byte((disp shr (8 * i)) and 0xFF)
+        code.data[pos + 3 + i] = byte((disp shr (8 * i)) and 0xFF)
     # Function-pointer hooks (`gExitFlush = nimNoopFlush`) — an absolute address in a
     # global's slot; without this the slot stays zero and the indirect call jumps to 0.
     for it in bssSymInits:
@@ -111,8 +110,8 @@ proc writeExe*(a: var GenContext; outfile: string) =
       let sitePos = labelPos.getOrQuit(it.labelId) + it.blobOff
       let v = symVaddr(lay, it.sym)
       for i in 0 ..< it.size:
-        if sitePos + i < codeBuf[].data.len:
-          codeBuf[].data[sitePos + i] = byte((v shr (8 * i)) and 0xFF)
+        if sitePos + i < code.data.len:
+          code.data[sitePos + i] = byte((v shr (8 * i)) and 0xFF)
 
   # The synthesized process entry, if any (see `setupWinEntry`); otherwise the image
   # starts at the first byte of `.text`, which is the entry proc.

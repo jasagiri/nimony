@@ -1,0 +1,1 @@
+tests/nimony/errmsgs/titer_value_seq_view.nim(6, 21) Error: an iterator value can outlive the `for` loop that calls it, so its parameter `x: sink seq[openArray[int64]]` would alias a location that is already gone. Pass owned data, or loop over the iterator directly

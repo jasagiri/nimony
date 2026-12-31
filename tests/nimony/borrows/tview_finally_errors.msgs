@@ -1,0 +1,2 @@
+tests/nimony/borrows/tview_finally_errors.nim(6, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_finally_errors.nim(16, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,5 @@
+tests/nimony/borrows/tview_callback_fields_errors.nim(14, 10) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_callback_fields_errors.nim(15, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_callback_fields_errors.nim(27, 8) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_callback_fields_errors.nim(42, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_callback_fields_errors.nim(53, 8) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

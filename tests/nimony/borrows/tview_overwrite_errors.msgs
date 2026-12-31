@@ -1,0 +1,2 @@
+tests/nimony/borrows/tview_overwrite_errors.nim(7, 5) Error: 'b' is borrowed by the right-hand side and cannot be overwritten [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_overwrite_errors.nim(13, 4) Error: 'a' is borrowed by the right-hand side and cannot be overwritten [pass --verbose for the Final IR]

@@ -1,0 +1,7 @@
+tests/nimony/borrows/tview_tuple_result_errors.nim(10, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_tuple_result_errors.nim(16, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_tuple_result_errors.nim(22, 10) Error: borrow of 'data' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_tuple_result_errors.nim(27, 12) Error: borrow of 'data' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_tuple_result_errors.nim(26, 15) Error: borrow of 'data' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_tuple_result_errors.nim(37, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_tuple_result_errors.nim(38, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]

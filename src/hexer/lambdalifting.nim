@@ -821,10 +821,11 @@ proc refuseBorrowingIterValue(iterSym: SymId; info: NifLineInfo) =
     params = sub(params)
     while params.hasMore:
       let p = takeLocal(params, SkipFinalParRi)
-      if p.typ.typeKind in {MutT, OutT, VarargsT} or isViewType(p.typ.skipModifier):
+      if borrowsFrameParam(p.typ):
+        let hint = if borrowsByValue(p.typ): "Pass owned data" else: "Take it by value"
         refuse info, "an iterator value can outlive the `for` loop that calls it, so its parameter `" &
           asNimCode(p.name.symId) & ": " & typeToString(p.typ) &
-          "` would alias a location that is already gone. Take it by value, or loop over the iterator directly"
+          "` would alias a location that is already gone. " & hint & ", or loop over the iterator directly"
 
 proc emitIterJoin(c: var Context; dest: var TokenBuf; maker: string; iterSym: SymId;
                   info: NifLineInfo) =
@@ -901,7 +902,9 @@ proc genEnvLocal(c: var Context; dest: var TokenBuf; owner: SymId; needsHeap: bo
     # Otherwise, we need to init the environment via the `=wasMoved` hooks:
     var fields: seq[SymId] = @[]
     for _, field in c.currentProc.localToEnv:
-      if field.objType == c.currentProc.env.typ:
+      # A captured alias is a pointer slot. The parameter binding
+      # initializes it directly. A hook for T would expect a T here.
+      if field.objType == c.currentProc.env.typ and field.typ.typeKind notin {MutT, OutT, LentT}:
         fields.add field.field
     if link.field != SymId(0): fields.add link.field
     for field in fields:
@@ -1441,7 +1444,7 @@ proc treParams(c: var Context; dest, init: var TokenBuf; n: var Cursor; doAddEnv
         # parameter might have been captured:
         let fld = c.currentProc.localToEnv.getOrDefault((c.envTypeForProc(routine), name))
         if fld.field != SymId(0):
-          # XXX Check here for memory safety violations: Cannot capture a `var T` parameter
+          # contracts_fir checks whether a borrowed parameter can escape.
           # We're emitting `<env>.<field> = <param>` into the
           # body-prologue (treProcBody splices `init` after the env-local
           # decl). `c.currentProc.env` isn't usable yet — it'll be set up by

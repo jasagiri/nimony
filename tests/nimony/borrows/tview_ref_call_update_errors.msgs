@@ -1,0 +1,3 @@
+tests/nimony/borrows/tview_ref_call_update_errors.nim(15, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_call_update_errors.nim(23, 16) Error: borrow of 'x' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_call_update_errors.nim(31, 3) Error: 'y' is borrowed and cannot be mutated [pass --verbose for the Final IR]

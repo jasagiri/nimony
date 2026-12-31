@@ -1557,6 +1557,14 @@ proc checkVarResultSignature(c: var SemContext; dest: var TokenBuf; beforeParams
     let params = readonlyCursorAt(dest, beforeParams)
     var ret = params
     skip ret
+    # A backwards array index borrows exactly one element. Keep the
+    # signature check for plain scalars and unrelated result types.
+    if EstablishesBorrowP in c.routine.pragmas and ret.typeKind == MutT and
+        params.isParamsTag:
+      let first = params.childCursor
+      if first.hasMore and first.substructureKind == ParamU:
+        let typ = asLocal(first).typ
+        if typ.typeKind == ArrayT and sameTrees(typ.childCursor, ret.childCursor): return
     let info = ret.info
     let msg = checkVarResultSource(params, ret).msg
     if msg.len > 0:
@@ -2320,6 +2328,9 @@ proc holdsByValue(t: Cursor; target: SymId; visited: var HashSet[SymId]): bool =
   ## generic body a view is also an invocation of a `.view` generic, such as
   ## `openArray[T]`; a field of type `T` is decided per instance.
   result = false
+  # A seq owns its buffer, but a copy of its enclosing object also
+  # copies any view descriptors stored in that buffer.
+  if target == SymId(0) and isSeqOfInlineViews(t): return true
   if t.kind == Symbol:
     let s = t.symId
     if s == target: return true
@@ -2390,10 +2401,10 @@ proc markHasView(c: var SemContext; dest: var TokenBuf; declStart, typeStart: in
   ## does not become a `.view` itself: a `var` of it is an ordinary pointer
   ## (see `varIsTheView`), so its other fields stay writable. A generic
   ## instance is decided here too, as whether `Option[T]` holds a view depends
-  ## on `T`. The inner object of a `ref object` lives on the heap and is not
-  ## checked.
+  ## on `T`. Mark the inner object too: copying a ref keeps the holder
+  ## alive, but not the data behind a view stored inside it.
   let body = readonlyCursorAt(dest, typeStart)
-  if body.typeKind notin {ObjectT, DistinctT} or c.refObjOwners.hasKey(sym):
+  if body.typeKind notin {ObjectT, DistinctT}:
     return
   var pragmasPos = declStart + tokenWidth(readonlyCursorAt(dest, declStart))
   for i in 0 ..< 3: # name, export marker, generic params

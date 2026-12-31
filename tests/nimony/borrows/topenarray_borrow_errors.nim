@@ -145,3 +145,14 @@ proc viewReadAfterSink =
   discard view[0]
 
 viewReadAfterSink()
+
+proc mutableSlice =
+  var a = @[1, 2]
+  var b = @[3]
+  var v = toMutOpenArray(a)
+  let part = v.toMutOpenArray(1, 1)
+  v = toMutOpenArray(b)
+  a.add 4
+  discard part[0]
+
+mutableSlice()

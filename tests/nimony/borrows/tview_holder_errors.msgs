@@ -4,3 +4,5 @@ tests/nimony/borrows/tview_holder_errors.nim(29, 3) Error: 's' is borrowed and c
 tests/nimony/borrows/tview_holder_errors.nim(35, 3) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_holder_errors.nim(41, 3) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/tview_holder_errors.nim(46, 18) Error: borrow of 's' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_holder_errors.nim(61, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_holder_errors.nim(66, 12) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]

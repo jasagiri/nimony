@@ -1,0 +1,5 @@
+tests/nimony/borrows/tview_literal_errors.nim(6, 39) Error: borrow of a temporary escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_literal_errors.nim(7, 36) Error: borrow of a temporary escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_literal_errors.nim(8, 41) Error: borrow of a temporary escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_literal_errors.nim(9, 33) Error: borrow of a temporary escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_literal_errors.nim(14, 9) Error: borrow of a temporary escapes its scope; it does not live long enough [pass --verbose for the Final IR]
