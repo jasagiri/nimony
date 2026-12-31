@@ -10,6 +10,8 @@ type
   ViewReads = object
     holders, blocked: HashSet[SymId]
     parents: Table[SymId, SymId] # a child also keeps its parent alive
+    conversions: Table[SymId, int] # hidden openArray temp -> initializer
+    bounded: HashSet[int]
     elements: Table[SymId, SymId] # compiler-generated lent/var temp -> view
     safe: HashSet[int] # validated occurrence of a view symbol
     nodes: seq[ViewNode]
@@ -89,6 +91,8 @@ proc collectViewLocals(r: var ViewReads; n: Cursor) =
       let source = viewReceiver(d.val)
       if source.isSymbol:
         let op = viewOperation(d.val)
+        if op == "toOpenArray" and d.val.exprKind == HcallX and hasPragma(d.pragmas, InlineP):
+          r.conversions[name] = toUniqueId(d.val)
         if d.pragmas.isDotToken and
             ((op in ["toOpenArray", "toMutOpenArray"] and isArrayView(d.typ)) or
              op in ["borrowMut", "reborrow", "splitAtMut"]):
@@ -103,6 +107,13 @@ proc collectViewLocals(r: var ViewReads; n: Cursor) =
           r.safe.incl toUniqueId(source)
   elif n.exprKind in CallKinds:
     let arg = viewReceiver(n)
+    if arg.isSymbol and arg.symId in r.conversions and viewOperation(n) == "toOpenArray":
+      # A hidden receiver has one consumer. A slice reads only its own
+      # bounds, so perform the check at that call, after both bounds.
+      var first = n.childCursor
+      skip first
+      if first.isSymbol and not cursorIsNil(sliceBounds(first, false).last):
+        r.bounded.incl r.conversions.getOrQuit(arg.symId)
     if arg.isSymbol and arg.symId in r.holders and viewOperation(n) in ["len", "[]="]:
       r.safe.incl toUniqueId(arg)
   elif n.finalIrKind == UnknownV:
@@ -258,6 +269,7 @@ proc planLastViewReads(c: var FirContext; body: Cursor) =
   if body.stmtKind != StmtsS: return
   var r = ViewReads()
   r.collectViewLocals(body)
+  c.p.boundedConversions = move r.bounded
   if r.holders.len == 0: return
   discard r.viewGraph(body, -1, -1, -1)
   if r.incomplete: return
