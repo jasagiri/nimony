@@ -89,6 +89,7 @@ type
     file: FileId
     currInd*: int32
     indStack: seq[int32]
+    inNamedResult*: int    ## `from` ends a routine result type
     inPragma*: int         ## `{.` ... `.}` nesting; a pragma has no indentation
     prevKind*: TokKind     ## the token before `tok`; `tkInvalid` at the start
     filterFailed*: bool    ## a source filter reported an error
@@ -495,7 +496,8 @@ func getPrecedence*(p: Parser): int {.inline.} =
   ## precedence" is a fact about Nim's operators and not about precedence
   ## climbing. Without it `echo $kind, "a"` parsed as `(infix $ echo kind)`
   ## and then stalled on the comma.
-  if isUnary(p.tok): -10 else: getPrecedence(p.tok)
+  if isUnary(p.tok) or (p.inNamedResult != 0 and p.tok.kind == tkFrom): -10
+  else: getPrecedence(p.tok)
 func isRightAssoc*(p: Parser): bool {.inline.} = isRightAssoc(p.tok)
 
 # --------------------------------------------------------------- the tree
@@ -965,8 +967,21 @@ proc addParams(p: var Parser; c: Node; info: NifLineInfo) =
   else:
     p.append c
 
+proc addResultPragmas(p: var Parser; sources, pragmas: Node) =
+  ## Keep a source clause in the same slot for a declaration and its type.
+  if sources.isEmpty:
+    p.append pragmas
+  elif pragmas.isEmpty:
+    let ps = openNode(p)
+    p.append sources
+    closeNode p, ps, PragmasL, sources.info
+  else:
+    sources.next = pragmas.down
+    pragmas.down = sources
+    p.append pragmas
+
 proc procLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
-  ## An anonymous routine, parsed as `params ret pragmas body` with `.` for
+  ## An anonymous routine, parsed as `params ret sources pragmas body` with `.` for
   ## each one that is absent. With a body it is a lambda,
   ## `(proc . . . . params ret pragmas . body)`, and `(params)` is always there.
   ## Without one it is a type, and a type keeps what the source had: nothing
@@ -976,14 +991,15 @@ proc procLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
   if p.failed: return
   let params = kids[0]
   let ret = kids[1]
-  let pragmas = kids[2]
-  let body = kids[3]
+  let sources = kids[2]
+  let pragmas = kids[3]
+  let body = kids[4]
   if not body.isEmpty:
     let x = openNode(p)
     for i in 0 .. 3: emitEmpty p
     addParams p, params, m.info
     p.append ret
-    p.append pragmas
+    addResultPragmas p, sources, pragmas
     emitEmpty p
     p.append body
     closeNode p, x, keyword, m.info
@@ -991,20 +1007,31 @@ proc procLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
     let t = if keyword == IteratorL: ItertypeL else: ProctypeL
     let x = openNode(p)
     let hasSig = not params.isEmpty or not ret.isEmpty
-    if hasSig or not pragmas.isEmpty:
+    if hasSig or not pragmas.isEmpty or not sources.isEmpty:
       for i in 0 .. 3: emitEmpty p
       if hasSig:
         addParams p, params, m.info
         p.append ret
       else:
         emitEmpty p
-      p.append pragmas
+      addResultPragmas p, sources, pragmas
       emitEmpty p
       emitEmpty p
     closeNode p, x, t, m.info
 
+proc resultSourceLayout*(p: var Parser; m: Mark) =
+  ## Lower the surface `from a` or `from (a, b)` to a single native pragma.
+  let sources = takeTail(p, m)
+  if p.failed: return
+  let kv = openNode(p)
+  emitIdent p, "establishesBorrow", m.info
+  let names = openNode(p)
+  for source in sources: p.append source
+  if sources.len > 1: closeNode p, names, TupL, m.info
+  closeNode p, kv, KvL, m.info
+
 proc routineLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
-  ## A named routine, parsed as `name x pattern typevars params ret pragmas
+  ## A named routine, parsed as `name x pattern typevars params ret sources pragmas
   ## body`: `(keyword name x pattern typevars params ret pragmas . body)`,
   ## with the effects slot nifler reserves and `(params)` always present.
   let kids = takeTail(p, m)
@@ -1014,9 +1041,11 @@ proc routineLayout*(p: var Parser; m: Mark; keyword: NiflerKind) =
   for i in 0 .. 3: p.append kids[i]
   addParams p, kids[4], NoLineInfo
   p.append kids[5]
-  p.append kids[6]
+  let sources = kids[6]
+  let pragmas = kids[7]
+  addResultPragmas p, sources, pragmas
   emitEmpty p
-  p.append kids[7]
+  p.append kids[8]
   closeNode p, x, keyword, info
 func hexVal(c: char): uint64 {.inline.} =
   if c <= '9': uint64(ord(c) - ord('0'))

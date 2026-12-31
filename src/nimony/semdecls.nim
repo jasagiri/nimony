@@ -1838,7 +1838,7 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
                                returnTypeStart, returnTypeInfo):
         returnType = typeToCursor(c, dest, returnTypeStart)
       c.routine.returnType = returnType
-      var crucial = CrucialPragma(sym: symId)
+      var crucial = CrucialPragma(sym: symId, paramsAt: beforeParams)
       let beforePragmas = dest.len
       semPragmas c, dest, it.n, crucial, kind
       if isAnon and kind == IteratorY and AutoClosuresFeature in c.features and
@@ -1886,6 +1886,11 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
           interruptSignatureError(dest, beforeParams)
         elif kind notin {TemplateY, MacroY} and bareVarargsInside(dest, beforeParams):
           BareVarargsErr
+        elif EstablishesBorrowP in crucial.flags:
+          var body = it.n
+          skip body # effects
+          resultSourcesError(c, dest, beforeParams,
+            kind in {ProcY, FuncY} and not body.isDotToken, crucial)
         else:
           ""
       if it.n.isDotToken:

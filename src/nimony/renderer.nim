@@ -1090,6 +1090,7 @@ proc gtype(g: var SrcGen, n: var Cursor, c: Context) =
           skip n # export marker
           skip n # pattern
           skip n # generics
+        let params = n
         if n.substructureKind == ParamsU:
           put(g, tkParLe, "(")
           n.into:
@@ -1136,7 +1137,29 @@ proc gtype(g: var SrcGen, n: var Cursor, c: Context) =
           shown.addParLe PragmasU, n.info
           var p = n
           p.loopInto:
-            if callConvKind(p) == Nimcall: skip p
+            if callConvKind(p) == Nimcall:
+              skip p
+            elif p.pragmaKind == EstablishesBorrowP and sub(p).hasMore and
+                sub(p).kind == IntLit and params.substructureKind == ParamsU:
+              # The serialized contract uses positions. In a diagnostic
+              # show the source names from this particular signature.
+              var positions = sub(p)
+              let grouped = not isLastSon(positions)
+              put(g, tkSpaces, Space)
+              putWithSpace(g, tkFrom, "from")
+              if grouped: put(g, tkParLe, "(")
+              while positions.hasMore:
+                var formal = sub(params)
+                for i in 0 ..< int(positions.intVal):
+                  if not formal.hasMore: break
+                  skip formal
+                if formal.hasMore:
+                  var name = asLocal(formal).name
+                  gsub(g, name, c)
+                skip positions
+                if positions.hasMore: putWithSpace(g, tkComma, ",")
+              if grouped: put(g, tkParRi, ")")
+              skip p
             else: shown.takeTree p
           shown.addParRi()
           skip n

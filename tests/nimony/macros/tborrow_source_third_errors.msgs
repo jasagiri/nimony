@@ -1,0 +1,1 @@
+tests/nimony/macros/tborrow_source_third_errors.nim(3, 1) Error: borrow of 'third' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
