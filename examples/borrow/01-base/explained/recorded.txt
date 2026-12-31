@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 01-base 1
+gate B 7
+next 5
+$ examples/borrow/try.sh run 01-base 2
+gate B 7
+next 5
+$ examples/borrow/try.sh reject 01-base
+examples/borrow/01-base/step2.nim(25, 9) Error: 'log' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一つの列を選んだとき、ほかの列も変更できないままか</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>一つの列を選んだとき、ほかの列も変更できないままか</h1>
+<blockquote>
+<p>想定読者: Nim を読めて、<code>openArray</code> を知っている人。Nimony の借用の説明は読んでいない (聞いて確かめたのではなく、そう想定した)。省いたもの: 検査の内部のしくみ。目安: 3 分。</p>
+</blockquote>
+<p><a href="index.html">English</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/03-core">ソース</a></p>
+<p><strong>そうはならない。貸し出しが残るのは、選んだ view の出どころになりうる配列だけ。</strong></p>
+<h2>一枚で</h2>
+<figure role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 544 447" width="544" height="447" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="544" height="447" fill="#ffffff"/>
+<rect x="16" y="90" width="22" height="343" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="90" width="22" height="343" fill="#ffffff" stroke="#57606a"/>
+<rect x="84" y="90" width="22" height="343" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="108" width="22" height="63" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="84" y="108" width="22" height="219" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="50" y="179" width="22" height="254" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 90 V17 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">faulty</text>
+<path d="M61 90 V37 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">repaired</text>
+<path d="M95 90 V57 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="62" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">times</text>
+<text x="132" y="121" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var channels = [Channel(samples: faulty, times:</text>
+<text x="132" y="140" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  times),</text>
+<text x="132" y="160" font-size="14" fill="#57606a" xml:space="preserve">すべての列の view を並べる</text>
+<text x="132" y="192" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">channels[0].samples = repaired</text>
+<text x="132" y="212" font-size="14" fill="#57606a" xml:space="preserve">故障した列を差し替える</text>
+<text x="132" y="244" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">channels[index].samples</text>
+<text x="132" y="264" font-size="14" fill="#57606a" xml:space="preserve">ブロックの外に出るのは測定値だけ</text>
+<text x="132" y="296" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">faulty.add 1</text>
+<text x="132" y="316" font-size="14" fill="#57606a" xml:space="preserve">差し替え済み</text>
+<text x="132" y="348" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">times.add 300</text>
+<text x="132" y="368" font-size="14" fill="#57606a" xml:space="preserve">選ばれていない</text>
+<text x="132" y="400" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">repaired.add 13</text>
+<text x="132" y="420" font-size="14" fill="#b42318" xml:space="preserve">✗ 選ばれた列かもしれない</text>
+<circle cx="27" cy="292" r="9" fill="#ffffff"/><path d="M22 292 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="95" cy="344" r="9" fill="#ffffff"/><path d="M90 344 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="396" r="9" fill="#ffffff"/><path d="M56 391 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図</figcaption></figure>
+<p>帯は持ち主ごとに一本。青は読み取りの貸し出し中で、誰も変更できない。橙は書き込みの貸し出し中で、借りた側だけが使える。白は空き。× はコンパイラーが断る変更、✓ は通る変更。</p>
+<h2>順に見る</h2>
+<h3>1. 先に写す</h3>
+<p>1 段目は、借用を使わずに動く。代わりに写しが要る。</p>
+<pre><code class="language-nim">proc display(index: int) =
+  var faulty = @[0, 0]
+  var repaired = @[11, 12]
+  var other = @[21, 22]
+  var times = @[100, 200]
+  var selected: seq[int] = @[]
+  block:
+    var channels = [Channel(samples: faulty, times: times),
+                    Channel(samples: other, times: times)]
+    channels[0].samples = repaired
+    for sample in channels[index].samples:
+      selected.add sample
+  faulty.add 1
+  times.add 300
+  echo &quot;channel &quot;, index, &quot; last &quot;, selected[1], &quot; ticks &quot;, times.len
+</code></pre>
+<p>どちらの段も、表示は同じ:</p>
+<pre><code>channel 0 last 12 ticks 3
+channel 1 last 22 ticks 3
+</code></pre>
+<h3>2. 写さずに借りる</h3>
+<p>2 段目では、こうなる:</p>
+<pre><code class="language-nim">proc display(index: int) =
+  var faulty = @[0, 0]
+  var repaired = @[11, 12]
+  var other = @[21, 22]
+  var times = @[100, 200]
+  let selected = block:
+    var channels = [Channel(samples: faulty, times: times),
+                    Channel(samples: other, times: times)]
+    channels[0].samples = repaired
+    channels[index].samples
+  faulty.add 1
+  times.add 300
+  when defined(borrowConflict):
+    repaired.add 13  # rejected
+  echo &quot;channel &quot;, index, &quot; last &quot;, selected[1], &quot; ticks &quot;, times.len
+</code></pre>
+<h3>3. 早すぎる変更</h3>
+<p><code>-d:borrowConflict</code> を付けると、印のある行もコンパイルされ、そこで止まる:</p>
+<pre><code>examples/borrow/03-core/step2.nim(28, 5) Error: &#39;repaired&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>なぜ安全か</h2>
+<p>配列の要素とフィールドのそれぞれに、貸し手の一覧がある。<code>index</code> は動かすまで分からないので、結果には全チャンネルの <code>samples</code> の貸し手、つまり <code>repaired</code> と <code>other</code> が残る。<code>times</code> の貸し手は含まれない。</p>
+<h2>どこまでできるか</h2>
+<ul>
+<li>添字が定数でなければ、読むのは片方だけでも <code>repaired</code> と <code>other</code> の両方が貸し出し中になる。</li>
+<li><code>faulty</code> が空くのは、配列の中のその場所に別の view を入れたから。</li>
+</ul>
+<p>二桁の番号は、<a href="../../README.ja.md">一覧</a>にあるほかの例を指す。</p>
+<h2>理解度チェック</h2>
+<ol>
+<li><code>faulty.add 1</code> の隣に <code>other.add 23</code> を置けるか。</li>
+</ol>
+<details><summary>答え</summary>置けない。<code>index</code> が 1 なら、<code>selected</code> は <code>other</code> を読む。</details><ol start="2">
+<li><code>repaired</code> の行が無かったらどうなるか。</li>
+</ol>
+<details><summary>答え</summary><code>faulty</code> が貸し出し中のままなので、<code>faulty.add 1</code> が断られる。</details><ol start="3">
+<li><code>times</code> が最初に貸し出し中になるのはなぜか。</li>
+</ol>
+<details><summary>答え</summary>ブロックの中のチャンネルが view を持つから。ブロックと一緒に終わる。</details><h2>動かしてみる</h2>
+<p>Nim・C コンパイラ・git・curl を使う:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 03-core 2
+examples/borrow/try.sh reject 03-core
+</code></pre>
+
+
+</main></body>
+</html>

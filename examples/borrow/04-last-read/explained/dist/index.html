@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Can you write as soon as you have read the last value?</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>Can you write as soon as you have read the last value?</h1>
+<blockquote>
+<p>Written for: someone who can read Nim and knows <code>openArray</code>, but has not read about borrowing in Nimony (assumed, not asked). Left out: how the checker works inside. Time: 3 minutes.</p>
+</blockquote>
+<p><a href="index.ja.html">日本語</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/04-last-read">Source</a></p>
+<p><strong>Yes, with <code>lastViewRead</code>. The loan ends at the last read, not at the end of the block.</strong></p>
+<h2>On one page</h2>
+<figure role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 284" width="420" height="284" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="420" height="284" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="220" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="148" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">times</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let laps = times.toOpenArray()</text>
+<text x="64" y="101" font-size="14" fill="#57606a" xml:space="preserve">the view starts</text>
+<text x="64" y="133" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">times.add 0</text>
+<text x="64" y="153" font-size="14" fill="#b42318" xml:space="preserve">✗ three reads follow</text>
+<text x="64" y="185" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let third = laps[2]</text>
+<text x="64" y="205" font-size="14" fill="#57606a" xml:space="preserve">the last value is read</text>
+<text x="64" y="237" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">times.add average</text>
+<text x="64" y="257" font-size="14" fill="#57606a" xml:space="preserve">no block is needed</text>
+<circle cx="27" cy="129" r="9" fill="#ffffff"/><path d="M22 124 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="27" cy="233" r="9" fill="#ffffff"/><path d="M22 233 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent</figcaption></figure>
+<p>One lane per owner. Blue: lent for reading, nobody may change it. Orange: lent for writing, only the borrower may use it. White: free. A cross is a change that the compiler refuses, a tick one that it accepts.</p>
+<h2>Step by step</h2>
+<h3>1. Copy first</h3>
+<p>Step 1 works without any borrowing. The price is the copy.</p>
+<pre><code class="language-nim">proc finish() =
+  var times = @[5, 7, 6]
+  var average = 0
+  block:
+    let laps = times.toOpenArray()
+    average = (laps[0] + laps[1] + laps[2]) div laps.len
+  times.add average
+  echo &quot;pace &quot;, times[3]
+  echo &quot;entries &quot;, times.len
+</code></pre>
+<p>Both steps print the same:</p>
+<pre><code>pace 6
+entries 4
+</code></pre>
+<h3>2. Borrow instead</h3>
+<p>What step 2 has instead:</p>
+<pre><code class="language-nim">proc finish() =
+  var times = @[5, 7, 6]
+  let laps = times.toOpenArray()
+  when defined(borrowConflict):
+    times.add 0  # rejected
+  let first = laps[0]
+  let second = laps[1]
+  let third = laps[2]
+  let average = (first + second + third) div laps.len
+  times.add average
+  echo &quot;pace &quot;, times[3]
+  echo &quot;entries &quot;, times.len
+</code></pre>
+<h3>3. Change it too early</h3>
+<p>With <code>-d:borrowConflict</code> the marked line is compiled, too. The compiler stops there:</p>
+<pre><code>examples/borrow/04-last-read/step2.nim(17, 5) Error: &#39;times&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>Why this is safe</h2>
+<p>The checker looks at what can still run after a line. After <code>third</code> no path leads to another read of an element of <code>laps</code>, so nobody would notice if <code>times</code> moved. <code>laps.len</code> is part of the view itself and does not touch the times.</p>
+<h2>Where it ends</h2>
+<ul>
+<li>It must be turned on with <code>{.feature: &quot;lastViewRead&quot;.}</code>.</li>
+<li>It is for local views of plain values. A view that was stored elsewhere or passed on keeps its loan.</li>
+</ul>
+<p>Two-digit numbers are other examples in <a href="../../README.md">the list</a>.</p>
+<h2>Check yourself</h2>
+<ol>
+<li>What happens if you print <code>laps[0]</code> after <code>times.add average</code>?</li>
+</ol>
+<details><summary>Answer</summary><code>times.add</code> is refused, as a read follows it.</details><ol start="2">
+<li>And in a loop that reads <code>laps</code> in every round?</li>
+</ol>
+<details><summary>Answer</summary>Then the last read of one round is followed by those of the next, so the loan lasts for the whole loop.</details><ol start="3">
+<li>Does the program run faster?</li>
+</ol>
+<details><summary>Answer</summary>No. Only the check changes, the code is the same.</details><h2>Run it</h2>
+<p>With Nim, a C compiler, git and curl:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 04-last-read 2
+examples/borrow/try.sh reject 04-last-read
+</code></pre>
+
+
+</main></body>
+</html>

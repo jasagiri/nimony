@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 20-windows 1
+solo 3 levels, starts at 8
+recorded 6
+$ examples/borrow/try.sh run 20-windows 2
+solo 3 levels, starts at 8
+recorded 6
+$ examples/borrow/try.sh reject 20-windows
+examples/borrow/20-windows/step2.nim(19, 7) Error: 'levels' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "clip",
+  "next",
+  "var job = submitBorrowed(recorder[].toOpenArray(),",
+  "  pool, 0, quiet, 2)",
+  "ワーカーが clip を読む",
+  "recorder = addr next",
+  "ポインターだけが移る",
+  "recorder[].add 7",
+  "次の録音",
+  "original[].add 7",
+  "✗ ワーカーがまだ読む",
+  "original[].setLen 0",
+  "タスクはもう無い"
+ ]
+}

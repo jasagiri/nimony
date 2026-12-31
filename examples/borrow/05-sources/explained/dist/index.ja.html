@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>戻り値がどの引数を読むかを、どう書くか</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>戻り値がどの引数を読むかを、どう書くか</h1>
+<blockquote>
+<p>想定読者: Nim を読めて、<code>openArray</code> を知っている人。Nimony の借用の説明は読んでいない (聞いて確かめたのではなく、そう想定した)。省いたもの: 検査の内部のしくみ。目安: 3 分。</p>
+</blockquote>
+<p><a href="index.html">English</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/05-sources">ソース</a></p>
+<p><strong>シグネチャに <code>from (jazz, rock)</code> と書く。名前を挙げなかった引数は空いたままになる。</strong></p>
+<h2>一枚で</h2>
+<figure role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 493 343" width="493" height="343" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="493" height="343" fill="#ffffff"/>
+<rect x="16" y="90" width="22" height="239" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="90" width="22" height="239" fill="#ffffff" stroke="#57606a"/>
+<rect x="84" y="90" width="22" height="239" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="160" width="22" height="169" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="84" y="160" width="22" height="169" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 90 V17 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">requests</text>
+<path d="M61 90 V37 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">jazz</text>
+<path d="M95 90 V57 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="62" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">rock</text>
+<text x="132" y="121" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let pick: Picker = playlist</text>
+<text x="132" y="141" font-size="14" fill="#57606a" xml:space="preserve">型にも同じ from がある</text>
+<text x="132" y="173" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let queue = pick(requests.toOpenArray(),</text>
+<text x="132" y="192" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  jazz.toOpenArray(), rock.toOpenArray())</text>
+<text x="132" y="212" font-size="14" fill="#57606a" xml:space="preserve">queue は二つのどちらかを読む</text>
+<text x="132" y="244" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">requests.add 0</text>
+<text x="132" y="264" font-size="14" fill="#57606a" xml:space="preserve">from に名前が無い</text>
+<text x="132" y="296" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">jazz.add 43</text>
+<text x="132" y="316" font-size="14" fill="#b42318" xml:space="preserve">✗ queue が読むかもしれない</text>
+<circle cx="27" cy="240" r="9" fill="#ffffff"/><path d="M22 240 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="292" r="9" fill="#ffffff"/><path d="M56 287 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図</figcaption></figure>
+<p>帯は持ち主ごとに一本。青は読み取りの貸し出し中で、誰も変更できない。橙は書き込みの貸し出し中で、借りた側だけが使える。白は空き。× はコンパイラーが断る変更、✓ は通る変更。</p>
+<h2>順に見る</h2>
+<h3>1. 先に写す</h3>
+<p>1 段目は、借用を使わずに動く。代わりに写しが要る。</p>
+<pre><code class="language-nim">proc queueTracks() =
+  var requests = @[1]
+  var jazz = @[41, 42]
+  var rock = @[31, 32, 33]
+  let queue = playlist(requests, jazz, rock)
+  requests.add 0
+  echo &quot;playlist &quot;, queue[0], &quot; &quot;, queue[1]
+  echo &quot;requests &quot;, requests.len
+</code></pre>
+<p>どちらの段も、表示は同じ:</p>
+<pre><code>playlist 41 42
+requests 2
+</code></pre>
+<h3>2. 写さずに借りる</h3>
+<p>2 段目では、こうなる:</p>
+<pre><code class="language-nim">proc queueTracks() =
+  var requests = @[1]
+  var jazz = @[41, 42]
+  var rock = @[31, 32, 33]
+  let pick: Picker = playlist
+  let queue = pick(requests.toOpenArray(), jazz.toOpenArray(), rock.toOpenArray())
+  requests.add 0
+  when defined(borrowConflict):
+    jazz.add 43  # rejected
+  echo &quot;playlist &quot;, queue[0], &quot; &quot;, queue[1]
+  echo &quot;requests &quot;, requests.len
+</code></pre>
+<h3>3. 早すぎる変更</h3>
+<p><code>-d:borrowConflict</code> を付けると、印のある行もコンパイルされ、そこで止まる:</p>
+<pre><code>examples/borrow/05-sources/step2.nim(27, 5) Error: &#39;jazz&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>なぜ安全か</h2>
+<p>呼ぶ側から見えるのはシグネチャだけなので、約束はそこに書く。手続きの中身はその約束と照らし合わせるので、<code>playlist</code> から <code>requests</code> の view を返すと断られる。手続きの型も約束を持つから、変数を通した呼び出しでも守られる。</p>
+<h2>どこまでできるか</h2>
+<ul>
+<li>どちらが選ばれたかは呼ぶ側には分からないので、<code>jazz</code> と <code>rock</code> の両方が貸し出し中になる。</li>
+<li>戻り値が <code>var T</code> のときは、指定できる引数は一つだけ。</li>
+</ul>
+<p>二桁の番号は、<a href="../../README.ja.md">一覧</a>にあるほかの例を指す。</p>
+<h2>理解度チェック</h2>
+<ol>
+<li><code>from (jazz)</code> と書いて <code>rock</code> を返すとどうなるか。</li>
+</ol>
+<details><summary>答え</summary>中身が約束を守らないので、コンパイラーが断る。</details><ol start="2">
+<li><code>from</code> の無い手続きを <code>Picker</code> に入れられるか。</li>
+</ol>
+<details><summary>答え</summary>入れられない。約束が違うから。</details><ol start="3">
+<li>プログラムが動くとき、この一覧は残っているか。</li>
+</ol>
+<details><summary>答え</summary>残っていない。検査のためだけにある。</details><h2>動かしてみる</h2>
+<p>Nim・C コンパイラ・git・curl を使う:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 05-sources 2
+examples/borrow/try.sh reject 05-sources
+</code></pre>
+
+
+</main></body>
+</html>

@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 03-core 1
+channel 0 last 12 ticks 3
+channel 1 last 22 ticks 3
+$ examples/borrow/try.sh run 03-core 2
+channel 0 last 12 ticks 3
+channel 1 last 22 ticks 3
+$ examples/borrow/try.sh reject 03-core
+examples/borrow/03-core/step2.nim(28, 5) Error: 'repaired' is borrowed and cannot be mutated [pass --verbose for the Final IR]

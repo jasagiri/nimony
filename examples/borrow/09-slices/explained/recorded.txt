@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 09-slices 1
+corrected 10 20 12 22
+corrected 1 10 21 12 23
+$ examples/borrow/try.sh run 09-slices 2
+corrected 10 20 12 22
+corrected 1 10 21 12 23
+$ examples/borrow/try.sh reject 09-slices
+examples/borrow/09-slices/step2.nim(17, 22) Error: 'record' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "local",
+  "express",
+  "board[\"local\"] = local.toOpenArray()",
+  "a view under one key",
+  "board[\"express\"] = express.toOpenArray()",
+  "another owner, another key",
+  "board.del(\"local\")",
+  "this view is gone",
+  "local.add 50",
+  "free again",
+  "express.add 55",
+  "✗ still on the board",
+  "after its own del"
+ ]
+}

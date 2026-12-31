@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "requests",
+  "jazz",
+  "rock",
+  "let pick: Picker = playlist",
+  "the type has the same from",
+  "let queue = pick(requests.toOpenArray(),",
+  "  jazz.toOpenArray(), rock.toOpenArray())",
+  "queue reads one of the two",
+  "requests.add 0",
+  "not named in from",
+  "jazz.add 43",
+  "✗ queue may read it"
+ ]
+}

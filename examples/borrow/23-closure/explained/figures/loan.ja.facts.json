@@ -1,0 +1,15 @@
+{
+ "labels": [
+  "points",
+  "let view = points.toOpenArray()",
+  "この回の view",
+  "let score = proc(team: int): int {.closure.} =",
+  "  view[team]",
+  "コールバックが持っていく",
+  "points.add 2",
+  "✗ 後の呼び出しが読む",
+  "echo \"home \", score(0), \", guests \", score(1)",
+  "元の配列を読む",
+  "コールバックはもう無い"
+ ]
+}

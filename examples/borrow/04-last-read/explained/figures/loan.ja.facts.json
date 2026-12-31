@@ -1,0 +1,13 @@
+{
+ "labels": [
+  "times",
+  "let laps = times.toOpenArray()",
+  "view ができる",
+  "times.add 0",
+  "✗ 後に読み取りが三つある",
+  "let third = laps[2]",
+  "最後の値を読む",
+  "times.add average",
+  "ブロックは要らない"
+ ]
+}

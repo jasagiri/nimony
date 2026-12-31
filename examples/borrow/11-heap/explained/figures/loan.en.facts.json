@@ -1,0 +1,21 @@
+{
+ "labels": [
+  "previous",
+  "current",
+  "let screen = Screen(pixels:",
+  "  previous.toOpenArray())",
+  "an object on the heap",
+  "let controls = Controls(desk: screen, remote:",
+  "  screen)",
+  "two ways to the same screen",
+  "let selected = if fromDesk: controls.desk else:",
+  "  controls.remote",
+  "either way, it is that screen",
+  "selected.pixels = current.toOpenArray()",
+  "the switch reaches both",
+  "previous[0] = 0",
+  "free again",
+  "current[0] = 0",
+  "✗ on the screen now"
+ ]
+}

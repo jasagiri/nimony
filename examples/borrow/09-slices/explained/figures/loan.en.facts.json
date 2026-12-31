@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "record[0..1]",
+  "record[2..5]",
+  "let offsets = record.toOpenArray(0, cursor)",
+  "the calibration offsets",
+  "let readings = record.toMutOpenArray(cursor, 5)",
+  "✗ would include the last offset",
+  "inc cursor",
+  "offsets stays as it was",
+  "begins behind the offsets",
+  "readings[i] = readings[i] - offsets[i mod",
+  "  offsets.len]",
+  "read one, change the other"
+ ]
+}

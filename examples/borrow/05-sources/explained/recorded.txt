@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 05-sources 1
+playlist 41 42
+requests 2
+$ examples/borrow/try.sh run 05-sources 2
+playlist 41 42
+requests 2
+$ examples/borrow/try.sh reject 05-sources
+examples/borrow/05-sources/step2.nim(27, 5) Error: 'jazz' is borrowed and cannot be mutated [pass --verbose for the Final IR]

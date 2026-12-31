@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>オブジェクトに、写しの代わりに view を持たせられるか</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>オブジェクトに、写しの代わりに view を持たせられるか</h1>
+<blockquote>
+<p>想定読者: Nim を読めて、<code>openArray</code> を知っている人。Nimony の借用の説明は読んでいない (聞いて確かめたのではなく、そう想定した)。省いたもの: 検査の内部のしくみ。目安: 3 分。</p>
+</blockquote>
+<p><a href="index.html">English</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/02-views">ソース</a></p>
+<p><strong>持たせられる。view がオブジェクトに入り、作った手続きから返り、別の値に置き換わるところまで、コンパイラーが追う。</strong></p>
+<h2>一枚で</h2>
+<figure role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 408" width="510" height="408" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="510" height="408" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="324" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="324" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="88" width="22" height="44" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="50" y="140" width="22" height="200" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">previous</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">buffer</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var screen = Display(current: decode(previous))</text>
+<text x="98" y="121" font-size="14" fill="#57606a" xml:space="preserve">表示は previous を読む</text>
+<text x="98" y="153" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">screen.current = decode(buffer)</text>
+<text x="98" y="173" font-size="14" fill="#57606a" xml:space="preserve">ここからは buffer を読む</text>
+<text x="98" y="205" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">previous.add 9</text>
+<text x="98" y="225" font-size="14" fill="#57606a" xml:space="preserve">もう誰も読んでいない</text>
+<text x="98" y="257" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">buffer.add 8</text>
+<text x="98" y="277" font-size="14" fill="#b42318" xml:space="preserve">✗ まだ表示に使っている</text>
+<text x="98" y="309" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">report(screen.current)</text>
+<text x="98" y="329" font-size="14" fill="#57606a" xml:space="preserve">写さずに表示する</text>
+<text x="98" y="361" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">buffer.add 8</text>
+<text x="98" y="381" font-size="14" fill="#57606a" xml:space="preserve">ブロックが終わった後</text>
+<circle cx="27" cy="201" r="9" fill="#ffffff"/><path d="M22 201 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="253" r="9" fill="#ffffff"/><path d="M56 248 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="61" cy="357" r="9" fill="#ffffff"/><path d="M56 357 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図</figcaption></figure>
+<p>帯は持ち主ごとに一本。青は読み取りの貸し出し中で、誰も変更できない。橙は書き込みの貸し出し中で、借りた側だけが使える。白は空き。× はコンパイラーが断る変更、✓ は通る変更。</p>
+<h2>順に見る</h2>
+<h3>1. 先に写す</h3>
+<p>1 段目は、借用を使わずに動く。代わりに写しが要る。</p>
+<pre><code class="language-nim">proc receive() =
+  var previous = @[6, 10]
+  var buffer = @[7, 12, 14, 16]
+  var screen = Display(current: decode(previous))
+  screen.current = decode(buffer)
+  previous.add 9
+  buffer.add 8
+  report(screen.current)
+  echo &quot;buffer length &quot;, buffer.len
+</code></pre>
+<p>どちらの段も、表示は同じ:</p>
+<pre><code>channel 7 total 42
+buffer length 5
+</code></pre>
+<h3>2. 写さずに借りる</h3>
+<p>2 段目では、こうなる:</p>
+<pre><code class="language-nim">proc receive() =
+  var previous = @[6, 10]
+  var buffer = @[7, 12, 14, 16]
+  block:
+    var screen = Display(current: decode(previous))
+    screen.current = decode(buffer)
+    previous.add 9
+    when defined(borrowConflict):
+      buffer.add 8  # rejected
+    report(screen.current)
+  buffer.add 8
+  echo &quot;buffer length &quot;, buffer.len
+</code></pre>
+<h3>3. 早すぎる変更</h3>
+<p><code>-d:borrowConflict</code> を付けると、印のある行もコンパイルされ、そこで止まる:</p>
+<pre><code>examples/borrow/02-views/step2.nim(36, 7) Error: &#39;buffer&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>なぜ安全か</h2>
+<p><code>decode</code> が返す <code>Packet</code> には view が入っている。その view が引数の中を指すことを検査は知っているので、貸し出しも一緒に移り、二段のオブジェクトの奥の <code>screen</code> まで届く。パケットが置き換わると、<code>previous</code> はすぐに空く。</p>
+<h2>どこまでできるか</h2>
+<ul>
+<li>オブジェクトはバッファより長く生きられない。<code>receive</code> から <code>screen</code> を返すと断られる。</li>
+<li>戻り値がどの引数を読むかは、ここでは決まった規則による。名前で指定できるのは 05 から。</li>
+</ul>
+<p>二桁の番号は、<a href="../../README.ja.md">一覧</a>にあるほかの例を指す。</p>
+<h2>理解度チェック</h2>
+<ol>
+<li>ブロックの中なのに、<code>previous.add 9</code> が通るのはなぜか。</li>
+</ol>
+<details><summary>答え</summary>表示を <code>buffer</code> に切り替えたので、<code>previous</code> を指す view が残っていないから。</details><ol start="2">
+<li>切り替えのときに写されるのは何か。</li>
+</ol>
+<details><summary>答え</summary>チャンネル番号と、場所と長さ。測定値は一つも写さない。</details><ol start="3">
+<li>別の手続きを通して <code>buffer.add 8</code> を呼べば通るか。</li>
+</ol>
+<details><summary>答え</summary>通らない。<code>buffer</code> を <code>var</code> で渡すことも変更とみなされる。</details><h2>動かしてみる</h2>
+<p>Nim・C コンパイラ・git・curl を使う:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 02-views 2
+examples/borrow/try.sh reject 02-views
+</code></pre>
+
+
+</main></body>
+</html>

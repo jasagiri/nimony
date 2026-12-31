@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 467 355" width="467" height="355" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="467" height="355" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="291" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="219" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">points</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let view = points.toOpenArray()</text>
+<text x="64" y="101" font-size="14" fill="#57606a" xml:space="preserve">a view of the round</text>
+<text x="64" y="133" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let score = proc(team: int): int {.closure.} =</text>
+<text x="64" y="152" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  view[team]</text>
+<text x="64" y="172" font-size="14" fill="#57606a" xml:space="preserve">the callback takes it along</text>
+<text x="64" y="204" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">points.add 2</text>
+<text x="64" y="224" font-size="14" fill="#b42318" xml:space="preserve">✗ a later call would read it</text>
+<text x="64" y="256" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">echo "home ", score(0), ", guests ", score(1)</text>
+<text x="64" y="276" font-size="14" fill="#57606a" xml:space="preserve">reads the list itself</text>
+<text x="64" y="308" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">points.add 2</text>
+<text x="64" y="328" font-size="14" fill="#57606a" xml:space="preserve">the callback is gone</text>
+<circle cx="27" cy="200" r="9" fill="#ffffff"/><path d="M22 195 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="27" cy="304" r="9" fill="#ffffff"/><path d="M22 304 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

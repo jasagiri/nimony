@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "album",
+  "var job = submitBorrowed(album.toOpenArray(),",
+  "  pool, 0, sharp, 2)",
+  "ワーカーがアルバムを読む",
+  "discard job.waitBorrowed()",
+  "二枚見て休止",
+  "doAssert job.cancelBorrowed()",
+  "これ以上は読まない",
+  "album.add 55",
+  "✗ 取っ手がまだ view を持つ",
+  "let found = job.finishBorrowed()",
+  "それまでの結果を受け取る",
+  "取っ手はもう無い"
+ ]
+}

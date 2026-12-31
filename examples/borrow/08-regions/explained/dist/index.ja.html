@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一つの配列を、二つの部分に分けて同時に変更できるか</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>一つの配列を、二つの部分に分けて同時に変更できるか</h1>
+<blockquote>
+<p>想定読者: Nim を読めて、<code>openArray</code> を知っている人。Nimony の借用の説明は読んでいない (聞いて確かめたのではなく、そう想定した)。省いたもの: 検査の内部のしくみ。目安: 3 分。</p>
+</blockquote>
+<p><a href="index.html">English</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/08-regions">ソース</a></p>
+<p><strong>両方の区間をまとめて借りる。境界が正しく、重なりも無いときだけ手に入る。</strong></p>
+<h2>一枚で</h2>
+<figure role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 476 322" width="476" height="322" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="476" height="322" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="258" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="167" fill="#ffd8b5" stroke="#9a6700"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">strip</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var zones = strip.tryBorrowDisjoint([(0, stop),</text>
+<text x="64" y="100" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  (start, strip.len)])</text>
+<text x="64" y="120" font-size="14" fill="#57606a" xml:space="preserve">二つとも借りるか、一つも借りないか</text>
+<text x="64" y="152" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">paint(zones.parts[0], zones.parts[1])</text>
+<text x="64" y="172" font-size="14" fill="#57606a" xml:space="preserve">書き手が二人いても重ならない</text>
+<text x="64" y="204" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">strip[0] = 3</text>
+<text x="64" y="224" font-size="14" fill="#b42318" xml:space="preserve">✗ いまは区間の側が使っている</text>
+<text x="64" y="256" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">echo status, " ", strip[0], strip[1], strip[2],</text>
+<text x="64" y="275" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  strip[3], strip[4], strip[5]</text>
+<text x="64" y="295" font-size="14" fill="#57606a" xml:space="preserve">区間はもう無い</text>
+<circle cx="27" cy="200" r="9" fill="#ffffff"/><path d="M22 195 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図</figcaption></figure>
+<p>帯は持ち主ごとに一本。青は読み取りの貸し出し中で、誰も変更できない。橙は書き込みの貸し出し中で、借りた側だけが使える。白は空き。× はコンパイラーが断る変更、✓ は通る変更。</p>
+<h2>順に見る</h2>
+<h3>1. 手作業で確かめる</h3>
+<p>1 段目は何も写さないが、境界をすべて手作業で確かめる。<code>strip</code> には、どの行からも書ける。</p>
+<pre><code class="language-nim">proc light(stop, start: int) =
+  var strip = [0, 0, 0, 0, 0, 0]
+  var status = &quot;lit&quot;
+  if stop &lt; 0 or stop &gt; strip.len or start &lt; 0 or start &gt; strip.len:
+    status = &quot;invalid&quot;
+  elif stop &gt; start:
+    status = &quot;overlap&quot;
+  else:
+    for i in 0 ..&lt; stop: strip[i] = 1
+    for i in start ..&lt; strip.len: strip[i] = 2
+  echo status, &quot; &quot;, strip[0], strip[1], strip[2], strip[3], strip[4], strip[5]
+</code></pre>
+<p>どちらの段も、表示は同じ:</p>
+<pre><code>lit 110222
+lit 111222
+overlap 000000
+invalid 000000
+</code></pre>
+<h3>2. 写さずに借りる</h3>
+<p>2 段目では、こうなる:</p>
+<pre><code class="language-nim">proc light(stop, start: int) =
+  var strip = [0, 0, 0, 0, 0, 0]
+  var status = &quot;lit&quot;
+  block:
+    var zones = strip.tryBorrowDisjoint([(0, stop), (start, strip.len)])
+    case zones.status
+    of regionsReady:
+      paint(zones.parts[0], zones.parts[1])
+      when defined(borrowConflict):
+        strip[0] = 3  # rejected
+    of overlappingRegions: status = &quot;overlap&quot;
+    of invalidBounds: status = &quot;invalid&quot;
+  echo status, &quot; &quot;, strip[0], strip[1], strip[2], strip[3], strip[4], strip[5]
+</code></pre>
+<h3>3. 早すぎる変更</h3>
+<p><code>-d:borrowConflict</code> を付けると、印のある行もコンパイルされ、そこで止まる:</p>
+<pre><code>examples/borrow/08-regions/step2.nim(24, 9) Error: &#39;strip&#39; is borrowed and cannot be mutated [in code expanded from lib/std/system.nim(39, 4)] [pass --verbose for the Final IR]
+</code></pre>
+<h2>なぜ安全か</h2>
+<p>境界は動かすまで分からないので、貸し出す前に、動かしながら確かめる。確かめた後は、区間どうしがぶつかることは無い。<code>MutRegion</code> は自分の長さを知っていて、その外の添字を使うとプログラムが止まる。</p>
+<h2>どこまでできるか</h2>
+<ul>
+<li>状態は必ず見る。失敗したとき、<code>parts</code> は空になっている。</li>
+<li>一か所で二つに切るだけなら、21 の <code>splitAtMut</code> のほうが短い。</li>
+</ul>
+<p>二桁の番号は、<a href="../../README.ja.md">一覧</a>にあるほかの例を指す。</p>
+<h2>理解度チェック</h2>
+<ol>
+<li><code>light(4, 2)</code> は何を表示し、<code>strip</code> の中身はどうなるか。</li>
+</ol>
+<details><summary>答え</summary><code>overlap 000000</code>。一つも点灯していない。</details><ol start="2">
+<li>(0, 3) と (3, 6) は重なるか。</li>
+</ol>
+<details><summary>答え</summary>重ならない。二つ目の数は、含まれない最初の位置。</details><ol start="3">
+<li><code>zones</code> が <code>var</code> なのはなぜか。</li>
+</ol>
+<details><summary>答え</summary><code>paint</code> が区間を通して書くから。区間に書けるのは、その持ち主だけ。</details><h2>動かしてみる</h2>
+<p>Nim・C コンパイラ・git・curl を使う:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 08-regions 2
+examples/borrow/try.sh reject 08-regions
+</code></pre>
+
+
+</main></body>
+</html>

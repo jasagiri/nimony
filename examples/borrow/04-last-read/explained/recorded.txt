@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 04-last-read 1
+pace 6
+entries 4
+$ examples/borrow/try.sh run 04-last-read 2
+pace 6
+entries 4
+$ examples/borrow/try.sh reject 04-last-read
+examples/borrow/04-last-read/step2.nim(17, 5) Error: 'times' is borrowed and cannot be mutated [pass --verbose for the Final IR]

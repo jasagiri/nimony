@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 465" width="510" height="465" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="510" height="465" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="381" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="381" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="88" width="22" height="205" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="50" y="301" width="22" height="150" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">previous</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">current</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let screen = Screen(pixels:</text>
+<text x="98" y="120" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  previous.toOpenArray())</text>
+<text x="98" y="140" font-size="14" fill="#57606a" xml:space="preserve">an object on the heap</text>
+<text x="98" y="172" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let controls = Controls(desk: screen, remote:</text>
+<text x="98" y="191" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  screen)</text>
+<text x="98" y="211" font-size="14" fill="#57606a" xml:space="preserve">two ways to the same screen</text>
+<text x="98" y="243" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let selected = if fromDesk: controls.desk else:</text>
+<text x="98" y="262" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  controls.remote</text>
+<text x="98" y="282" font-size="14" fill="#57606a" xml:space="preserve">either way, it is that screen</text>
+<text x="98" y="314" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">selected.pixels = current.toOpenArray()</text>
+<text x="98" y="334" font-size="14" fill="#57606a" xml:space="preserve">the switch reaches both</text>
+<text x="98" y="366" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">previous[0] = 0</text>
+<text x="98" y="386" font-size="14" fill="#57606a" xml:space="preserve">free again</text>
+<text x="98" y="418" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">current[0] = 0</text>
+<text x="98" y="438" font-size="14" fill="#b42318" xml:space="preserve">✗ on the screen now</text>
+<circle cx="27" cy="362" r="9" fill="#ffffff"/><path d="M22 362 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="414" r="9" fill="#ffffff"/><path d="M56 409 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>

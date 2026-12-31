@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ポインターが別の配列に移ったら、前の配列の view はどうなるか</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>ポインターが別の配列に移ったら、前の配列の view はどうなるか</h1>
+<blockquote>
+<p>想定読者: Nim を読めて、<code>openArray</code> を知っている人。Nimony の借用の説明は読んでいない (聞いて確かめたのではなく、そう想定した)。省いたもの: 検査の内部のしくみ。目安: 3 分。</p>
+</blockquote>
+<p><a href="index.html">English</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/14-pointers">ソース</a></p>
+<p><strong>そのまま使えて、検査も続く。貸し出しは、ポインターでなく配列に付いている。</strong></p>
+<h2>一枚で</h2>
+<figure role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 451 356" width="451" height="356" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="451" height="356" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="272" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="272" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="88" width="22" height="254" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">first</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">next</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let receipt = printer[].toOpenArray()</text>
+<text x="98" y="121" font-size="14" fill="#57606a" xml:space="preserve">ポインター越しに view を作る</text>
+<text x="98" y="153" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">active = addr next</text>
+<text x="98" y="173" font-size="14" fill="#57606a" xml:space="preserve">動くのはポインターだけ</text>
+<text x="98" y="205" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">active[].add 12</text>
+<text x="98" y="225" font-size="14" fill="#57606a" xml:space="preserve">もう別の配列</text>
+<text x="98" y="257" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">adjustment[].add 7</text>
+<text x="98" y="277" font-size="14" fill="#b42318" xml:space="preserve">✗ printer はまだ first を指す</text>
+<text x="98" y="309" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">echo "invoice ", receipt[0] + receipt[1]</text>
+<text x="98" y="329" font-size="14" fill="#57606a" xml:space="preserve">最初の注文のまま</text>
+<circle cx="61" cy="201" r="9" fill="#ffffff"/><path d="M56 201 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="27" cy="253" r="9" fill="#ffffff"/><path d="M22 248 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図</figcaption></figure>
+<p>帯は持ち主ごとに一本。青は読み取りの貸し出し中で、誰も変更できない。橙は書き込みの貸し出し中で、借りた側だけが使える。白は空き。× はコンパイラーが断る変更、✓ は通る変更。</p>
+<h2>順に見る</h2>
+<h3>1. 先に写す</h3>
+<p>1 段目は、借用を使わずに動く。代わりに写しが要る。</p>
+<pre><code class="language-nim">proc checkout() =
+  var first = @[30, 15]
+  var next: seq[int] = @[]
+  var active = addr first
+  var receipt: seq[int] = @[]
+  for price in active[]: receipt.add price
+  active = addr next
+  active[].add 12
+  echo &quot;invoice &quot;, receipt[0] + receipt[1]
+  echo &quot;next order &quot;, next[0]
+</code></pre>
+<p>どちらの段も、表示は同じ:</p>
+<pre><code>invoice 45
+next order 12
+</code></pre>
+<h3>2. 写さずに借りる</h3>
+<p>2 段目では、こうなる:</p>
+<pre><code class="language-nim">proc checkout() =
+  var first = @[30, 15]
+  var next: seq[int] = @[]
+  var active = addr first
+  let printer = active
+  let receipt = printer[].toOpenArray()
+  active = addr next
+  active[].add 12
+  when defined(borrowConflict):
+    let adjustment = printer
+    adjustment[].add 7  # rejected
+  echo &quot;invoice &quot;, receipt[0] + receipt[1]
+  echo &quot;next order &quot;, next[0]
+</code></pre>
+<h3>3. 早すぎる変更</h3>
+<p><code>-d:borrowConflict</code> を付けると、印のある行もコンパイルされ、そこで止まる:</p>
+<pre><code>examples/borrow/14-pointers/step2.nim(22, 5) Error: &#39;first&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>なぜ安全か</h2>
+<p>検査は、それぞれのポインターが何を指しうるかを追う。<code>printer</code> と <code>adjustment</code> が指すのは、レシートが読んでいる <code>first</code>。<code>active</code> も前はそこを指していたが、移った。だから、<code>active</code> を通して <code>next</code> を変えても困らない。</p>
+<h2>どこまでできるか</h2>
+<ul>
+<li>追えるのは、手元の変数から <code>addr</code> で作ったポインターだけ。外から来たものは追わない。</li>
+<li><code>cast</code> を通すと、指す先が分からなくなる。</li>
+</ul>
+<p>二桁の番号は、<a href="../../README.ja.md">一覧</a>にあるほかの例を指す。</p>
+<h2>理解度チェック</h2>
+<ol>
+<li><code>active[].add 12</code> が <code>active = addr next</code> より前にあったらどうなるか。</li>
+</ol>
+<details><summary>答え</summary><code>first</code> を変えることになり、断られる。</details><ol start="2">
+<li>最初の行の後も、レシートに <code>printer</code> は要るか。</li>
+</ol>
+<details><summary>答え</summary>要らない。view 自身が値段の場所を持っている。</details><ol start="3">
+<li>ポインターがあるだけで、貸し出し中になるか。</li>
+</ol>
+<details><summary>答え</summary>ならない。そこから作った view や、借りた場所だけが貸し出しになる。</details><h2>動かしてみる</h2>
+<p>Nim・C コンパイラ・git・curl を使う:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 14-pointers 2
+examples/borrow/try.sh reject 14-pointers
+</code></pre>
+
+
+</main></body>
+</html>

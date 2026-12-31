@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "levels",
+  "var passages = initWindowTable[string,",
+  "  int](levels)",
+  "表が録音を借りる",
+  "if not passages.put(\"intro\", 0, 2) or not",
+  "  passages.put(\"solo\", 2, 5):",
+  "二つの部分に名前を付ける",
+  "levels.add 4",
+  "✗ 表が中を指している",
+  "let solo = passages.getWindow(\"solo\")",
+  "三件分の view",
+  "表はもう無い"
+ ]
+}

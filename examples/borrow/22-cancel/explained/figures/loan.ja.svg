@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 459 407" width="459" height="407" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="459" height="407" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="343" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="271" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">album</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var job = submitBorrowed(album.toOpenArray(),</text>
+<text x="64" y="100" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  pool, 0, sharp, 2)</text>
+<text x="64" y="120" font-size="14" fill="#57606a" xml:space="preserve">ワーカーがアルバムを読む</text>
+<text x="64" y="152" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">discard job.waitBorrowed()</text>
+<text x="64" y="172" font-size="14" fill="#57606a" xml:space="preserve">二枚見て休止</text>
+<text x="64" y="204" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">doAssert job.cancelBorrowed()</text>
+<text x="64" y="224" font-size="14" fill="#57606a" xml:space="preserve">これ以上は読まない</text>
+<text x="64" y="256" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">album.add 55</text>
+<text x="64" y="276" font-size="14" fill="#b42318" xml:space="preserve">✗ 取っ手がまだ view を持つ</text>
+<text x="64" y="308" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let found = job.finishBorrowed()</text>
+<text x="64" y="328" font-size="14" fill="#57606a" xml:space="preserve">それまでの結果を受け取る</text>
+<text x="64" y="360" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">album.add 55</text>
+<text x="64" y="380" font-size="14" fill="#57606a" xml:space="preserve">取っ手はもう無い</text>
+<circle cx="27" cy="252" r="9" fill="#ffffff"/><path d="M22 247 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="27" cy="356" r="9" fill="#ffffff"/><path d="M22 356 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

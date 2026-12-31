@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 14-pointers 1
+invoice 45
+next order 12
+$ examples/borrow/try.sh run 14-pointers 2
+invoice 45
+next order 12
+$ examples/borrow/try.sh reject 14-pointers
+examples/borrow/14-pointers/step2.nim(22, 5) Error: 'first' is borrowed and cannot be mutated [pass --verbose for the Final IR]

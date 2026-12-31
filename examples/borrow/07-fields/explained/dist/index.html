@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Can a field be a way to change someone else&apos;s variable?</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>Can a field be a way to change someone else&#39;s variable?</h1>
+<blockquote>
+<p>Written for: someone who can read Nim and knows <code>openArray</code>, but has not read about borrowing in Nimony (assumed, not asked). Left out: how the checker works inside. Time: 3 minutes.</p>
+</blockquote>
+<p><a href="index.ja.html">日本語</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/07-fields">Source</a></p>
+<p><strong>Yes. A field of type <code>var int</code> writes to the original, and one of type <code>lent int</code> reads it.</strong></p>
+<h2>On one page</h2>
+<figure role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 459 375" width="459" height="375" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="459" height="375" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="291" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="291" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="192" width="22" height="115" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="16" y="88" width="22" height="273" fill="#ffd8b5" stroke="#9a6700"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">available</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">counter.seats</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let counter = Counter(seats: available)</text>
+<text x="98" y="121" font-size="14" fill="#57606a" xml:space="preserve">only counter may use it now</text>
+<text x="98" y="153" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">counter.seats -= 3</text>
+<text x="98" y="173" font-size="14" fill="#57606a" xml:space="preserve">changes available itself</text>
+<text x="98" y="205" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let receipt = Receipt(sold: 3, remaining:</text>
+<text x="98" y="224" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  counter.seats)</text>
+<text x="98" y="244" font-size="14" fill="#57606a" xml:space="preserve">the receipt reads the same seat count</text>
+<text x="98" y="276" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">dec counter.seats</text>
+<text x="98" y="296" font-size="14" fill="#b42318" xml:space="preserve">✗ it would change the receipt</text>
+<text x="98" y="328" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">dec counter.seats</text>
+<text x="98" y="348" font-size="14" fill="#57606a" xml:space="preserve">the receipt is gone</text>
+<circle cx="61" cy="149" r="9" fill="#ffffff"/><path d="M56 149 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="272" r="9" fill="#ffffff"/><path d="M56 267 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="61" cy="324" r="9" fill="#ffffff"/><path d="M56 324 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent</figcaption></figure>
+<p>One lane per owner. Blue: lent for reading, nobody may change it. Orange: lent for writing, only the borrower may use it. White: free. A cross is a change that the compiler refuses, a tick one that it accepts.</p>
+<h2>Step by step</h2>
+<h3>1. Work on a copy</h3>
+<p>Step 1 works on a copy of the number and has to write it back.</p>
+<pre><code class="language-nim">proc sell() =
+  var available = 12
+  block:
+    var counter = Counter(seats: available)
+    counter.seats -= 3
+    block:
+      let receipt = Receipt(sold: 3, remaining: counter.seats)
+      echo &quot;sold &quot;, receipt.sold, &quot;, seats left &quot;, receipt.remaining
+    dec counter.seats
+    available = counter.seats
+  echo &quot;after next sale &quot;, available
+</code></pre>
+<p>Both steps print the same:</p>
+<pre><code>sold 3, seats left 9
+after next sale 8
+</code></pre>
+<h3>2. Borrow instead</h3>
+<p>What step 2 has instead:</p>
+<pre><code class="language-nim">proc sell() =
+  var available = 12
+  block:
+    let counter = Counter(seats: available)
+    counter.seats -= 3
+    block:
+      let receipt = Receipt(sold: 3, remaining: counter.seats)
+      when defined(borrowConflict):
+        dec counter.seats  # rejected
+      echo &quot;sold &quot;, receipt.sold, &quot;, seats left &quot;, receipt.remaining
+    dec counter.seats
+  echo &quot;after next sale &quot;, available
+</code></pre>
+<h3>3. Change it too early</h3>
+<p>With <code>-d:borrowConflict</code> the marked line is compiled, too. The compiler stops there:</p>
+<pre><code>examples/borrow/07-fields/step2.nim(26, 20) Error: &#39;counter&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>Why this is safe</h2>
+<p>There is one seat count and no copy to write back. A <code>var</code> field is an exclusive loan: while <code>counter</code> lives, <code>available</code> cannot be touched directly. From it you can lend a reading field, and until that ends <code>counter</code> may not write either.</p>
+<h2>Where it ends</h2>
+<ul>
+<li>It must be turned on with <code>{.feature: &quot;borrowedFields&quot;.}</code>.</li>
+<li>An object with such a field cannot be stored where it outlives the variable.</li>
+</ul>
+<p>Two-digit numbers are other examples in <a href="../../README.md">the list</a>.</p>
+<h2>Check yourself</h2>
+<ol>
+<li>What does <code>echo available</code> print right after the block?</li>
+</ol>
+<details><summary>Answer</summary>8: three seats and then one were sold out of 12.</details><ol start="2">
+<li>Why does <code>counter</code> work although it is a <code>let</code>?</li>
+</ol>
+<details><summary>Answer</summary>What is fixed is where <code>seats</code> leads. The number there may change.</details><ol start="3">
+<li>What could go wrong in step 1 that cannot here?</li>
+</ol>
+<details><summary>Answer</summary>Forgetting <code>available = counter.seats</code>.</details><h2>Run it</h2>
+<p>With Nim, a C compiler, git and curl:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 07-fields 2
+examples/borrow/try.sh reject 07-fields
+</code></pre>
+
+
+</main></body>
+</html>

@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "available",
+  "counter.seats",
+  "let counter = Counter(seats: available)",
+  "only counter may use it now",
+  "counter.seats -= 3",
+  "changes available itself",
+  "let receipt = Receipt(sold: 3, remaining:",
+  "  counter.seats)",
+  "the receipt reads the same seat count",
+  "dec counter.seats",
+  "✗ it would change the receipt",
+  "the receipt is gone"
+ ]
+}

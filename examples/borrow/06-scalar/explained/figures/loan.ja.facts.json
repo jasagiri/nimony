@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "frames",
+  "let preview = Preview(frame:",
+  "  frames.borrowAt(index))",
+  "一枚を指すか、空",
+  "if not preview.frame.hasValue:",
+  "見る前に確かめる",
+  "frames.add Frame(number: 3, pixels: [9, 10, 11,",
+  "  12])",
+  "✗ プレビューがまだ読む",
+  "echo \"frame \", preview.frame.get.number, \", first",
+  "  pixel \", preview.frame.get.pixels[0]",
+  "画素は写していない"
+ ]
+}

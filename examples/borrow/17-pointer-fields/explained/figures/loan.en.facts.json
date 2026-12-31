@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "watch.lap",
+  "watch.runner",
+  "let card = Card(time: display.lap)",
+  "the card reads the watch",
+  "inc watch.runner",
+  "another field",
+  "watch.lap = 0",
+  "✗ the card would change",
+  "echo \"lap \", card.time",
+  "still 42",
+  "watch.lap = 43",
+  "the card is gone"
+ ]
+}

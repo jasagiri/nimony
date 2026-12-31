@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 459 284" width="459" height="284" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="459" height="284" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="220" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="148" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">log</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">log.toOpenArray(0, 1), log.toOpenArray(2, 3)]</text>
+<text x="64" y="101" font-size="14" fill="#57606a" xml:space="preserve">入口ごとに一つ、view が二つできる</text>
+<text x="64" y="133" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">log.add 5</text>
+<text x="64" y="153" font-size="14" fill="#b42318" xml:space="preserve">✗ ループがまだ view を読んでいる</text>
+<text x="64" y="185" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">total += n</text>
+<text x="64" y="205" font-size="14" fill="#57606a" xml:space="preserve">ログそのものを読む</text>
+<text x="64" y="237" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">log.add 5</text>
+<text x="64" y="257" font-size="14" fill="#57606a" xml:space="preserve">ブロックが終わった後</text>
+<circle cx="27" cy="129" r="9" fill="#ffffff"/><path d="M22 124 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="27" cy="233" r="9" fill="#ffffff"/><path d="M22 233 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

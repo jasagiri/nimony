@@ -1,0 +1,20 @@
+{
+ "labels": [
+  "faulty",
+  "repaired",
+  "times",
+  "var channels = [Channel(samples: faulty, times:",
+  "  times),",
+  "すべての列の view を並べる",
+  "channels[0].samples = repaired",
+  "故障した列を差し替える",
+  "channels[index].samples",
+  "ブロックの外に出るのは測定値だけ",
+  "faulty.add 1",
+  "差し替え済み",
+  "times.add 300",
+  "選ばれていない",
+  "repaired.add 13",
+  "✗ 選ばれた列かもしれない"
+ ]
+}

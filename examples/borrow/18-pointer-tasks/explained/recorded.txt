@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 18-pointer-tasks 1
+quiet frames 2
+next frames 1
+$ examples/borrow/try.sh run 18-pointer-tasks 2
+quiet frames 2
+next frames 1
+$ examples/borrow/try.sh reject 18-pointer-tasks
+examples/borrow/18-pointer-tasks/step2.nim(29, 7) Error: 'clip' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 22-cancel 1
+looked at 2, sharp 1
+album 7
+$ examples/borrow/try.sh run 22-cancel 2
+looked at 2, sharp 1
+album 7
+$ examples/borrow/try.sh reject 22-cancel
+examples/borrow/22-cancel/step2.nim(23, 7) Error: 'album' is borrowed and cannot be mutated [pass --verbose for the Final IR]

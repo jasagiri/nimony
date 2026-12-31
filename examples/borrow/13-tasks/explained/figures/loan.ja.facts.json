@@ -1,0 +1,18 @@
+{
+ "labels": [
+  "readings",
+  "var daily = submitBorrowed(readings.toOpenArray(),",
+  "  pool, 0, countHot, 2)",
+  "ワーカーが配列を読む",
+  "let checkpoint = daily.waitBorrowed()",
+  "二件読んで休止",
+  "readings.add 34",
+  "✗ 休止は終わりではない",
+  "var urgent = submitOwned(@[26, 35], pool, 0,",
+  "  countHot, 2)",
+  "空いたワーカーが先に処理する",
+  "echo \"daily \", daily.finishBorrowed().value",
+  "休止した所から続ける",
+  "取っ手はもう無い"
+ ]
+}

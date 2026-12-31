@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "fields[0]",
+  "fields[1]",
+  "writeLabel(label(fields), fields[0])",
+  "✗ both are the same element",
+  "writeLabel(fields[0], fields[1])",
+  "write one, read the other",
+  "dest = \"To \"",
+  "the name is untouched",
+  "dest.add name",
+  "and can still be read",
+  "echo fields[0]",
+  "the call is over"
+ ]
+}

@@ -1,0 +1,20 @@
+{
+ "labels": [
+  "faulty",
+  "repaired",
+  "times",
+  "var channels = [Channel(samples: faulty, times:",
+  "  times),",
+  "views of all columns",
+  "channels[0].samples = repaired",
+  "the faulty one is replaced",
+  "channels[index].samples",
+  "only the samples leave the block",
+  "faulty.add 1",
+  "replaced before",
+  "times.add 300",
+  "was not picked",
+  "repaired.add 13",
+  "✗ may be the picked one"
+ ]
+}

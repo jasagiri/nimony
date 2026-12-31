@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 02-views 1
+channel 7 total 42
+buffer length 5
+$ examples/borrow/try.sh run 02-views 2
+channel 7 total 42
+buffer length 5
+$ examples/borrow/try.sh reject 02-views
+examples/borrow/02-views/step2.nim(36, 7) Error: 'buffer' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,19 @@
+{
+ "labels": [
+  "queue[0..1]",
+  "queue[2..3]",
+  "var group = queue.tryBorrowDisjoint([(0,",
+  "  packedEnd), (nextStart, queue.len)])",
+  "重ならない二つの区間",
+  "var task =",
+  "  submitBorrowed(group.parts[0].readView(), pool,",
+  "  0, sum, 1)",
+  "ワーカーは片方を読む",
+  "group.parts[1][0] = group.parts[1][0] + 2",
+  "もう片方は変更できる",
+  "group.parts[0][0] = group.parts[0][0] + 2",
+  "✗ ワーカーが読んでいる",
+  "echo \"packed \", task.finishBorrowed().value",
+  "最後の読み取り"
+ ]
+}

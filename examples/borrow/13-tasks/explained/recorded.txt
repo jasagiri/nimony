@@ -1,0 +1,10 @@
+$ examples/borrow/try.sh run 13-tasks 1
+urgent 1
+daily 3
+stored 7
+$ examples/borrow/try.sh run 13-tasks 2
+urgent 1
+daily 3
+stored 7
+$ examples/borrow/try.sh reject 13-tasks
+examples/borrow/13-tasks/step2.nim(25, 7) Error: 'readings' is borrowed and cannot be mutated [pass --verbose for the Final IR]

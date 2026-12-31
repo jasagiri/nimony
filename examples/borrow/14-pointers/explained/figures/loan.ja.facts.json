@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "first",
+  "next",
+  "let receipt = printer[].toOpenArray()",
+  "ポインター越しに view を作る",
+  "active = addr next",
+  "動くのはポインターだけ",
+  "active[].add 12",
+  "もう別の配列",
+  "adjustment[].add 7",
+  "✗ printer はまだ first を指す",
+  "echo \"invoice \", receipt[0] + receipt[1]",
+  "最初の注文のまま"
+ ]
+}

@@ -1,0 +1,10 @@
+$ examples/borrow/try.sh run 19-dispatch 1
+packed 13
+next 9
+check the split
+$ examples/borrow/try.sh run 19-dispatch 2
+packed 13
+next 9
+check the split
+$ examples/borrow/try.sh reject 19-dispatch
+examples/borrow/19-dispatch/step2.nim(27, 10) Error: 'group' is borrowed and cannot be mutated [pass --verbose for the Final IR]

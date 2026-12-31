@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 408" width="420" height="408" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="420" height="408" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="324" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="324" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="140" width="22" height="148" fill="#ffd8b5" stroke="#9a6700"/>
+<rect x="16" y="88" width="22" height="252" fill="#ffd8b5" stroke="#9a6700"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">deck</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">table</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var table = deck.borrowMut()</text>
+<text x="98" y="121" font-size="14" fill="#57606a" xml:space="preserve">the whole deck as a region</text>
+<text x="98" y="153" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var halves = table.splitAtMut(cut)</text>
+<text x="98" y="173" font-size="14" fill="#57606a" xml:space="preserve">two halves of it</text>
+<text x="98" y="205" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">number(halves.left, 10)</text>
+<text x="98" y="225" font-size="14" fill="#57606a" xml:space="preserve">sees only its own cards</text>
+<text x="98" y="257" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">table[0] = 99</text>
+<text x="98" y="277" font-size="14" fill="#b42318" xml:space="preserve">✗ it is in the left half</text>
+<text x="98" y="309" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">table[0] = 99</text>
+<text x="98" y="329" font-size="14" fill="#57606a" xml:space="preserve">the halves are gone</text>
+<text x="98" y="361" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">deck.add 7</text>
+<text x="98" y="381" font-size="14" fill="#57606a" xml:space="preserve">and so is the table</text>
+<circle cx="61" cy="253" r="9" fill="#ffffff"/><path d="M56 248 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="61" cy="305" r="9" fill="#ffffff"/><path d="M56 305 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="27" cy="357" r="9" fill="#ffffff"/><path d="M22 357 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

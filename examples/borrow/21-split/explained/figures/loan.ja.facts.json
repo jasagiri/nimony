@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "deck",
+  "table",
+  "var table = deck.borrowMut()",
+  "山札全体を区間として借りる",
+  "var halves = table.splitAtMut(cut)",
+  "それを二つに分ける",
+  "number(halves.left, 10)",
+  "自分の札しか見えない",
+  "table[0] = 99",
+  "✗ 左の半分に入っている",
+  "半分どうしはもう無い",
+  "deck.add 7",
+  "table も無くなった"
+ ]
+}

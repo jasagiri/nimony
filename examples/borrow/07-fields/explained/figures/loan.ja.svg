@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 459 375" width="459" height="375" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="459" height="375" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="291" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="291" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="192" width="22" height="115" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="16" y="88" width="22" height="273" fill="#ffd8b5" stroke="#9a6700"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">available</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">counter.seats</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let counter = Counter(seats: available)</text>
+<text x="98" y="121" font-size="14" fill="#57606a" xml:space="preserve">ここからは counter だけが使える</text>
+<text x="98" y="153" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">counter.seats -= 3</text>
+<text x="98" y="173" font-size="14" fill="#57606a" xml:space="preserve">available そのものが変わる</text>
+<text x="98" y="205" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let receipt = Receipt(sold: 3, remaining:</text>
+<text x="98" y="224" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  counter.seats)</text>
+<text x="98" y="244" font-size="14" fill="#57606a" xml:space="preserve">領収書も同じ残席数を読む</text>
+<text x="98" y="276" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">dec counter.seats</text>
+<text x="98" y="296" font-size="14" fill="#b42318" xml:space="preserve">✗ 領収書の数字が変わってしまう</text>
+<text x="98" y="328" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">dec counter.seats</text>
+<text x="98" y="348" font-size="14" fill="#57606a" xml:space="preserve">領収書はもう無い</text>
+<circle cx="61" cy="149" r="9" fill="#ffffff"/><path d="M56 149 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="272" r="9" fill="#ffffff"/><path d="M56 267 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="61" cy="324" r="9" fill="#ffffff"/><path d="M56 324 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

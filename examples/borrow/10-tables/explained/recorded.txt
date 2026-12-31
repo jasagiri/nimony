@@ -1,0 +1,10 @@
+$ examples/borrow/try.sh run 10-tables 1
+local trains 3
+express trains on display 2
+express trains scheduled 3
+$ examples/borrow/try.sh run 10-tables 2
+local trains 3
+express trains on display 2
+express trains scheduled 3
+$ examples/borrow/try.sh reject 10-tables
+examples/borrow/10-tables/step2.nim(22, 5) Error: 'express' is borrowed and cannot be mutated [pass --verbose for the Final IR]

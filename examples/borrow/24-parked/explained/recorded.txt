@@ -1,0 +1,12 @@
+$ examples/borrow/try.sh run 24-parked 1
+serve 10
+kitchen
+serve 20
+dishes 3
+$ examples/borrow/try.sh run 24-parked 2
+serve 10
+kitchen
+serve 20
+dishes 3
+$ examples/borrow/try.sh reject 24-parked
+examples/borrow/24-parked/step2.nim(25, 7) Error: 'items' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "record[0..1]",
+  "record[2..5]",
+  "let offsets = record.toOpenArray(0, cursor)",
+  "補正値の部分",
+  "let readings = record.toMutOpenArray(cursor, 5)",
+  "✗ 最後の補正値まで入ってしまう",
+  "inc cursor",
+  "offsets は変わらない",
+  "補正値の次から始まる",
+  "readings[i] = readings[i] - offsets[i mod",
+  "  offsets.len]",
+  "片方を読み、もう片方を書く"
+ ]
+}

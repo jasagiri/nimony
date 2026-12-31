@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "fields[0]",
+  "fields[1]",
+  "writeLabel(label(fields), fields[0])",
+  "✗ どちらも同じ要素",
+  "writeLabel(fields[0], fields[1])",
+  "片方に書き、もう片方を読む",
+  "dest = \"To \"",
+  "名前には触れない",
+  "dest.add name",
+  "だから、まだ読める",
+  "echo fields[0]",
+  "呼び出しが終わった"
+ ]
+}

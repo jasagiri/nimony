@@ -1,0 +1,12 @@
+{
+ "labels": [
+  "log",
+  "log.toOpenArray(0, 1), log.toOpenArray(2, 3)]",
+  "two views, one per gate",
+  "log.add 5",
+  "✗ the loop still reads a view",
+  "total += n",
+  "reads the log itself",
+  "the block has ended"
+ ]
+}

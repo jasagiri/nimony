@@ -1,0 +1,18 @@
+{
+ "labels": [
+  "plan[0..1]",
+  "plan[2..3]",
+  "let front = desk[].toMutOpenArray(0, 1)",
+  "the first two seats",
+  "desk = addr waiting",
+  "desk leaves, front stays",
+  "let back = coach[].toMutOpenArray(1, 3)",
+  "✗ seat 1 is in both",
+  "let back = coach[].toMutOpenArray(2, 3)",
+  "no seat in common",
+  "front[i] += 10",
+  "change one part",
+  "back[i] += 20",
+  "and the other"
+ ]
+}

@@ -1,0 +1,15 @@
+{
+ "labels": [
+  "strip",
+  "var zones = strip.tryBorrowDisjoint([(0, stop),",
+  "  (start, strip.len)])",
+  "both parts, or none",
+  "paint(zones.parts[0], zones.parts[1])",
+  "two writers, no overlap",
+  "strip[0] = 3",
+  "✗ the zones own it for now",
+  "echo status, \" \", strip[0], strip[1], strip[2],",
+  "  strip[3], strip[4], strip[5]",
+  "the zones are gone"
+ ]
+}

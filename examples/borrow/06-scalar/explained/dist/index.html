@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What do you get when the element you want to look at may not be there?</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>What do you get when the element you want to look at may not be there?</h1>
+<blockquote>
+<p>Written for: someone who can read Nim and knows <code>openArray</code>, but has not read about borrowing in Nimony (assumed, not asked). Left out: how the checker works inside. Time: 3 minutes.</p>
+</blockquote>
+<p><a href="index.ja.html">日本語</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/06-scalar">Source</a></p>
+<p><strong>A <code>Borrowed[T]</code>: a view of one element that can also be empty.</strong></p>
+<h2>On one page</h2>
+<figure role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 492 341" width="492" height="341" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="492" height="341" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="277" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="259" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">frames</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let preview = Preview(frame:</text>
+<text x="64" y="100" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  frames.borrowAt(index))</text>
+<text x="64" y="120" font-size="14" fill="#57606a" xml:space="preserve">one frame, or nothing</text>
+<text x="64" y="152" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">if not preview.frame.hasValue:</text>
+<text x="64" y="172" font-size="14" fill="#57606a" xml:space="preserve">ask before you look</text>
+<text x="64" y="204" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">frames.add Frame(number: 3, pixels: [9, 10, 11,</text>
+<text x="64" y="223" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  12])</text>
+<text x="64" y="243" font-size="14" fill="#b42318" xml:space="preserve">✗ the preview still reads it</text>
+<text x="64" y="275" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">echo "frame ", preview.frame.get.number, ", first</text>
+<text x="64" y="294" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  pixel ", preview.frame.get.pixels[0]</text>
+<text x="64" y="314" font-size="14" fill="#57606a" xml:space="preserve">no pixel was copied</text>
+<circle cx="27" cy="200" r="9" fill="#ffffff"/><path d="M22 195 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent</figcaption></figure>
+<p>One lane per owner. Blue: lent for reading, nobody may change it. Orange: lent for writing, only the borrower may use it. White: free. A cross is a change that the compiler refuses, a tick one that it accepts.</p>
+<h2>Step by step</h2>
+<h3>1. Copy first</h3>
+<p>Step 1 works without any borrowing. The price is the copy.</p>
+<pre><code class="language-nim">proc run() =
+  var frames = @[Frame(number: 1, pixels: [5, 6, 7, 8]),
+                 Frame(number: 2, pixels: [42, 43, 44, 45])]
+  show(frames, 1)
+  show(frames, 2)
+  frames.add Frame(number: 3, pixels: [9, 10, 11, 12])
+  echo &quot;frames &quot;, frames.len
+</code></pre>
+<p>Both steps print the same:</p>
+<pre><code>frame 2, first pixel 42
+missing index 2
+frames 3
+</code></pre>
+<h3>2. Borrow instead</h3>
+<p>What step 2 has instead:</p>
+<pre><code class="language-nim">proc show(frames: var seq[Frame]; index: int) =
+  let preview = Preview(frame: frames.borrowAt(index))
+  if not preview.frame.hasValue:
+    echo &quot;missing index &quot;, index
+    return
+  when defined(borrowConflict):
+    frames.add Frame(number: 3, pixels: [9, 10, 11, 12])  # rejected
+  echo &quot;frame &quot;, preview.frame.get.number, &quot;, first pixel &quot;, preview.frame.get.pixels[0]
+</code></pre>
+<h3>3. Change it too early</h3>
+<p>With <code>-d:borrowConflict</code> the marked line is compiled, too. The compiler stops there:</p>
+<pre><code>examples/borrow/06-scalar/step2.nim(23, 5) Error: &#39;frames&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>Why this is safe</h2>
+<p><code>borrowAt</code> makes a view of zero or one element. An index outside the list gives the empty one instead of an error. The view can be a field, so <code>Preview</code> holds a frame without owning it.</p>
+<h2>Where it ends</h2>
+<ul>
+<li>It is read-only. To change an element through a handle, see 07.</li>
+<li><code>get</code> on an empty one stops the program. Check <code>hasValue</code> first.</li>
+</ul>
+<p>Two-digit numbers are other examples in <a href="../../README.md">the list</a>.</p>
+<h2>Check yourself</h2>
+<ol>
+<li>Why does <code>show</code> take <code>var seq[Frame]</code> in step 2?</li>
+</ol>
+<details><summary>Answer</summary>Only so that the refused line can stand there. Reading needs no <code>var</code>.</details><ol start="2">
+<li>Is the list lent if <code>index</code> is out of range?</li>
+</ol>
+<details><summary>Answer</summary>Yes. The compiler does not know the index, so it assumes a view.</details><ol start="3">
+<li>When does <code>run</code> get to add the third frame?</li>
+</ol>
+<details><summary>Answer</summary>After <code>show</code> has returned, as the preview is gone then.</details><h2>Run it</h2>
+<p>With Nim, a C compiler, git and curl:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 06-scalar 2
+examples/borrow/try.sh reject 06-scalar
+</code></pre>
+
+
+</main></body>
+</html>

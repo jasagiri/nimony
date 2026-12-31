@@ -1,0 +1,15 @@
+{
+ "labels": [
+  "points",
+  "let view = points.toOpenArray()",
+  "a view of the round",
+  "let score = proc(team: int): int {.closure.} =",
+  "  view[team]",
+  "the callback takes it along",
+  "points.add 2",
+  "✗ a later call would read it",
+  "echo \"home \", score(0), \", guests \", score(1)",
+  "reads the list itself",
+  "the callback is gone"
+ ]
+}

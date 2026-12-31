@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "available",
+  "counter.seats",
+  "let counter = Counter(seats: available)",
+  "ここからは counter だけが使える",
+  "counter.seats -= 3",
+  "available そのものが変わる",
+  "let receipt = Receipt(sold: 3, remaining:",
+  "  counter.seats)",
+  "領収書も同じ残席数を読む",
+  "dec counter.seats",
+  "✗ 領収書の数字が変わってしまう",
+  "領収書はもう無い"
+ ]
+}

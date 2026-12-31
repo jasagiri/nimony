@@ -1,0 +1,13 @@
+{
+ "labels": [
+  "counts",
+  "let row = scanner[].toOpenArray()",
+  "read through one pointer",
+  "writer[].add 0",
+  "✗ the same list, still in use",
+  "let third = row[2]",
+  "the last value is read",
+  "writer[].add total",
+  "now the other one may write"
+ ]
+}

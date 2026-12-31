@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "previous",
+  "buffer",
+  "var screen = Display(current: decode(previous))",
+  "the display reads previous",
+  "screen.current = decode(buffer)",
+  "now it reads buffer instead",
+  "previous.add 9",
+  "nobody reads it any more",
+  "buffer.add 8",
+  "✗ the display still shows it",
+  "report(screen.current)",
+  "prints without a copy",
+  "the block has ended"
+ ]
+}

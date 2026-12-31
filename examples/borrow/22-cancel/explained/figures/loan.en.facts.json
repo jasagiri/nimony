@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "album",
+  "var job = submitBorrowed(album.toOpenArray(),",
+  "  pool, 0, sharp, 2)",
+  "a worker reads the album",
+  "discard job.waitBorrowed()",
+  "paused after two photos",
+  "doAssert job.cancelBorrowed()",
+  "no more photos are read",
+  "album.add 55",
+  "✗ the handle still has the view",
+  "let found = job.finishBorrowed()",
+  "what it had found so far",
+  "the handle is gone"
+ ]
+}

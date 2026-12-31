@@ -1,0 +1,21 @@
+{
+ "labels": [
+  "previous",
+  "current",
+  "let screen = Screen(pixels:",
+  "  previous.toOpenArray())",
+  "ヒープの上のオブジェクト",
+  "let controls = Controls(desk: screen, remote:",
+  "  screen)",
+  "同じ画面への道が二つ",
+  "let selected = if fromDesk: controls.desk else:",
+  "  controls.remote",
+  "どちらを選んでも、その画面",
+  "selected.pixels = current.toOpenArray()",
+  "切り替えは両方に届く",
+  "previous[0] = 0",
+  "また書ける",
+  "current[0] = 0",
+  "✗ いま画面に出ている"
+ ]
+}

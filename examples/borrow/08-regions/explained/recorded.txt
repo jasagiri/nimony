@@ -1,0 +1,12 @@
+$ examples/borrow/try.sh run 08-regions 1
+lit 110222
+lit 111222
+overlap 000000
+invalid 000000
+$ examples/borrow/try.sh run 08-regions 2
+lit 110222
+lit 111222
+overlap 000000
+invalid 000000
+$ examples/borrow/try.sh reject 08-regions
+examples/borrow/08-regions/step2.nim(24, 9) Error: 'strip' is borrowed and cannot be mutated [in code expanded from lib/std/system.nim(39, 4)] [pass --verbose for the Final IR]

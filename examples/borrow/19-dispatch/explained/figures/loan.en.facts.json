@@ -1,0 +1,19 @@
+{
+ "labels": [
+  "queue[0..1]",
+  "queue[2..3]",
+  "var group = queue.tryBorrowDisjoint([(0,",
+  "  packedEnd), (nextStart, queue.len)])",
+  "two parts that do not overlap",
+  "var task =",
+  "  submitBorrowed(group.parts[0].readView(), pool,",
+  "  0, sum, 1)",
+  "the worker reads one part",
+  "group.parts[1][0] = group.parts[1][0] + 2",
+  "you change the other",
+  "group.parts[0][0] = group.parts[0][0] + 2",
+  "✗ the worker reads it",
+  "echo \"packed \", task.finishBorrowed().value",
+  "the last read"
+ ]
+}

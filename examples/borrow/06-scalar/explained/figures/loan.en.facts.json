@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "frames",
+  "let preview = Preview(frame:",
+  "  frames.borrowAt(index))",
+  "one frame, or nothing",
+  "if not preview.frame.hasValue:",
+  "ask before you look",
+  "frames.add Frame(number: 3, pixels: [9, 10, 11,",
+  "  12])",
+  "✗ the preview still reads it",
+  "echo \"frame \", preview.frame.get.number, \", first",
+  "  pixel \", preview.frame.get.pixels[0]",
+  "no pixel was copied"
+ ]
+}

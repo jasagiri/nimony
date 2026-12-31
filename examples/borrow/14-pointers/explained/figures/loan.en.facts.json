@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "first",
+  "next",
+  "let receipt = printer[].toOpenArray()",
+  "a view by way of a pointer",
+  "active = addr next",
+  "only the pointer moves",
+  "active[].add 12",
+  "this is another list now",
+  "adjustment[].add 7",
+  "✗ printer still leads to first",
+  "echo \"invoice \", receipt[0] + receipt[1]",
+  "the first order, unchanged"
+ ]
+}

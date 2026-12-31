@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>一部を貸して、後で全体を返してもらうには</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>一部を貸して、後で全体を返してもらうには</h1>
+<blockquote>
+<p>想定読者: Nim を読めて、<code>openArray</code> を知っている人。Nimony の借用の説明は読んでいない (聞いて確かめたのではなく、そう想定した)。省いたもの: 検査の内部のしくみ。目安: 3 分。</p>
+</blockquote>
+<p><a href="index.html">English</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/21-split">ソース</a></p>
+<p><strong>区間を分割する。半分どうしが生きている間は全体が使えず、無くなると戻ってくる。</strong></p>
+<h2>一枚で</h2>
+<figure role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 408" width="420" height="408" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="420" height="408" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="324" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="324" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="140" width="22" height="148" fill="#ffd8b5" stroke="#9a6700"/>
+<rect x="16" y="88" width="22" height="252" fill="#ffd8b5" stroke="#9a6700"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">deck</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">table</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var table = deck.borrowMut()</text>
+<text x="98" y="121" font-size="14" fill="#57606a" xml:space="preserve">山札全体を区間として借りる</text>
+<text x="98" y="153" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var halves = table.splitAtMut(cut)</text>
+<text x="98" y="173" font-size="14" fill="#57606a" xml:space="preserve">それを二つに分ける</text>
+<text x="98" y="205" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">number(halves.left, 10)</text>
+<text x="98" y="225" font-size="14" fill="#57606a" xml:space="preserve">自分の札しか見えない</text>
+<text x="98" y="257" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">table[0] = 99</text>
+<text x="98" y="277" font-size="14" fill="#b42318" xml:space="preserve">✗ 左の半分に入っている</text>
+<text x="98" y="309" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">table[0] = 99</text>
+<text x="98" y="329" font-size="14" fill="#57606a" xml:space="preserve">半分どうしはもう無い</text>
+<text x="98" y="361" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">deck.add 7</text>
+<text x="98" y="381" font-size="14" fill="#57606a" xml:space="preserve">table も無くなった</text>
+<circle cx="61" cy="253" r="9" fill="#ffffff"/><path d="M56 248 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="61" cy="305" r="9" fill="#ffffff"/><path d="M56 305 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="27" cy="357" r="9" fill="#ffffff"/><path d="M22 357 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図</figcaption></figure>
+<p>帯は持ち主ごとに一本。青は読み取りの貸し出し中で、誰も変更できない。橙は書き込みの貸し出し中で、借りた側だけが使える。白は空き。× はコンパイラーが断る変更、✓ は通る変更。</p>
+<h2>順に見る</h2>
+<h3>1. 添字で分ける</h3>
+<p>1 段目は何も写さないが、どの呼び出しからも山札全体に手が届く。</p>
+<pre><code class="language-nim">proc deal(cut: int) =
+  var deck = @[0, 0, 0, 0, 0]
+  number(deck, 0, cut, 10)
+  number(deck, cut, deck.len, 20)
+  deck[0] = 99
+  deck.add 7
+  echo &quot;cut &quot;, cut, &quot;: &quot;, deck[0], &quot; &quot;, deck[1], &quot; &quot;, deck[2], &quot; &quot;, deck[3], &quot; &quot;, deck[4]
+  echo &quot;cards &quot;, deck.len
+</code></pre>
+<p>どちらの段も、表示は同じ:</p>
+<pre><code>cut 2: 99 11 20 21 22
+cards 6
+cut 3: 99 11 12 20 21
+cards 6
+</code></pre>
+<h3>2. 写さずに借りる</h3>
+<p>2 段目では、こうなる:</p>
+<pre><code class="language-nim">proc deal(cut: int) =
+  var deck = @[0, 0, 0, 0, 0]
+  block:
+    var table = deck.borrowMut()
+    block:
+      var halves = table.splitAtMut(cut)
+      number(halves.left, 10)
+      when defined(borrowConflict):
+        table[0] = 99  # rejected
+      number(halves.right, 20)
+    table[0] = 99
+  deck.add 7
+  echo &quot;cut &quot;, cut, &quot;: &quot;, deck[0], &quot; &quot;, deck[1], &quot; &quot;, deck[2], &quot; &quot;, deck[3], &quot; &quot;, deck[4]
+  echo &quot;cards &quot;, deck.len
+</code></pre>
+<h3>3. 早すぎる変更</h3>
+<p><code>-d:borrowConflict</code> を付けると、印のある行もコンパイルされ、そこで止まる:</p>
+<pre><code>examples/borrow/21-split/step2.nim(21, 9) Error: &#39;table&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>なぜ安全か</h2>
+<p>貸し出しは入れ子になっている。<code>deck</code> が <code>table</code> に貸し、<code>table</code> が <code>halves</code> に貸す。終わるのはその逆の順。<code>splitAtMut</code> は切る位置を一度だけ確かめるので、<code>cut</code> がいくつでも、半分どうしは重ならない。</p>
+<h2>どこまでできるか</h2>
+<ul>
+<li>切る位置が山札の外だと、プログラムが止まる。止めずに結果を受け取りたいなら 08 を使う。</li>
+<li>区間は写せず、さらに貸すことしかできない。たとえば <code>reborrow(first, past)</code> を使う。</li>
+</ul>
+<p>二桁の番号は、<a href="../../README.ja.md">一覧</a>にあるほかの例を指す。</p>
+<h2>理解度チェック</h2>
+<ol>
+<li>二回の <code>number</code> を同時に動かしてもよいか。</li>
+</ol>
+<details><summary>答え</summary>触れるものに共通の部分が無いので、理屈の上ではよい。スレッドを使う例は 19。</details><ol start="2">
+<li><code>cut</code> が 3 のとき、<code>halves.right[0]</code> は山札のどこか。</li>
+</ol>
+<details><summary>答え</summary>山札の位置 3。区間の添字は 0 から数える。</details><ol start="3">
+<li>ブロックが二つあるのはなぜか。</li>
+</ol>
+<details><summary>答え</summary>内側が半分どうしを終わらせ、外側が table を終わらせる。</details><h2>動かしてみる</h2>
+<p>Nim・C コンパイラ・git・curl を使う:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 21-split 2
+examples/borrow/try.sh reject 21-split
+</code></pre>
+
+
+</main></body>
+</html>

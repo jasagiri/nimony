@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "previous",
+  "buffer",
+  "var screen = Display(current: decode(previous))",
+  "表示は previous を読む",
+  "screen.current = decode(buffer)",
+  "ここからは buffer を読む",
+  "previous.add 9",
+  "もう誰も読んでいない",
+  "buffer.add 8",
+  "✗ まだ表示に使っている",
+  "report(screen.current)",
+  "写さずに表示する",
+  "ブロックが終わった後"
+ ]
+}

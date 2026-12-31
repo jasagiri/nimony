@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 492 341" width="492" height="341" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="492" height="341" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="277" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="259" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">frames</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let preview = Preview(frame:</text>
+<text x="64" y="100" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  frames.borrowAt(index))</text>
+<text x="64" y="120" font-size="14" fill="#57606a" xml:space="preserve">一枚を指すか、空</text>
+<text x="64" y="152" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">if not preview.frame.hasValue:</text>
+<text x="64" y="172" font-size="14" fill="#57606a" xml:space="preserve">見る前に確かめる</text>
+<text x="64" y="204" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">frames.add Frame(number: 3, pixels: [9, 10, 11,</text>
+<text x="64" y="223" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  12])</text>
+<text x="64" y="243" font-size="14" fill="#b42318" xml:space="preserve">✗ プレビューがまだ読む</text>
+<text x="64" y="275" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">echo "frame ", preview.frame.get.number, ", first</text>
+<text x="64" y="294" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  pixel ", preview.frame.get.pixels[0]</text>
+<text x="64" y="314" font-size="14" fill="#57606a" xml:space="preserve">画素は写していない</text>
+<circle cx="27" cy="200" r="9" fill="#ffffff"/><path d="M22 195 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>

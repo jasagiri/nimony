@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 544 447" width="544" height="447" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="544" height="447" fill="#ffffff"/>
+<rect x="16" y="90" width="22" height="343" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="90" width="22" height="343" fill="#ffffff" stroke="#57606a"/>
+<rect x="84" y="90" width="22" height="343" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="108" width="22" height="63" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="84" y="108" width="22" height="219" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="50" y="179" width="22" height="254" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 90 V17 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">faulty</text>
+<path d="M61 90 V37 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">repaired</text>
+<path d="M95 90 V57 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="62" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">times</text>
+<text x="132" y="121" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var channels = [Channel(samples: faulty, times:</text>
+<text x="132" y="140" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  times),</text>
+<text x="132" y="160" font-size="14" fill="#57606a" xml:space="preserve">すべての列の view を並べる</text>
+<text x="132" y="192" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">channels[0].samples = repaired</text>
+<text x="132" y="212" font-size="14" fill="#57606a" xml:space="preserve">故障した列を差し替える</text>
+<text x="132" y="244" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">channels[index].samples</text>
+<text x="132" y="264" font-size="14" fill="#57606a" xml:space="preserve">ブロックの外に出るのは測定値だけ</text>
+<text x="132" y="296" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">faulty.add 1</text>
+<text x="132" y="316" font-size="14" fill="#57606a" xml:space="preserve">差し替え済み</text>
+<text x="132" y="348" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">times.add 300</text>
+<text x="132" y="368" font-size="14" fill="#57606a" xml:space="preserve">選ばれていない</text>
+<text x="132" y="400" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">repaired.add 13</text>
+<text x="132" y="420" font-size="14" fill="#b42318" xml:space="preserve">✗ 選ばれた列かもしれない</text>
+<circle cx="27" cy="292" r="9" fill="#ffffff"/><path d="M22 292 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="95" cy="344" r="9" fill="#ffffff"/><path d="M90 344 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="396" r="9" fill="#ffffff"/><path d="M56 391 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>

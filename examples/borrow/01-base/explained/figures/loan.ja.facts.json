@@ -1,0 +1,12 @@
+{
+ "labels": [
+  "log",
+  "log.toOpenArray(0, 1), log.toOpenArray(2, 3)]",
+  "入口ごとに一つ、view が二つできる",
+  "log.add 5",
+  "✗ ループがまだ view を読んでいる",
+  "total += n",
+  "ログそのものを読む",
+  "ブロックが終わった後"
+ ]
+}

@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "local",
+  "express",
+  "board[\"local\"] = local.toOpenArray()",
+  "一つの鍵の下に view を入れる",
+  "board[\"express\"] = express.toOpenArray()",
+  "別の持ち主を別の鍵に入れる",
+  "board.del(\"local\")",
+  "この view は無くなる",
+  "local.add 50",
+  "また書ける",
+  "express.add 55",
+  "✗ まだ案内板にある",
+  "自分の del の後"
+ ]
+}

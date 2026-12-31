@@ -1,0 +1,15 @@
+{
+ "labels": [
+  "strip",
+  "var zones = strip.tryBorrowDisjoint([(0, stop),",
+  "  (start, strip.len)])",
+  "二つとも借りるか、一つも借りないか",
+  "paint(zones.parts[0], zones.parts[1])",
+  "書き手が二人いても重ならない",
+  "strip[0] = 3",
+  "✗ いまは区間の側が使っている",
+  "echo status, \" \", strip[0], strip[1], strip[2],",
+  "  strip[3], strip[4], strip[5]",
+  "区間はもう無い"
+ ]
+}

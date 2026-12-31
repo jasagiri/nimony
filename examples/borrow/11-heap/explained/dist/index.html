@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Two names lead to one object. Which loan ends when you change its view through one of them?</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>Two names lead to one object. Which loan ends when you change its view through one of them?</h1>
+<blockquote>
+<p>Written for: someone who can read Nim and knows <code>openArray</code>, but has not read about borrowing in Nimony (assumed, not asked). Left out: how the checker works inside. Time: 3 minutes.</p>
+</blockquote>
+<p><a href="index.ja.html">日本語</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/11-heap">Source</a></p>
+<p><strong>Both see the new view, and the old buffer is free. The checker follows the object, not the name.</strong></p>
+<h2>On one page</h2>
+<figure role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 510 465" width="510" height="465" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="510" height="465" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="381" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="381" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="88" width="22" height="205" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="50" y="301" width="22" height="150" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">previous</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">current</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let screen = Screen(pixels:</text>
+<text x="98" y="120" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  previous.toOpenArray())</text>
+<text x="98" y="140" font-size="14" fill="#57606a" xml:space="preserve">an object on the heap</text>
+<text x="98" y="172" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let controls = Controls(desk: screen, remote:</text>
+<text x="98" y="191" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  screen)</text>
+<text x="98" y="211" font-size="14" fill="#57606a" xml:space="preserve">two ways to the same screen</text>
+<text x="98" y="243" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let selected = if fromDesk: controls.desk else:</text>
+<text x="98" y="262" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  controls.remote</text>
+<text x="98" y="282" font-size="14" fill="#57606a" xml:space="preserve">either way, it is that screen</text>
+<text x="98" y="314" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">selected.pixels = current.toOpenArray()</text>
+<text x="98" y="334" font-size="14" fill="#57606a" xml:space="preserve">the switch reaches both</text>
+<text x="98" y="366" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">previous[0] = 0</text>
+<text x="98" y="386" font-size="14" fill="#57606a" xml:space="preserve">free again</text>
+<text x="98" y="418" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">current[0] = 0</text>
+<text x="98" y="438" font-size="14" fill="#b42318" xml:space="preserve">✗ on the screen now</text>
+<circle cx="27" cy="362" r="9" fill="#ffffff"/><path d="M22 362 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="414" r="9" fill="#ffffff"/><path d="M56 409 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent</figcaption></figure>
+<p>One lane per owner. Blue: lent for reading, nobody may change it. Orange: lent for writing, only the borrower may use it. White: free. A cross is a change that the compiler refuses, a tick one that it accepts.</p>
+<h2>Step by step</h2>
+<h3>1. Copy first</h3>
+<p>Step 1 works without any borrowing. The price is the copy.</p>
+<pre><code class="language-nim">proc switchFrame(fromDesk: bool) =
+  var previous = @[10, 20]
+  var current = @[70, 80]
+  let screen = Screen(pixels: copyFrame(previous))
+  let controls = Controls(desk: screen, remote: screen)
+  echo &quot;before &quot;, controls.desk.pixels[0]
+  let selected = if fromDesk: controls.desk else: controls.remote
+  selected.pixels = copyFrame(current)
+
+  previous[0] = 0
+  current[0] = 0
+  echo &quot;desk &quot;, controls.desk.pixels[0], &quot; remote &quot;, controls.remote.pixels[0]
+  echo &quot;recycled &quot;, previous[0]
+</code></pre>
+<p>Both steps print the same:</p>
+<pre><code>before 10
+desk 70 remote 70
+recycled 0
+</code></pre>
+<h3>2. Borrow instead</h3>
+<p>What step 2 has instead:</p>
+<pre><code class="language-nim">proc switchFrame(fromDesk: bool) =
+  var previous = @[10, 20]
+  var current = @[70, 80]
+  let screen = Screen(pixels: previous.toOpenArray())
+  let controls = Controls(desk: screen, remote: screen)
+  echo &quot;before &quot;, controls.desk.pixels[0]
+  let selected = if fromDesk: controls.desk else: controls.remote
+  selected.pixels = current.toOpenArray()
+
+  previous[0] = 0
+  when defined(borrowConflict):
+    current[0] = 0  # rejected
+  echo &quot;desk &quot;, controls.desk.pixels[0], &quot; remote &quot;, controls.remote.pixels[0]
+  echo &quot;recycled &quot;, previous[0]
+</code></pre>
+<h3>3. Change it too early</h3>
+<p>With <code>-d:borrowConflict</code> the marked line is compiled, too. The compiler stops there:</p>
+<pre><code>examples/borrow/11-heap/step2.nim(29, 5) Error: &#39;current&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>Why this is safe</h2>
+<p>Both branches of the <code>if</code> lead to the one object that was made here. So the assignment surely replaces its view, and nothing reads <code>previous</code> any more. If they could lead to different objects, the old loan would have to stay.</p>
+<h2>Where it ends</h2>
+<ul>
+<li>The object must be made in the same proc. For one that comes from outside, the compiler does not know who else has it.</li>
+<li>It cannot be stored where it outlives the buffers.</li>
+</ul>
+<p>Two-digit numbers are other examples in <a href="../../README.md">the list</a>.</p>
+<h2>Check yourself</h2>
+<ol>
+<li>Why does <code>desk</code> show 70 although <code>remote</code> was used?</li>
+</ol>
+<details><summary>Answer</summary>Both are the same <code>Screen</code>, there is only one <code>pixels</code>.</details><ol start="2">
+<li>What if <code>desk</code> and <code>remote</code> were two screens?</li>
+</ol>
+<details><summary>Answer</summary>One of them would still show <code>previous</code>, so changing it would be refused.</details><ol start="3">
+<li>Is this checked while the program runs?</li>
+</ol>
+<details><summary>Answer</summary>No, all of it happens while compiling.</details><h2>Run it</h2>
+<p>With Nim, a C compiler, git and curl:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 11-heap 2
+examples/borrow/try.sh reject 11-heap
+</code></pre>
+
+
+</main></body>
+</html>

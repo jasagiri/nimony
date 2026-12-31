@@ -1,0 +1,10 @@
+$ examples/borrow/try.sh run 16-pointer-slices 1
+front 11 12
+back 21 22
+waiting 99
+$ examples/borrow/try.sh run 16-pointer-slices 2
+front 11 12
+back 21 22
+waiting 99
+$ examples/borrow/try.sh reject 16-pointer-slices
+examples/borrow/16-pointer-slices/step2.nim(21, 16) Error: 'plan' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -1,0 +1,10 @@
+$ examples/borrow/try.sh run 11-heap 1
+before 10
+desk 70 remote 70
+recycled 0
+$ examples/borrow/try.sh run 11-heap 2
+before 10
+desk 70 remote 70
+recycled 0
+$ examples/borrow/try.sh reject 11-heap
+examples/borrow/11-heap/step2.nim(29, 5) Error: 'current' is borrowed and cannot be mutated [pass --verbose for the Final IR]

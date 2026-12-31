@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How do you say which argument a result reads from?</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>How do you say which argument a result reads from?</h1>
+<blockquote>
+<p>Written for: someone who can read Nim and knows <code>openArray</code>, but has not read about borrowing in Nimony (assumed, not asked). Left out: how the checker works inside. Time: 3 minutes.</p>
+</blockquote>
+<p><a href="index.ja.html">日本語</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/05-sources">Source</a></p>
+<p><strong>With <code>from (jazz, rock)</code> in the signature. What is not named stays free.</strong></p>
+<h2>On one page</h2>
+<figure role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 493 343" width="493" height="343" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="493" height="343" fill="#ffffff"/>
+<rect x="16" y="90" width="22" height="239" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="90" width="22" height="239" fill="#ffffff" stroke="#57606a"/>
+<rect x="84" y="90" width="22" height="239" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="160" width="22" height="169" fill="#b6e3ff" stroke="#0550ae"/>
+<rect x="84" y="160" width="22" height="169" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 90 V17 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">requests</text>
+<path d="M61 90 V37 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">jazz</text>
+<path d="M95 90 V57 H126" fill="none" stroke="#57606a"/>
+<text x="132" y="62" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">rock</text>
+<text x="132" y="121" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let pick: Picker = playlist</text>
+<text x="132" y="141" font-size="14" fill="#57606a" xml:space="preserve">the type has the same from</text>
+<text x="132" y="173" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let queue = pick(requests.toOpenArray(),</text>
+<text x="132" y="192" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  jazz.toOpenArray(), rock.toOpenArray())</text>
+<text x="132" y="212" font-size="14" fill="#57606a" xml:space="preserve">queue reads one of the two</text>
+<text x="132" y="244" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">requests.add 0</text>
+<text x="132" y="264" font-size="14" fill="#57606a" xml:space="preserve">not named in from</text>
+<text x="132" y="296" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">jazz.add 43</text>
+<text x="132" y="316" font-size="14" fill="#b42318" xml:space="preserve">✗ queue may read it</text>
+<circle cx="27" cy="240" r="9" fill="#ffffff"/><path d="M22 240 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="61" cy="292" r="9" fill="#ffffff"/><path d="M56 287 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent</figcaption></figure>
+<p>One lane per owner. Blue: lent for reading, nobody may change it. Orange: lent for writing, only the borrower may use it. White: free. A cross is a change that the compiler refuses, a tick one that it accepts.</p>
+<h2>Step by step</h2>
+<h3>1. Copy first</h3>
+<p>Step 1 works without any borrowing. The price is the copy.</p>
+<pre><code class="language-nim">proc queueTracks() =
+  var requests = @[1]
+  var jazz = @[41, 42]
+  var rock = @[31, 32, 33]
+  let queue = playlist(requests, jazz, rock)
+  requests.add 0
+  echo &quot;playlist &quot;, queue[0], &quot; &quot;, queue[1]
+  echo &quot;requests &quot;, requests.len
+</code></pre>
+<p>Both steps print the same:</p>
+<pre><code>playlist 41 42
+requests 2
+</code></pre>
+<h3>2. Borrow instead</h3>
+<p>What step 2 has instead:</p>
+<pre><code class="language-nim">proc queueTracks() =
+  var requests = @[1]
+  var jazz = @[41, 42]
+  var rock = @[31, 32, 33]
+  let pick: Picker = playlist
+  let queue = pick(requests.toOpenArray(), jazz.toOpenArray(), rock.toOpenArray())
+  requests.add 0
+  when defined(borrowConflict):
+    jazz.add 43  # rejected
+  echo &quot;playlist &quot;, queue[0], &quot; &quot;, queue[1]
+  echo &quot;requests &quot;, requests.len
+</code></pre>
+<h3>3. Change it too early</h3>
+<p>With <code>-d:borrowConflict</code> the marked line is compiled, too. The compiler stops there:</p>
+<pre><code>examples/borrow/05-sources/step2.nim(27, 5) Error: &#39;jazz&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>Why this is safe</h2>
+<p>The caller only sees the signature, so the promise has to be there. The body is checked against it: returning a view of <code>requests</code> from <code>playlist</code> is refused. A proc type carries the promise too, so it also holds for a call through a variable.</p>
+<h2>Where it ends</h2>
+<ul>
+<li>The caller keeps both <code>jazz</code> and <code>rock</code> lent, as it cannot know which one was picked.</li>
+<li>A result of type <code>var T</code> can name one source only.</li>
+</ul>
+<p>Two-digit numbers are other examples in <a href="../../README.md">the list</a>.</p>
+<h2>Check yourself</h2>
+<ol>
+<li>What if <code>from (jazz)</code> were written, and <code>rock</code> returned?</li>
+</ol>
+<details><summary>Answer</summary>The body does not keep the promise, and the compiler refuses it.</details><ol start="2">
+<li>Can a proc without <code>from</code> be assigned to <code>Picker</code>?</li>
+</ol>
+<details><summary>Answer</summary>No. The two make different promises.</details><ol start="3">
+<li>Is the sources list there when the program runs?</li>
+</ol>
+<details><summary>Answer</summary>No. It is for the check only.</details><h2>Run it</h2>
+<p>With Nim, a C compiler, git and curl:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 05-sources 2
+examples/borrow/try.sh reject 05-sources
+</code></pre>
+
+
+</main></body>
+</html>

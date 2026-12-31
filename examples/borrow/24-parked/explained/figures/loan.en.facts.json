@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "items",
+  "let view = items.toOpenArray()",
+  "lives in the frame of the call",
+  "echo \"serve \", view[0]",
+  "the first dish",
+  "suspend()",
+  "others run now",
+  "items.add 30",
+  "✗ the second read is to come",
+  "echo \"serve \", view[1]",
+  "after the wait",
+  "the block has ended"
+ ]
+}

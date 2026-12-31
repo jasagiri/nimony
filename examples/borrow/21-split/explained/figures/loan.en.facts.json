@@ -1,0 +1,17 @@
+{
+ "labels": [
+  "deck",
+  "table",
+  "var table = deck.borrowMut()",
+  "the whole deck as a region",
+  "var halves = table.splitAtMut(cut)",
+  "two halves of it",
+  "number(halves.left, 10)",
+  "sees only its own cards",
+  "table[0] = 99",
+  "✗ it is in the left half",
+  "the halves are gone",
+  "deck.add 7",
+  "and so is the table"
+ ]
+}

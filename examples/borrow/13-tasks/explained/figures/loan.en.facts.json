@@ -1,0 +1,18 @@
+{
+ "labels": [
+  "readings",
+  "var daily = submitBorrowed(readings.toOpenArray(),",
+  "  pool, 0, countHot, 2)",
+  "a worker reads the list",
+  "let checkpoint = daily.waitBorrowed()",
+  "paused after two readings",
+  "readings.add 34",
+  "✗ paused is not finished",
+  "var urgent = submitOwned(@[26, 35], pool, 0,",
+  "  countHot, 2)",
+  "the one worker is free for this",
+  "echo \"daily \", daily.finishBorrowed().value",
+  "goes on from where it paused",
+  "the handle is gone"
+ ]
+}

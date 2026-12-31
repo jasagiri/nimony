@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 23-closure 1
+home 3, guests 1
+entries 3
+$ examples/borrow/try.sh run 23-closure 2
+home 3, guests 1
+entries 3
+$ examples/borrow/try.sh reject 23-closure
+examples/borrow/23-closure/step2.nim(16, 7) Error: 'points' is borrowed and cannot be mutated [pass --verbose for the Final IR]

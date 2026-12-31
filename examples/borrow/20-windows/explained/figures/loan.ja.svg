@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 425 374" width="425" height="374" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="425" height="374" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="310" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="238" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">levels</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var passages = initWindowTable[string,</text>
+<text x="64" y="100" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  int](levels)</text>
+<text x="64" y="120" font-size="14" fill="#57606a" xml:space="preserve">表が録音を借りる</text>
+<text x="64" y="152" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">if not passages.put("intro", 0, 2) or not</text>
+<text x="64" y="171" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  passages.put("solo", 2, 5):</text>
+<text x="64" y="191" font-size="14" fill="#57606a" xml:space="preserve">二つの部分に名前を付ける</text>
+<text x="64" y="223" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">levels.add 4</text>
+<text x="64" y="243" font-size="14" fill="#b42318" xml:space="preserve">✗ 表が中を指している</text>
+<text x="64" y="275" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let solo = passages.getWindow("solo")</text>
+<text x="64" y="295" font-size="14" fill="#57606a" xml:space="preserve">三件分の view</text>
+<text x="64" y="327" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">levels.add 4</text>
+<text x="64" y="347" font-size="14" fill="#57606a" xml:space="preserve">表はもう無い</text>
+<circle cx="27" cy="219" r="9" fill="#ffffff"/><path d="M22 214 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="27" cy="323" r="9" fill="#ffffff"/><path d="M22 323 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

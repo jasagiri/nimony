@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "watch.lap",
+  "watch.runner",
+  "let card = Card(time: display.lap)",
+  "記録用紙は時計を読む",
+  "inc watch.runner",
+  "別のフィールド",
+  "watch.lap = 0",
+  "✗ 記録用紙の値が変わってしまう",
+  "echo \"lap \", card.time",
+  "42 のまま",
+  "watch.lap = 43",
+  "記録用紙はもう無い"
+ ]
+}

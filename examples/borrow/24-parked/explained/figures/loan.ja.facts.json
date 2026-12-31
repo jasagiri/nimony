@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "items",
+  "let view = items.toOpenArray()",
+  "呼び出しのフレームに残る",
+  "echo \"serve \", view[0]",
+  "一品目",
+  "suspend()",
+  "ここで、ほかの処理が動く",
+  "items.add 30",
+  "✗ 二回目の読み取りが残る",
+  "echo \"serve \", view[1]",
+  "待った後",
+  "ブロックが終わった後"
+ ]
+}

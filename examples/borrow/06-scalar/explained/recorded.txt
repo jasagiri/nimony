@@ -1,0 +1,10 @@
+$ examples/borrow/try.sh run 06-scalar 1
+frame 2, first pixel 42
+missing index 2
+frames 3
+$ examples/borrow/try.sh run 06-scalar 2
+frame 2, first pixel 42
+missing index 2
+frames 3
+$ examples/borrow/try.sh reject 06-scalar
+examples/borrow/06-scalar/step2.nim(23, 5) Error: 'frames' is borrowed and cannot be mutated [pass --verbose for the Final IR]

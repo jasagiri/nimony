@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 535 375" width="535" height="375" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="The lines of step 2 from top to bottom, beside one lane per list that shows while it is lent"><rect width="535" height="375" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="291" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="291" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="88" width="22" height="219" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">clip</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">next</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">var job = submitBorrowed(recorder[].toOpenArray(),</text>
+<text x="98" y="120" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  pool, 0, quiet, 2)</text>
+<text x="98" y="140" font-size="14" fill="#57606a" xml:space="preserve">a worker reads clip</text>
+<text x="98" y="172" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">recorder = addr next</text>
+<text x="98" y="192" font-size="14" fill="#57606a" xml:space="preserve">the pointer moves on</text>
+<text x="98" y="224" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">recorder[].add 7</text>
+<text x="98" y="244" font-size="14" fill="#57606a" xml:space="preserve">the next recording</text>
+<text x="98" y="276" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">original[].add 7</text>
+<text x="98" y="296" font-size="14" fill="#b42318" xml:space="preserve">✗ the worker still reads it</text>
+<text x="98" y="328" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">original[].setLen 0</text>
+<text x="98" y="348" font-size="14" fill="#57606a" xml:space="preserve">the job is gone</text>
+<circle cx="61" cy="220" r="9" fill="#ffffff"/><path d="M56 220 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="27" cy="272" r="9" fill="#ffffff"/><path d="M22 267 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="27" cy="324" r="9" fill="#ffffff"/><path d="M22 324 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

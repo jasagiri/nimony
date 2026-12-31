@@ -1,0 +1,8 @@
+$ examples/borrow/try.sh run 07-fields 1
+sold 3, seats left 9
+after next sale 8
+$ examples/borrow/try.sh run 07-fields 2
+sold 3, seats left 9
+after next sale 8
+$ examples/borrow/try.sh reject 07-fields
+examples/borrow/07-fields/step2.nim(26, 20) Error: 'counter' is borrowed and cannot be mutated [pass --verbose for the Final IR]

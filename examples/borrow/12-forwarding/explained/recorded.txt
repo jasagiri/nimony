@@ -1,0 +1,6 @@
+$ examples/borrow/try.sh run 12-forwarding 1
+To Mina
+$ examples/borrow/try.sh run 12-forwarding 2
+To Mina
+$ examples/borrow/try.sh reject 12-forwarding
+examples/borrow/12-forwarding/step2.nim(22, 16) Error: mutable argument aliases with immutable parameter [pass --verbose for the Final IR]

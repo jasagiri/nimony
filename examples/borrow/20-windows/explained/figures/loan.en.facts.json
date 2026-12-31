@@ -1,0 +1,16 @@
+{
+ "labels": [
+  "levels",
+  "var passages = initWindowTable[string,",
+  "  int](levels)",
+  "the table borrows the recording",
+  "if not passages.put(\"intro\", 0, 2) or not",
+  "  passages.put(\"solo\", 2, 5):",
+  "names for two parts",
+  "levels.add 4",
+  "✗ the table leads into it",
+  "let solo = passages.getWindow(\"solo\")",
+  "a view of three levels",
+  "the table is gone"
+ ]
+}

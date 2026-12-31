@@ -1,0 +1,10 @@
+$ examples/borrow/try.sh run 17-pointer-fields 1
+lap 42
+runner 8
+next lap 43
+$ examples/borrow/try.sh run 17-pointer-fields 2
+lap 42
+runner 8
+next lap 43
+$ examples/borrow/try.sh reject 17-pointer-fields
+examples/borrow/17-pointer-fields/step2.nim(27, 12) Error: 'watch' is borrowed and cannot be mutated [pass --verbose for the Final IR]

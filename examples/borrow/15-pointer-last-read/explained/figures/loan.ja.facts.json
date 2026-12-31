@@ -1,0 +1,13 @@
+{
+ "labels": [
+  "counts",
+  "let row = scanner[].toOpenArray()",
+  "一つ目のポインターで読む",
+  "writer[].add 0",
+  "✗ 同じ配列で、まだ使用中",
+  "let third = row[2]",
+  "最後の値を読む",
+  "writer[].add total",
+  "もう一方が書いてよい"
+ ]
+}

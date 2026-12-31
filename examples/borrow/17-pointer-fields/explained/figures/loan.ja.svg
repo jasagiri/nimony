@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 420 356" width="420" height="356" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="420" height="356" fill="#ffffff"/>
+<rect x="16" y="70" width="22" height="272" fill="#ffffff" stroke="#57606a"/>
+<rect x="50" y="70" width="22" height="272" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="88" width="22" height="200" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 70 V17 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">watch.lap</text>
+<path d="M61 70 V37 H92" fill="none" stroke="#57606a"/>
+<text x="98" y="42" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">watch.runner</text>
+<text x="98" y="101" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let card = Card(time: display.lap)</text>
+<text x="98" y="121" font-size="14" fill="#57606a" xml:space="preserve">記録用紙は時計を読む</text>
+<text x="98" y="153" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">inc watch.runner</text>
+<text x="98" y="173" font-size="14" fill="#57606a" xml:space="preserve">別のフィールド</text>
+<text x="98" y="205" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">watch.lap = 0</text>
+<text x="98" y="225" font-size="14" fill="#b42318" xml:space="preserve">✗ 記録用紙の値が変わってしまう</text>
+<text x="98" y="257" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">echo "lap ", card.time</text>
+<text x="98" y="277" font-size="14" fill="#57606a" xml:space="preserve">42 のまま</text>
+<text x="98" y="309" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">watch.lap = 43</text>
+<text x="98" y="329" font-size="14" fill="#57606a" xml:space="preserve">記録用紙はもう無い</text>
+<circle cx="61" cy="149" r="9" fill="#ffffff"/><path d="M56 149 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+<circle cx="27" cy="201" r="9" fill="#ffffff"/><path d="M22 196 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+<circle cx="27" cy="305" r="9" fill="#ffffff"/><path d="M22 305 l4 5 l7 -10" stroke="#1a7f37" stroke-width="3" fill="none"/>
+</svg>

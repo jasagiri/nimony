@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>見たい要素が無いかもしれないとき、何を受け取るか</title>
+<style>:root { --bg: #ffffff; --fg: #1f2328; --muted: #57606a; --line: #d0d7de; --code: #f6f8fa; --accent: #0550ae; --fig: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+}
+:root[data-theme="dark"] { --bg: #0d1117; --fg: #e6edf3; --muted: #9da7b3; --line: #30363d; --code: #161b22; --accent: #79c0ff; --fig: #ffffff; }
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.75 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+main { max-width: 760px; margin: 0 auto; padding: 32px 16px 96px; }
+h1 { font-size: 1.8rem; line-height: 1.35; }
+h2 { margin-top: 2.6em; padding-top: .6em; border-top: 1px solid var(--line); font-size: 1.35rem; }
+h3 { margin-top: 1.8em; font-size: 1.1rem; }
+a { color: var(--accent); }
+code { background: var(--code); padding: .1em .3em; border-radius: 4px; font-size: .9em; }
+pre { background: var(--code); border: 1px solid var(--line); border-radius: 6px; padding: 12px 14px; overflow-x: auto; line-height: 1.5; }
+pre code { background: none; padding: 0; }
+table { border-collapse: collapse; width: 100%; display: block; overflow-x: auto; font-size: .93rem; }
+th, td { border: 1px solid var(--line); padding: 6px 10px; text-align: left; vertical-align: top; }
+blockquote { margin: 1em 0; padding: .2em 1em; border-left: 4px solid var(--line); color: var(--muted); }
+figure { margin: 1.5em 0; }
+figure svg { display: block; max-width: 100%; max-height: 720px; width: auto; height: auto; margin: 0 auto; background: var(--fig); border-radius: 6px; }
+figcaption { color: var(--muted); font-size: .9rem; text-align: center; margin-top: .4em; }
+details { border: 1px solid var(--line); border-radius: 6px; padding: 8px 12px; margin: .6em 0; }
+summary { cursor: pointer; font-weight: 600; }
+nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px 16px; padding: 12px 0; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); font-size: .93rem; }
+</style>
+</head>
+<body><main>
+
+<h1>見たい要素が無いかもしれないとき、何を受け取るか</h1>
+<blockquote>
+<p>想定読者: Nim を読めて、<code>openArray</code> を知っている人。Nimony の借用の説明は読んでいない (聞いて確かめたのではなく、そう想定した)。省いたもの: 検査の内部のしくみ。目安: 3 分。</p>
+</blockquote>
+<p><a href="index.html">English</a> · <a href="https://github.com/jasagiri/nimony/tree/borrow-examples/examples/borrow/06-scalar">ソース</a></p>
+<p><strong><code>Borrowed[T]</code>。要素一つを指す view で、空のこともある。</strong></p>
+<h2>一枚で</h2>
+<figure role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 492 341" width="492" height="341" font-family="Helvetica, Arial, 'Hiragino Sans', 'Noto Sans JP', sans-serif" role="img" aria-label="2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図"><rect width="492" height="341" fill="#ffffff"/>
+<rect x="16" y="50" width="22" height="277" fill="#ffffff" stroke="#57606a"/>
+<rect x="16" y="68" width="22" height="259" fill="#b6e3ff" stroke="#0550ae"/>
+<path d="M27 50 V17 H58" fill="none" stroke="#57606a"/>
+<text x="64" y="22" font-size="15" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" font-weight="700" xml:space="preserve">frames</text>
+<text x="64" y="81" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">let preview = Preview(frame:</text>
+<text x="64" y="100" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  frames.borrowAt(index))</text>
+<text x="64" y="120" font-size="14" fill="#57606a" xml:space="preserve">一枚を指すか、空</text>
+<text x="64" y="152" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">if not preview.frame.hasValue:</text>
+<text x="64" y="172" font-size="14" fill="#57606a" xml:space="preserve">見る前に確かめる</text>
+<text x="64" y="204" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">frames.add Frame(number: 3, pixels: [9, 10, 11,</text>
+<text x="64" y="223" font-size="14" fill="#b42318" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  12])</text>
+<text x="64" y="243" font-size="14" fill="#b42318" xml:space="preserve">✗ プレビューがまだ読む</text>
+<text x="64" y="275" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">echo "frame ", preview.frame.get.number, ", first</text>
+<text x="64" y="294" font-size="14" fill="#1f2328" font-family="ui-monospace, Menlo, monospace" xml:space="preserve">  pixel ", preview.frame.get.pixels[0]</text>
+<text x="64" y="314" font-size="14" fill="#57606a" xml:space="preserve">画素は写していない</text>
+<circle cx="27" cy="200" r="9" fill="#ffffff"/><path d="M22 195 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
+</svg>
+<figcaption>2 段目の行を上から下へ並べ、その横に、貸し出し中の間を示す帯を配列ごとに置いた図</figcaption></figure>
+<p>帯は持ち主ごとに一本。青は読み取りの貸し出し中で、誰も変更できない。橙は書き込みの貸し出し中で、借りた側だけが使える。白は空き。× はコンパイラーが断る変更、✓ は通る変更。</p>
+<h2>順に見る</h2>
+<h3>1. 先に写す</h3>
+<p>1 段目は、借用を使わずに動く。代わりに写しが要る。</p>
+<pre><code class="language-nim">proc run() =
+  var frames = @[Frame(number: 1, pixels: [5, 6, 7, 8]),
+                 Frame(number: 2, pixels: [42, 43, 44, 45])]
+  show(frames, 1)
+  show(frames, 2)
+  frames.add Frame(number: 3, pixels: [9, 10, 11, 12])
+  echo &quot;frames &quot;, frames.len
+</code></pre>
+<p>どちらの段も、表示は同じ:</p>
+<pre><code>frame 2, first pixel 42
+missing index 2
+frames 3
+</code></pre>
+<h3>2. 写さずに借りる</h3>
+<p>2 段目では、こうなる:</p>
+<pre><code class="language-nim">proc show(frames: var seq[Frame]; index: int) =
+  let preview = Preview(frame: frames.borrowAt(index))
+  if not preview.frame.hasValue:
+    echo &quot;missing index &quot;, index
+    return
+  when defined(borrowConflict):
+    frames.add Frame(number: 3, pixels: [9, 10, 11, 12])  # rejected
+  echo &quot;frame &quot;, preview.frame.get.number, &quot;, first pixel &quot;, preview.frame.get.pixels[0]
+</code></pre>
+<h3>3. 早すぎる変更</h3>
+<p><code>-d:borrowConflict</code> を付けると、印のある行もコンパイルされ、そこで止まる:</p>
+<pre><code>examples/borrow/06-scalar/step2.nim(23, 5) Error: &#39;frames&#39; is borrowed and cannot be mutated [pass --verbose for the Final IR]
+</code></pre>
+<h2>なぜ安全か</h2>
+<p><code>borrowAt</code> は、要素が一つか、一つも無い view を作る。範囲の外の添字なら、エラーにならず空の view になる。view はフィールドにできるので、<code>Preview</code> はフレームを所有せずに持てる。</p>
+<h2>どこまでできるか</h2>
+<ul>
+<li>読み取り専用。取っ手を通して要素を変更するには 07 を使う。</li>
+<li>空のまま <code>get</code> を呼ぶとプログラムが止まる。先に <code>hasValue</code> を確かめる。</li>
+</ul>
+<p>二桁の番号は、<a href="../../README.ja.md">一覧</a>にあるほかの例を指す。</p>
+<h2>理解度チェック</h2>
+<ol>
+<li>2 段目の <code>show</code> が <code>var seq[Frame]</code> を取るのはなぜか。</li>
+</ol>
+<details><summary>答え</summary>断られる行を置くためだけ。読むだけなら <code>var</code> は要らない。</details><ol start="2">
+<li><code>index</code> が範囲の外のとき、一覧は貸し出し中か。</li>
+</ol>
+<details><summary>答え</summary>貸し出し中になる。コンパイラーは添字の値を知らないので、view があるとみなす。</details><ol start="3">
+<li><code>run</code> が三枚目を足せるのはいつか。</li>
+</ol>
+<details><summary>答え</summary><code>show</code> から戻った後。プレビューはもう無い。</details><h2>動かしてみる</h2>
+<p>Nim・C コンパイラ・git・curl を使う:</p>
+<pre><code>git clone -b borrow-examples https://github.com/jasagiri/nimony
+cd nimony
+nim c -r src/hastur/hastur build all
+examples/borrow/try.sh run 06-scalar 2
+examples/borrow/try.sh reject 06-scalar
+</code></pre>
+
+
+</main></body>
+</html>
