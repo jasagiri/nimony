@@ -1,0 +1,1 @@
+tests/nimony/borrows/tborrow_fields_init_errors.nim(7, 17) Error: lent field 'value' must be initialized

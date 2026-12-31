@@ -18,7 +18,7 @@ proc run =
     echo alias.sample.get
     alias.sample = b.borrowAt(1)
     echo owner.sample.get
-  a.add 13
+    a.add 13
   b.add 23
   echo a.len, " ", b.len
 

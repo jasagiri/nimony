@@ -43,7 +43,8 @@ main()
   Finish the block before replacing the owner or resizing its sequence.
   Read-only access to an element does not imply deep immutability through
   references it contains. Mutable handles and arbitrary `lent` fields are
-  outside this API.
+  outside this API. See [borrowed object fields](borrow_fields.md) for
+  the opt-in language feature.
 
 ## A handle stored behind a reference (B8)
 
@@ -58,13 +59,15 @@ sequence's buffer valid across a resize.
 | Read through an alias | Allowed | Allowed |
 | Resize the observed source | Rejected | Rejected |
 | Rebind the field through the alias and read through the original | Reads the new selection | Reads the new selection |
-| Resize the old source immediately after rebinding | Allowed for a stable direct alias | Conservatively rejected in this experiment |
+| Resize the old source immediately after rebinding | Allowed for a stable direct alias | Allowed through an unmodified direct counted alias |
 | Resize both sources after leaving the block | Allowed | Allowed |
 
 For the owned case, enable `{.feature: "ownedRefs".}`. Borrow tracking must
 distinguish the owning edge from the shared descriptor. The alias is an
-ordinary counted reference. Keep the old sequence unchanged until both
-handles go out of scope. No change to reference counting is required.
+ordinary counted reference. An implicit conversion from owner to a counted
+reference to the same type preserves the identity of the heap cell. A
+conditional alias may reach several cells, so the checker keeps all the
+old sources in that case. No change to reference counting is required.
 The result covers direct, local holders. Dynamic graphs, arbitrary aliases,
 and references used as the **source** of the underlying storage need a
 separate ownership contract.
@@ -75,8 +78,6 @@ Build the tools and run `bin/hastur --no-build test tests/nimony/borrows`.
 The `tborrow_scalar*` tests use an element type with copying disabled,
 exercise invalid indices, and check diagnostics for source mutation,
 writing through the handle, and returning a local borrow. The `_ref` and
-`_owned` pairs check the two heap cases. The owned tests deliberately
-wait until scope exit to reuse both sources, leaving room for increased
-precision. To observe the current conservative rejection, move
-`a.add 13` into the block after the reassignment in
-`tborrow_scalar_owned.nim`.
+`_owned` pairs check the two heap cases. The owned test reuses the old source after the
+field is replaced, while both references still live. A conditional
+alias must retain all sources.

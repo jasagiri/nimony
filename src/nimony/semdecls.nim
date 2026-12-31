@@ -471,6 +471,12 @@ proc checkLocalTypeAllowed(c: var SemContext; dest: var TokenBuf; typ: var TypeC
     of FldY, GfldY: PosField
     else: PosLocal
   if pos == PosParam and c.routine.isMagic: return
+  if pos == PosField and BorrowedFieldsFeature in c.features and typ.typeKind == LentT:
+    # The modifier is legal only at the field boundary. Check its target
+    # exactly as we would a lent result, disallowing nested modifiers.
+    if reportTypeNotAllowed(c, dest, typ, PosReturn, c.routine.kind, typeStart, info):
+      typ = typeToCursor(c, dest, typeStart)
+    return
   if reportTypeNotAllowed(c, dest, typ, pos, c.routine.kind, typeStart, info):
     typ = typeToCursor(c, dest, typeStart)
 
@@ -2345,7 +2351,9 @@ proc componentsHoldByValue(n: Cursor; target: SymId; visited: var HashSet[SymId]
   while not result and n.hasMore:
     let k = n.substructureKind
     if k in {FldU, GfldU}:
-      result = holdsByValue(asLocal(n).typ, target, visited)
+      let typ = asLocal(n).typ
+      result = (target == SymId(0) and typ.typeKind == LentT) or
+        holdsByValue(typ, target, visited)
     elif k in {CaseU, WhenU, StmtsU, ElseU, OfU, ElifU}:
       var branch = sub(n)
       if k in {OfU, ElifU}:
