@@ -126,6 +126,27 @@ proc nilMark(n: Cursor): string =
   elif n.isNode("nil") or n.isNode("unchecked"): "nil"
   else: ""
 
+proc collectSources(n: Cursor; path: string; res: var string) =
+  ## Where the results of procs in the signature `n` point into: `establishesBorrow` and the
+  ## positions of the arguments. Without a position it is the first one.
+  if n.kind != TagLit: return
+  if n.isNode("establishesBorrow"):
+    var args = ""
+    var k = n
+    k.into:
+      while k.hasMore:
+        args.add " " & boundText(k)
+        skip k
+    res.add path & (if args.len > 0: args else: " 0") & ";"
+  else:
+    var i = 0
+    var k = n
+    k.into:
+      while k.hasMore:
+        collectSources k, (if n.isNode("pragmas"): path else: path & "/" & $i), res
+        inc i
+        skip k
+
 proc collectMarks(n: Cursor; path: string; res: var seq[string]) =
   ## The entries of `LiveState.ranges` for the type `n`.
   if n.kind == Symbol: res.add path & " =" & liveName(symName(n))
@@ -174,7 +195,12 @@ proc collectMarks(n: Cursor; path: string; res: var seq[string]) =
             skip p
       skip k
       collectMarks k, path & "/()", res         # what it returns
-      while k.hasMore: skip k
+      skip k
+      var sources = ""
+      while k.hasMore:
+        if k.isNode("pragmas"): collectSources k, "", sources
+        skip k
+      res.add path & "/^ borrows" & (if sources.len > 0: sources else: " nothing")
   elif n.isNode("distinct"): collectMarks n.childCursor, path, res
   elif n.isNode("set"):
     k = n.childCursor
@@ -232,7 +258,29 @@ proc collectRanges(n: Cursor; res: var OrderedTable[string, seq[string]]) =
         collectRanges k, res
         skip k
 
-proc collectRanges(path: string; res, parts: var OrderedTable[string, seq[string]]) =
+proc collectSources(n: Cursor; res: var OrderedTable[string, string]) =
+  ## Of all the procs that are declared in `n`.
+  if n.kind != TagLit: return
+  var k = n
+  if n.isNode("proc") or n.isNode("func") or n.isNode("method") or n.isNode("converter"):
+    k.into:
+      let name = liveName(symName(k))
+      for _ in 0 ..< 4: skip k                  # name, export marker, pattern, generic parameters
+      var sources = ""
+      for part in ["params", "result", "pragmas"]:
+        collectSources k, part, sources
+        skip k
+      if sources.len > 0: res[name] = sources
+      while k.hasMore:
+        collectSources k, res
+        skip k
+  else:
+    k.into:
+      while k.hasMore:
+        collectSources k, res
+        skip k
+
+proc collectRanges(path: string; live: var LiveState; parts: var OrderedTable[string, seq[string]]) =
   ## Leng has no ranges any more and does not know which pointers may be nil, only what sem
   ## wrote has that. The modules of the standard library are in a cache of their own; they
   ## do not change.
@@ -240,7 +288,8 @@ proc collectRanges(path: string; res, parts: var OrderedTable[string, seq[string
   var buf = parseFromFile(path)
   var n = beginRead(buf)
   if n.isNode("stmts"):
-    collectRanges n, res
+    collectRanges n, live.ranges
+    collectSources n, live.sources
     collectTypeParts n, parts
 
 proc noZero(pragmas: Cursor): string =
@@ -288,7 +337,7 @@ proc collectDecls(a: GenContext; res: var LiveState; aliases: var HashSet[string
     var buf = parseFromFile(path)
     var n = beginRead(buf)
     if not n.isNode("stmts"): quit "nifasm: " & path & ": expected (stmts)"
-    collectRanges a.baseDir / ".." / ".." / (if modname == MainModuleName: a.thisModule else: modname) & ".s.nif", res.ranges, parts
+    collectRanges a.baseDir / ".." / ".." / (if modname == MainModuleName: a.thisModule else: modname) & ".s.nif", res, parts
     n.into:
       while n.hasMore:
         if n.isNode("type"):
@@ -396,6 +445,7 @@ proc collectLive(a: var GenContext; labelPos: Table[int, int]; codeVaddr: uint64
                                       size: sizes.getOrDefault(name),
                                       body: bodyDigest(digester, symDecl(a, sym)),
                                       sig: rendered(sym.typ),
+                                      sources: result.sources.getOrDefault(name),
                                       uses: usesOf(a, id, labelPos, labelPos.getOrQuit(sym.offset)),
                                       frame: frames.getOrDefault(name))
         let own = loops.getOrDefault(name)
@@ -675,6 +725,10 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
       for f in newFrames:
         if mentions(p.sig, f): keepsOld = true
       if keepsOld: discard "called only by code of its own generation"
+      elif was.sources != p.sources:
+        # The callers were compiled with the arguments in mind that it had then.
+        notes.add "the result of proc `" & name & "` borrows from other arguments now: code that is " &
+                  "already running keeps calling the old one"
       elif sameType(was.sig, p.sig):
         patch.addInts "jump", [int(was.vaddr), int(p.vaddr)]
         # Also when nothing changed: whoever is in an older version finds the next one
@@ -789,6 +843,9 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
         if not c.called:
           problems.add "the index of an array of `" & name & "` starts at " & c.now.substr(5) & " now" & placeOf(c) &
                        " and started at " & c.was.substr(5) & ": its elements would all get another index"
+      elif c.now.startsWith("borrows "):
+        problems.add "what a proc of type `" & name & "` returns borrows from other arguments now" & placeOf(c) &
+                     ": code that is already running does not know. Keep the type, or use another name"
       elif c.now.startsWith("enum "): discard "it has them all, or is only what a proc takes"
       else: bounds = true
     if noNil:
