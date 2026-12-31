@@ -5362,8 +5362,8 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor) =
           "' is borrowed and cannot be mutated"
 
 proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
-  ## system.swap exchanges bits without hooks. Two system seq or view indices
-  ## designate either disjoint elements or exactly the same element (a
+  ## system.swap exchanges bits without hooks. System seq, array and view
+  ## indices designate disjoint elements or exactly the same element (a
   ## no-op), including Table.del swapping the last element with itself.
   if not isSystemSwap(decl): return false
   var n = args
@@ -5376,7 +5376,8 @@ proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
     skip source
     if not source.hasMore: return false
     let storage = skipModifier(getType(c.typeCache, source))
-    if not isSeqContainer(storage) and not isMutOpenArray(storage): return false
+    if storage.typeKind != ArrayT and not isSeqContainer(storage) and
+        not isMutOpenArray(storage): return false
     skip n
   result = true
 
