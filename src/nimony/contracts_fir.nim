@@ -1086,6 +1086,7 @@ iterator constructorItems(value: Cursor): tuple[val: Cursor, slot: BorrowSlot] {
 
 proc readArrayElement(c: var FirContext; n: Cursor; dest: var seq[BorrowInfo]): bool
 
+proc rawPointerType(t: Cursor): bool
 proc addPointerLoan(c: var FirContext; b: BorrowInfo; dest: var seq[BorrowInfo])
 
 proc loadsRefs(c: var FirContext; n: Cursor): bool =
