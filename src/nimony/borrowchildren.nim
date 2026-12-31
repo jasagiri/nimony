@@ -2,41 +2,25 @@
 # The normal borrow follows the backing storage, so it prevents a resize
 # but does not by itself distinguish writes by parent and child.
 
-type ChildBounds = object
-  first, last: int64 # inclusive, in the immediate parent's index space
-
-func childBounds(arg: Cursor; element: bool): ChildBounds =
-  result = ChildBounds(first: low(int64), last: high(int64))
-  var key = arg
-  skip key
-  if not key.hasMore: return
-  if key.isIntLit: result.first = key.intVal
-  if not element: skip key
-  if key.hasMore and key.isIntLit: result.last = key.intVal
-
-func intersectsChild(a, b: ChildBounds): bool =
-  a.first <= a.last and b.first <= b.last and a.first <= b.last and b.first <= a.last
-
 proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string) =
-  ## Only compare siblings with the exact same parent symbol. A dynamic
-  ## endpoint remains unbounded, even if its variable has a known value now.
-  var access = ChildBounds(first: low(int64), last: high(int64))
+  ## Only compare siblings with the exact same parent symbol.
+  var access = SliceAccess()
   if operation in ["[]=", "[]", "toMutOpenArray", "toOpenArray"]:
-    access = childBounds(arg, operation in ["[]=", "[]"])
+    access = sliceBounds(arg, operation in ["[]=", "[]"])
   var conflict = NoSymId
   for loan in c.p.flow.borrows.held:
     if loan.borrower == arg.symId or loan.childView notin c.p.mutableChildren: continue
     let init = c.p.mutableChildren.getOrQuit(loan.childView)
     if toUniqueId(init) == toUniqueId(call): continue
     var source = init
-    var held = ChildBounds(first: low(int64), last: high(int64))
+    var held = SliceAccess()
     if not init.isSymbol:
       source = init.childCursor
       if operation == "toOpenArray" and systemInstance(getType(c.typeCache, source), "toOpenArray"):
         continue
       skip source
-      held = childBounds(source, false)
-    if source.symId == arg.symId and intersectsChild(access, held):
+      held = sliceBounds(source, false)
+    if source.symId == arg.symId and not disjointIntervals(c, access, held):
       conflict = loan.borrower
       break
   if conflict != NoSymId:
