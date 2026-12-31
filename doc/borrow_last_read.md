@@ -99,3 +99,11 @@ for captures, defer and argument evaluation.
 
 See `tlast_view_children.nim` and `tlast_view_children_errors.nim` for
 sequential reborrows, simultaneous siblings, parent writes and copies.
+
+## Pointer receivers
+
+A local descriptor constructed from a named pointer dereference is
+eligible for the same final-read check. It keeps the storage captured
+when the view was created. Reading the descriptor for the last time
+ends its loan and leaves [pointer aliases](borrow_pointers.md) available
+for later accesses.

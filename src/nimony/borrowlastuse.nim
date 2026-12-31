@@ -88,7 +88,12 @@ proc collectViewLocals(r: var ViewReads; n: Cursor) =
       r.parents[name] = d.val.symId
       r.safe.incl toUniqueId(d.val)
     elif d.val.exprKind in CallKinds:
-      let source = viewReceiver(d.val)
+      var source = viewReceiver(d.val)
+      # A view through a named pointer is also a local descriptor.
+      # The forward pass tracks the storage captured at its creation.
+      if source.exprKind in {DerefX, DdotX} and
+          viewOperation(d.val) in ["toOpenArray", "toMutOpenArray"]:
+        source = source.childCursor
       if source.isSymbol:
         let op = viewOperation(d.val)
         if op == "toOpenArray" and d.val.exprKind == HcallX and hasPragma(d.pragmas, InlineP):
