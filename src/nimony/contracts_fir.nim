@@ -1089,6 +1089,15 @@ iterator constructorItems(value: Cursor): tuple[val: Cursor, slot: BorrowSlot] {
     inc index
     skip n
 
+proc storedFieldKind(c: var FirContext; obj, item: Cursor; slot: BorrowSlot): TypeKind =
+  ## The source may forward another field directly, or a hoisted call.
+  ## Check the storage type too, since an ordinary field copies a value.
+  if obj.exprKind in {OconstrX, NewobjX} and
+      (item.exprKind == HaddrX or getType(c.typeCache, item).typeKind in {LentT, MutT, OutT}):
+    let field = lookupField(c.typeCache, obj.childCursor, slot.field)
+    if not cursorIsNil(field): return field.typeKind
+  result = NoType
+
 proc readArrayElement(c: var FirContext; n: Cursor; dest: var seq[BorrowInfo]): bool
 
 proc loadsRefs(c: var FirContext; n: Cursor): bool =
@@ -1241,9 +1250,8 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
           dest[i].loc = value
     of OconstrX, NewobjX, TupconstrX, AconstrX:
       for v, slot in constructorItems(value):
-        if value.exprKind in {OconstrX, NewobjX} and
-            (v.exprKind == HaddrX or getType(c.typeCache, v).typeKind in {LentT, MutT}):
-          # A lent field stores the actual address, including a hoisted
+        if storedFieldKind(c, value, v, slot) in {LentT, MutT}:
+          # A borrowed field stores the actual address, including a hoisted
           # sequence subscript. The owner must stay live across copies.
           let address = if v.exprKind == HaddrX: v.childCursor else: v
           let temp = if address.isSymbol and address.symId in c.p.inlineVars:
@@ -1298,7 +1306,8 @@ proc tableViewOp(decl: Cursor): string =
   skip key
   if not key.hasMore or (key.typeKind != IntT and not isStringType(key)): return ""
   skip key
-  if key.hasMore and isArrayView(key): result = op
+  if key.hasMore and isArrayView(key): return op
+  result = ""
 
 proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
                             carried: openArray[BorrowInfo]; target = NoSymId;
@@ -4107,7 +4116,7 @@ proc zeroedStorage(c: var FirContext; typ: Cursor; depth = 0): ZeroedStorage =
         # object is walked branch by branch, which over-reports rather than
         # under-reports -- the branch that is not taken still occupies the
         # storage.
-        if field.typ.typeKind == LentT: return IsNil
+        if field.typ.typeKind in {LentT, MutT}: return IsNil
         result = zeroedStorage(c, field.typ, depth+1)
         if result != IsAValue: return
       else:
@@ -5205,12 +5214,25 @@ proc noteHiddenView(c: var FirContext; conv: Cursor) =
       c.p.hiddenViews.add (conv, b.loc)
       break
 
-proc noteHiddenViews(c: var FirContext; n: Cursor) =
+proc checkConstructorViews(c: var FirContext; n: Cursor; call: var CallContext) =
   if n.exprKind == BaseobjX:
     noteHiddenView(c, n)
   elif n.exprKind in {OconstrX, NewobjX, TupconstrX, AconstrX}:
     # `traverseExpr` does not visit the parts of a constructor.
-    for item, slot in constructorItems(n): noteHiddenViews(c, item)
+    for item, slot in constructorItems(n):
+      if storedFieldKind(c, n, item, slot) in {LentT, MutT}:
+        # Taking an address alone does not require initialization. A
+        # borrowed field also exposes the value, including in nested
+        # constructors. Check the location as an ordinary read.
+        var source = if item.exprKind == HaddrX: item.childCursor else: item
+        let root = locRootSym(c, source, true)
+        if root != NoSymId and c.p.tr.live and not isInitialized(c, root):
+          let x = getLocalInfo(c.typeCache, root)
+          if isParamLike(x.kind) and x.typ.typeKind == OutT:
+            buildErr c, source.info, "cannot prove that " & asNimCode(root) & " has been initialized"
+        traverseExpr c, source, call
+      else:
+        checkConstructorViews(c, item, call)
 
 proc allowHiddenView(c: var FirContext; arg: Cursor) =
   ## The callee only reads the object, so the borrow stays with the caller.
@@ -5228,7 +5250,7 @@ proc reportHiddenViews(c: var FirContext) =
 
 proc traverseExpr(c: var FirContext; pc: var Cursor; call: var CallContext) =
   let start = pc
-  noteHiddenViews(c, pc)
+  checkConstructorViews(c, pc, call)
   case pc.kind
   of Symbol:
     checkSharedAccess c, pc
@@ -5394,7 +5416,7 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor) =
           "' is borrowed and cannot be mutated"
 
 proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
-  ## system.swap exchanges bits without hooks. Two system seq indices
+  ## system.swap exchanges bits without hooks. Two system seq or view indices
   ## designate either disjoint elements or exactly the same element (a
   ## no-op), including Table.del swapping the last element with itself.
   if not isSystemSwap(decl): return false
@@ -5406,8 +5428,9 @@ proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
     var source = init.childCursor
     if not systemInstance(getType(c.typeCache, source), "[]"): return false
     skip source
-    if not source.hasMore or not isSeqContainer(skipModifier(getType(c.typeCache, source))):
-      return false
+    if not source.hasMore: return false
+    let storage = skipModifier(getType(c.typeCache, source))
+    if not isSeqContainer(storage) and not isMutOpenArray(storage): return false
     skip n
   result = true
 
@@ -5422,8 +5445,10 @@ proc indexedArg(c: var FirContext; value: Cursor; owner: var SymId; index: var i
   var n = call.childCursor
   if not systemInstance(getType(c.typeCache, n), "[]"): return false
   skip n
-  if not n.hasMore or not n.isSymbol: return false
-  owner = n.symId
+  if not n.hasMore: return false
+  let storage = if n.exprKind == HderefX: n.childCursor else: n
+  if not storage.isSymbol: return false
+  owner = storage.symId
   skip n
   if not n.hasMore or not n.isIntLit: return false
   index = n.intVal
@@ -5431,8 +5456,8 @@ proc indexedArg(c: var FirContext; value: Cursor; owner: var SymId; index: var i
 
 proc argumentsOverlap(c: var FirContext; a, b: Cursor; follow: bool): bool =
   if not overlaps(c, a, true, b, follow): return false
-  var x, y: SymId
-  var i, j: int64
+  var x, y = NoSymId
+  var i, j = 0'i64
   result = not (indexedArg(c, a, x, i) and indexedArg(c, b, y, j) and x == y and i != j)
 
 proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
@@ -9328,6 +9353,12 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     # alive far past the statement that needed it. Their aliasing is covered
     # precisely, and only for the duration of the call, by the inline-var
     # look-through in `locInner`.
+    if n.exprKind == OconstrX:
+      # A writer takes exclusive access. A read-only field or another
+      # view already held on the same local prevents this construction.
+      for item, slot in constructorItems(n):
+        if item.exprKind == HaddrX and storedFieldKind(c, n, item, slot) == MutT:
+          checkBorrowConflict(c, item.childCursor, item.info, "mutably borrowed")
     if derivesView(c, n): call.borrower = name
     # `let a = b` for a view `b`: `a` aliases whatever `b` does, so it takes over
     # `b`'s borrow. Otherwise `b = toOpenArray(r)` would release the only borrow

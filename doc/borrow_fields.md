@@ -52,3 +52,39 @@ The tests in `tests/nimony/borrows/tborrow_fields*` exercise a generic
 holder over a non-copyable element, rebinding, arrays, sequences,
 read-only access, lifetime checks and invalidation during argument
 evaluation. `tborrow_scalar_owned*` covers stable and conditional aliases.
+
+## Exclusive scalar fields
+
+A local `let` can hold one writable field. The use of `let` fixes which
+location the field refers to. Assignment to the field writes that location.
+
+```nim
+{.feature: "borrowedFields".}
+import std/syncio
+
+type Writer[T] = object
+  item: var T
+
+proc update() =
+  var x = 2
+  block:
+    let writer = Writer[int](item: x)
+    writer.item = 4
+    inc writer.item
+  echo x # 5
+
+update()
+```
+
+Construct a plain object with exactly one field, no base object and no
+attached hooks. The field must borrow an initialized local `var` of the
+same built-in integer, floating-point, character or Boolean type. A
+captured variable cannot supply the storage. Direct access to that local
+is suspended for the enclosing lexical scope, even after the writer's
+last use. An existing shared loan of the local prevents construction.
+
+Only the field can be used. Copying, passing, returning or capturing the
+holder is an error. A shorter-lived reader can borrow the field, which
+prevents writes through the writer until the reader is released. The
+`tborrow_fields_mut*` and `tborrow_fields_reborrow_errors` tests cover
+scope exit, exclusivity, reborrowing and the restrictions above.

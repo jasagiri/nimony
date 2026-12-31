@@ -5314,8 +5314,8 @@ proc buildObjConstrField(c: var SemContext; dest: var TokenBuf; st: var ObjInitS
     st.fields[fieldSym] = field
   if setFields.hasKey(fieldSym):
     dest.addSubtree setFields.getOrQuit(fieldSym)
-  elif field.typ.typeKind == LentT:
-    c.buildErr dest, info, "lent field '" & pool.symBasename(fieldSym) & "' must be initialized"
+  elif field.typ.typeKind in {LentT, MutT}:
+    c.buildErr dest, info, "borrowed field '" & pool.symBasename(fieldSym) & "' must be initialized"
   elif isUnion:
     # A union has a single active member: filling the unset members with
     # defaults emits sibling designated initializers, and C's
