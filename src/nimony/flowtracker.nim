@@ -140,6 +140,7 @@ type
 
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
+    childView*: int    ## reslice call identity, for active mutable parent checks
     loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
     refOrigin*: bool   ## loc is an allocation site this local ref can designate
     onCall*: CallEffect  ## checked only on invoking the holder
@@ -163,7 +164,7 @@ type
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
     a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and
-    a.onCall == b.onCall and a.slots == b.slots
+    a.onCall == b.onCall and a.slots == b.slots and a.childView == b.childView
 
 func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
   result = -1

@@ -200,6 +200,7 @@ type
     seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
     callbackViews: Table[int, Cursor]  # unconditional slice assignments by write index
     branchDepth: int
+    mutableChildren: Table[int, Cursor] # reslice identity -> original call
     readHolders: HashSet[SymId] # locals eligible for lastViewRead
     liveViews: Table[int, HashSet[SymId]] # live-in sets by statement identity
     callbackViewInits: Table[SymId, Cursor]  # var initializers are not stored in the type cache
@@ -5308,11 +5309,15 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
           return true
   result = false
 
+include borrowchildren
+
 proc borrowsForStore(c: var FirContext; value: Cursor): seq[BorrowInfo] =
   ## In a constructor like `(wrap(a), push(a))` the first element
   ## can be invalidated before the tuple is stored. Calls already check
   ## their arguments in `checkHoistedArgs`.
   result = borrowsCarriedBy(c, value)
+  if LastViewReadFeature in c.features and result.len > 0:
+    rememberMutableChild(c, value, result)
   if value.exprKind notin CallKinds and LenientAliasingFeature notin c.features:
     discard invalidatedView(c, result)
 
@@ -6426,6 +6431,7 @@ proc recordRaiseBorrows(c: var FirContext) =
   for b in c.p.flow.borrows: recordRaiseBorrow(c, b)
 
 proc analyseCall(c: var FirContext; n: var Cursor; call: var CallContext) =
+  checkMutableChildren(c, n)
   # A `{.noreturn.}` callee (e.g. `quit`, an out-of-range raiser) does not fall
   # through. Mark the path dead after it, so a sibling branch that assigns
   # `result` is correctly seen as the only way out (matches nj.nim, which emits

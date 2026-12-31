@@ -28,7 +28,7 @@ demo() # 40 30 4
 ## Recognized lifetimes
 
 The checker tracks locals initialized by the system's `toOpenArray` and
-`toMutOpenArray`, immutable descriptor copies, and the `borrowMut`, `reborrow`
+`toMutOpenArray`, direct descriptor copies, and the `borrowMut`, `reborrow`
 and `splitAtMut` constructors from `std/borrowregions`. It follows a direct
 source or a field path. A read of a copy keeps the original live too.
 Each descendant keeps its ancestors live, so a write through a child cannot
@@ -49,6 +49,23 @@ arbitrary user-declared containers and user-defined operations with the
 same names as the library routines do not get this rule. Iterator bodies
 are excluded. Where the proof is insufficient an explicit block still
 provides a lifetime boundary.
+
+## Mutable parent and child views
+
+With this feature enabled, a direct copy of a named `MutOpenArray` borrows
+the entire parent. A system `toMutOpenArray(first, last)` re-slice borrows
+the inclusive range in the parent's index space. The checker permits
+simultaneous siblings if their constant bounds prove they are disjoint.
+A write through the parent outside that range is allowed too. The check
+uses each live loan's own range, including after a branch rebinds a child.
+
+An overlapping mutable access, including passing the parent to a procedure
+that accepts a mutable view, must wait until the child dies. Unknown indices
+may overlap. The raw indexing operator can produce a `var` reference, so the
+same check covers an indexed read through the mutable parent. Reading
+`len` remains valid. The rule compares direct references to the same parent
+symbol. It does not track arbitrary aliases through objects or user-defined
+slice constructors. Use `std/borrowregions` for non-copyable region handles.
 
 ## Control flow
 
@@ -78,3 +95,6 @@ Run `bin/hastur --no-build test tests/nimony/borrows` after rebuilding.
 See `tlast_view_flow.nim` and `tlast_view_flow_errors.nim` for branch, loop,
 exception, descriptor-copy and reborrow cases, and `tlast_view_read_errors`
 for captures, defer and argument evaluation.
+
+See `tlast_view_children.nim` and `tlast_view_children_errors.nim` for
+sequential reborrows, simultaneous siblings, parent writes and copies.

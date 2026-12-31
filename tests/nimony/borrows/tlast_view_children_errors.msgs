@@ -1,0 +1,8 @@
+tests/nimony/borrows/tlast_view_children_errors.nim(7, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_children_errors.nim(8, 3) Error: 'parent' has an overlapping reborrow in 'child' [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_children_errors.nim(15, 15) Error: 'parent' has an overlapping reborrow in 'left' [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_children_errors.nim(23, 3) Error: 'parent' has an overlapping reborrow in 'child' [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_children_errors.nim(32, 12) Error: 'parent' has an overlapping reborrow in 'child' [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_children_errors.nim(41, 3) Error: 'parent' has an overlapping reborrow in 'child' [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_children_errors.nim(54, 3) Error: 'parent' has an overlapping reborrow in 'copy' [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_children_errors.nim(61, 14) Error: 'parent' has an overlapping reborrow in 'child' [pass --verbose for the Final IR]
