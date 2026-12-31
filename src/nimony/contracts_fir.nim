@@ -5545,6 +5545,33 @@ proc markTupleDestInit(c: var FirContext; n: Cursor) =
     else: markTupleDestInit(c, e)
     skip e
 
+proc checkStoreDest(c: var FirContext; dest, rhs: Cursor) =
+  ## The borrow checks for a store to `dest`. A tuple destination
+  ## `(x, (y, o.f)) = v` writes each of its elements.
+  if dest.exprKind == TupconstrX:
+    var e = dest.childCursor
+    skip e # the tuple type
+    while e.hasMore:
+      checkStoreDest(c, e, rhs)
+      skip e
+    return
+  if borrowMode(c, dest).isTracked:
+    checkBorrowConflict(c, dest, dest.info)
+  if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
+    checkDestAliasesValue(c, dest, rhs)
+
+proc recordStoreDest(c: var FirContext; dest: Cursor) =
+  ## Records the locations that `checkStoreDest` checked as written. Separate,
+  ## because `(a[0], a[1]) = (a[1], a[0])` must not see its own writes.
+  if dest.exprKind == TupconstrX:
+    var e = dest.childCursor
+    skip e # the tuple type
+    while e.hasMore:
+      recordStoreDest(c, e)
+      skip e
+    return
+  c.p.writes.add dest
+
 proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: Cursor;
                 call: var CallContext) =
   ## The store half of an assignment, after its value has been analysed: `n`
@@ -5562,11 +5589,8 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
       if v.exprKind in {AddX, SubX} and not noWrap(c, v): c.brokenSteps.incl destLoc
 
   # Check borrow conflicts for the destination
-  if borrowMode(c, n).isTracked:
-    checkBorrowConflict(c, n, n.info)
-  if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
-    checkDestAliasesValue(c, n, rhs)
-  c.p.writes.add n
+  checkStoreDest(c, n, rhs)
+  recordStoreDest(c, n)
   checkEscapingBorrow(c, valueStart, locRootSym(c, n))
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.

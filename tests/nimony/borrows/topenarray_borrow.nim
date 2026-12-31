@@ -235,3 +235,19 @@ proc testEmptyLiteral =
   assert Reader(data: @[]).data.len == 0
 
 testEmptyLiteral()
+
+# A tuple assignment may write what is next to a borrowed location, and the
+# location itself once the borrow has ended. Its elements may share a root.
+proc testTupleStore =
+  var o = Two(a: @[1, 2], b: @[3])
+  var n = 0
+  for x in o.a:
+    (o.b, n) = (@[x, n], n + x)
+  assert o.b[0] == 2
+  (o.a[0], o.a[1]) = (o.a[1], o.a[0])
+  assert o.a[0] == 2
+  (o.a, n) = (@[4], n + 1)
+  assert o.a[0] == 4
+  assert n == 4
+
+testTupleStore()
