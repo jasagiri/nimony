@@ -87,12 +87,11 @@ offset such as `k - 1` also needs proof that the arithmetic stays in range.
 One pair of ordered endpoints suffices, even when the other endpoints are
 unknown. No runtime comparison is inserted.
 
-The compiler can read a saved bound again when it is a signed integer
-literal, an unaliased by-value integer parameter, or an unaliased plain
-integer `let` initialized outside loops. It cannot use the present value
-of a mutable variable as evidence of what a descriptor captured earlier.
-Use an explicit `let` to keep a stable copy. An unknown ordering keeps
-the ordinary conflict. Indices on different descriptors are never
+The checker can reuse fixed bounds and [remember changing integer
+endpoints](borrow_slice_snapshots.md) at creation. A mutable variable's
+new value cannot stand in for the endpoint captured earlier. If there
+is no proof of separation, use a checked group as described below.
+Indices on different descriptors are never
 compared as if they were absolute. User-defined constructors with the same
 names are outside this rule.
 
