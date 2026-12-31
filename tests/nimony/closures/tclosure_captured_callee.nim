@@ -24,9 +24,13 @@ proc mainVar() =
   inner()
   let outer = proc () {.closure.} = inner()
   outer()
+  let callbacks = [(inner, outer)]
+  let callFirst = proc () {.closure.} = callbacks[0][0]()
   inner = func () {.closure.} = n += 10
   inner()
   outer()
+  echo n
+  callFirst()
   echo n
 
 func escaping(): proc (): int {.closure.} =
