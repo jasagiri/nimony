@@ -25,6 +25,8 @@ import std/asyncio
 import std/base64
 import std/bitops
 import std/borrowed
+import std/borrowregions
+import std/borrowsources
 import std/broadcast
 import std/channels
 import std/cmdline
@@ -151,6 +153,7 @@ import std/vectors
 import std/volatile
 import std/websocket
 import std/widestrs
+import std/windowtables
 import std/wordwrap
 import std/writenif
 import std/xmlparser
