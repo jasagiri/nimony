@@ -89,3 +89,60 @@ caller-owned view. The separate single-thread `delay` example above still
 uses cooperative cancellation. See `tborrow_threads` for a read, a race
 with cancellation and an exceptional return, and
 `tborrow_threads_errors` for a rejected capturing callback.
+
+## Asynchronous reads with checkpoints
+
+`startBorrowed` starts a worker and returns a move-only `BorrowTask[T,R]`.
+The handle retains a read-only loan, including when it is paused or has
+already been joined. Keep it in a block to make the storage reusable at
+the end of that block. A task that must outlive a local sequence can
+instead take the sequence by `sink` via `startOwned`. Its `OwnedTask[T,R]`
+has no dependency on the caller's storage. Both use the same operations.
+
+```nim
+import std/[borrowtasks, assertions]
+
+func sum(s: openArray[int]; acc: int): int {.nimcall.} =
+  result = acc
+  for x in s: result += x
+
+proc example() {.raises.} =
+  var a = @[1, 2, 3]
+  block:
+    var task = startBorrowed(a.toOpenArray(), 0, sum, 2)
+    let checkpoint = task.waitBorrowed()
+    doAssert checkpoint.phase == taskPaused and checkpoint.value == 3
+    let final = task.finishBorrowed()
+    doAssert final.phase == taskCompleted and final.value == 6
+  a.add 4
+```
+
+The chunk size must be positive. Input elements and accumulators are
+numbers, characters or Booleans. The reducer is a noncapturing, pure,
+nonraising procedure. It receives a read-only chunk and an accumulator.
+Empty inputs return the initial value without invoking the reducer.
+
+The worker owns one passive frame. It advances its continuation to the
+next suspension or return and publishes the accumulator, processed count
+and phase under a lock. Only that worker touches the saved continuation.
+The owner can run unrelated code or start other jobs. There is one OS
+thread per handle, including while parked. This API does not submit work
+to the global thread pool.
+
+* `pollBorrowed` returns the latest published snapshot. `waitBorrowed`
+  waits on a condition variable until a checkpoint or a terminal state.
+* Set `paused = true` to hold the task at the initial checkpoint.
+  `resumeBorrowed` claims a paused chunk once. A second call only succeeds
+  if the next checkpoint has already been reached.
+* `cancelBorrowed` requests cancellation once. A chunk in progress can
+  still contribute its result. A suspended frame is resumed to let it
+  return. It does not call the reducer after observing cancellation.
+* `finishBorrowed` drains any remaining work unless cancelled, then joins.
+  Repeating it returns the same result. Destruction requests cancellation
+  and joins if needed, including when unwinding an exception. A failed
+  thread creation releases the synchronization objects without joining.
+
+The handle has one controlling thread. A reducer that never returns can
+hold up cancellation and scope exit. Detached loans and callbacks that
+capture a local environment remain unsupported. See `tborrow_async`
+and its three companion rejection tests in `tests/nimony/borrows`.
