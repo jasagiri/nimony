@@ -1,0 +1,3 @@
+tests/nimony/borrows/tborrow_threads_errors.nim(10, 22) Error: Type mismatch at [position]
+runBorrowed(toOpenArray(items), captured, keep)
+[2] `.closure` mismatch (declared in lib/std/borrowtasks.nim(36, 1))
