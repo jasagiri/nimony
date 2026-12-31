@@ -122,7 +122,7 @@ numbers, characters or Booleans. The reducer is a noncapturing, pure,
 nonraising procedure. It receives a read-only chunk and an accumulator.
 Empty inputs return the initial value without invoking the reducer.
 
-The worker owns one passive frame. It advances its continuation to the
+With `startBorrowed` or `startOwned`, the worker owns one passive frame. It advances its continuation to the
 next suspension or return and publishes the accumulator, processed count
 and phase under a lock. Only that worker touches the saved continuation.
 The owner can run unrelated code or start other jobs. There is one OS
@@ -146,3 +146,61 @@ The handle has one controlling thread. A reducer that never returns can
 hold up cancellation and scope exit. Detached loans and callbacks that
 capture a local environment remain unsupported. See `tborrow_async`
 and its three companion rejection tests in `tests/nimony/borrows`.
+
+## Reusing a bounded set of workers
+
+`newBorrowPool(n)` starts exactly `n` worker threads for one controlling
+thread. `submitBorrowed` and `submitOwned` share the pool across element
+and result types. The source stays first so the borrowed handle carries the
+same loan as `startBorrowed`. The pool is the second argument. Both calls
+return the existing move-only handles with the same progress operations.
+
+```nim
+import std/[assertions, borrowtasks]
+
+func total(s: openArray[int]; acc: int): int {.nimcall.} =
+  result = acc
+  for item in s: result += item
+
+proc example() {.raises.} =
+  let pool = newBorrowPool(1)
+  var data = @[1, 2, 3]
+  block:
+    var first = submitBorrowed(data.toOpenArray(), pool, 0, total, 1)
+    doAssert first.waitBorrowed().value == 1
+    # Even one worker can service a second job while the first is paused.
+    var second = submitOwned(@[4, 5], pool, 0, total, 1)
+    doAssert second.finishBorrowed().value == 9
+    doAssert first.finishBorrowed().value == 6
+  data.add 4
+  pool.shutdown()
+```
+
+* `workerCount(pool)` is the number of live workers. The pool has one
+  FIFO of runnable chunks and no fixed limit on the number of handles.
+  A worker executes at most one chunk per turn. The task stores the
+  accumulator and processed count at a checkpoint. A paused task occupies
+  no worker and can resume on any of them. Draining a task puts its next
+  chunk at the back of the queue.
+* The pool and all of its handles have one controlling thread. Control
+  operations are for that thread only. Workers run pure, noncapturing,
+  nonraising scalar reducers outside the queue lock. The lock protects
+  the queue, each checkpoint and cancellation. Worker pointers refer to
+  stable task storage, even when a handle moves.
+* Cancellation removes a queued job or stops a paused job immediately.
+  A running chunk may publish one more result. The destructor waits until
+  no worker can touch the task, including during exception unwinding.
+  Joining, cancelling or shutting down does not shorten the handle's loan.
+* `shutdown(pool)` and pool destruction cancel unfinished jobs and join
+  every worker. Repeated shutdown is safe. Handles may outlive the pool.
+  Completed results remain available and paused jobs report
+  `taskCancelled` with their last checkpoint. To complete all jobs,
+  call `finishBorrowed` on each before shutdown.
+* A nonpositive worker count, a nonpositive chunk size or a submission
+  after shutdown raises `ValueError`. If thread creation fails, the
+  constructor joins the workers already started and propagates the error.
+  A reducer that does not return can still delay cancellation and joining.
+
+`tborrow_pool` covers mixed types, more jobs than workers, races,
+exception unwinding and shutdown. Its companion rejection tests cover
+escaping storage, mutation, copying and invalid callbacks.
