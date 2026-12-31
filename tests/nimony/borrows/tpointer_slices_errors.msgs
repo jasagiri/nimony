@@ -1,0 +1,2 @@
+tests/nimony/borrows/tpointer_slices_errors.nim(8, 15) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tpointer_slices_errors.nim(17, 15) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]

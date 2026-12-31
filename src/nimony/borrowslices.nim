@@ -22,11 +22,20 @@ proc sliceBounds(arg: Cursor; element: bool; halfOpen = false): SliceAccess =
   if not key.hasMore: return SliceAccess()
   result.last = key
 
-proc sliceAccess(c: var FirContext; decl, args: Cursor; held: bool): SliceAccess =
+proc sliceOwner(c: var FirContext; value: Cursor): Cursor =
+  result = value
+  if value.exprKind != DerefX: return
+  let places = pointerPlaces(c, value, true)
+  if places.len == 1 and places[0].ptrKind == AddressPointer and places[0].loc.isSymbol:
+    result = places[0].loc
+
+proc sliceAccess(c: var FirContext; decl, args: Cursor; held: bool;
+                 frozen = default(Cursor)): SliceAccess =
   ## Indices are comparable only within the exact same named storage.
   ## A second slice of a descriptor has its own relative index space.
   if not args.hasMore: return SliceAccess()
-  let base = if args.exprKind == HaddrX: args.childCursor else: args
+  let arg = if args.exprKind == HaddrX: args.childCursor else: args
+  let base = if cursorIsNil(frozen): sliceOwner(c, arg) else: frozen
   if not base.isSymbol or base.symId in c.p.inlineVars: return SliceAccess()
   let name = systemInstanceName(decl)
   if name == "toMutOpenArray" or (held and name == "toOpenArray"):
@@ -134,7 +143,9 @@ proc convertedSeqSlice(c: var FirContext; loan: BorrowInfo; args: Cursor): Slice
   ## followed by a slice on its temporary. The loan refers to the converter.
   ## Recover the outer bounds only from the immutable holder that directly
   ## slices this exact temporary. A named intermediate may be a subview.
-  let base = if args.exprKind == HderefX: args.childCursor else: args
+  let base = if not cursorIsNil(loan.pointerView): loan.loc
+             elif args.exprKind == HderefX: args.childCursor
+             else: args
   if not base.isSymbol or not isSeqContainer(skipModifier(getType(c.typeCache, base))):
     return SliceAccess()
   var after = args
@@ -147,15 +158,19 @@ proc convertedSeqSlice(c: var FirContext; loan: BorrowInfo; args: Cursor): Slice
   if not systemInstance(getType(c.typeCache, arg), "toOpenArray"): return SliceAccess()
   skip arg
   if not arg.isSymbol or arg.symId notin c.p.inlineVars or
-      toUniqueId(c.p.inlineVars.getOrQuit(arg.symId)) != toUniqueId(loan.loc):
+      toUniqueId(c.p.inlineVars.getOrQuit(arg.symId)) !=
+        toUniqueId(if cursorIsNil(loan.pointerView): loan.loc else: loan.pointerView):
     return SliceAccess()
   result = sliceBounds(arg, false)
   result.owner = base.symId
 
 proc disjointSlice(c: var FirContext; access: SliceAccess; write: Cursor; loan: BorrowInfo): bool =
-  let held = loan.loc
-  if access.owner == NoSymId or not write.isSymbol or write.symId != access.owner or
-      held.exprKind notin CallKinds: return false
+  if access.owner == NoSymId: return false
+  let owner = sliceOwner(c, write)
+  let through = not cursorIsNil(loan.pointerView)
+  let held = if through: loan.pointerView else: loan.loc
+  if not owner.isSymbol or owner.symId != access.owner or held.exprKind notin CallKinds:
+    return false
   var args = held.childCursor
   if not args.isSymbol or pool.symIsLocal(args.symId): return false
   let res = tryLoadSym(args.symId)
@@ -164,6 +179,7 @@ proc disjointSlice(c: var FirContext; access: SliceAccess; write: Cursor; loan: 
   var old = if held.exprKind == HcallX and systemInstance(res.decl, "toOpenArray"):
               convertedSeqSlice(c, loan, args)
             else:
-              sliceAccess(c, res.decl, args, true)
+              sliceAccess(c, res.decl, args, true,
+                          if through: loan.loc else: default(Cursor))
   old.holder = loan.borrower
   result = old.owner == access.owner and disjointIntervals(c, access, old)

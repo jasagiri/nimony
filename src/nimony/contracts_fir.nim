@@ -6317,7 +6317,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     # address taken through that field can nevertheless have live readers.
     if c.p.hasPointers and ptrmover.rootOf(w, CanFollowCalls) == NoSymId and
         borrowMode(c, w).isTracked:
-      checkBorrowConflict(c, w, w.info, justBorrowed = call.borrower)
+      checkBorrowConflict(c, w, w.info, justBorrowed = call.borrower, slice = slice)
     c.p.writes.add (w, DirectWrite)
     if not exchanged and not sharedElements and borrowMode(c, w).isTracked:
       forgetBorrowFields(c, w)

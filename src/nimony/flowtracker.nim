@@ -153,6 +153,7 @@ type
                        ## off the tree
     info*: NifLineInfo
     ptrKind*: PointerFact  ## pointer binding, excluded from active loans
+    pointerView*: Cursor  ## original bounds of a view taken through a pointer
 
   BorrowJEntry = object
     added: bool
@@ -166,7 +167,8 @@ type
     journaling: bool
 
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
-  if a.ptrKind != b.ptrKind: return false
+  if a.ptrKind != b.ptrKind or toUniqueId(a.pointerView) != toUniqueId(b.pointerView):
+    return false
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
     a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and
     a.onCall == b.onCall and a.slots == b.slots and a.childView == b.childView
