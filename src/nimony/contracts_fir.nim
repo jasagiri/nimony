@@ -983,7 +983,16 @@ proc markResultSlots(c: var FirContext; value: Cursor;
   ## holder any of its view fields may carry the borrow. Replacing all of
   ## them releases it. Keep explicit borrows and unknown layouts opaque.
   if establishesBorrow(c, value): return
-  let paths = viewPaths(c, callValueType(c, value))
+  var typ = callValueType(c, value)
+  if isViewRef(typ):
+    # A whole ref parameter can be forwarded unchanged. Keep that
+    # identity for escapingStoreRoot even when its fields are replaced.
+    for i in first ..< dest.len:
+      let source = dest[i].loc
+      if source.isSymbol and isViewRef(skipModifier(getType(c.typeCache, source))):
+        return
+    typ = typ.childCursor
+  let paths = viewPaths(c, typ)
   if paths.len > 0:
     let stop = dest.len
     for i in first ..< stop:
