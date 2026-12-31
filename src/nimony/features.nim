@@ -65,7 +65,7 @@ type
       ## global may only be passed to a `var`/`ptr` parameter of a `.sync`
       ## routine (an atomic operation, `acquire` and the like).
     BorrowedFieldsFeature
-      ## Explicit read-only references in object fields.
+      ## Read-only references and scoped scalar writers in object fields.
     OwnedRefsFeature
       ## RFC #575: object constructors yield `owned`, so that the creator of
       ## a cell is its owner. `owned ref T` / `owned proc` themselves are
