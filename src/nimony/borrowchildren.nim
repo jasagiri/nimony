@@ -2,6 +2,22 @@
 # The normal borrow follows the backing storage, so it prevents a resize
 # but does not by itself distinguish writes by parent and child.
 
+proc childParent(c: var FirContext; source: Cursor): Cursor =
+  ## A read-only slice of a MutOpenArray uses a hoisted conversion to
+  ## openArray. Only a whole-view conversion preserves the index origin.
+  result = source
+  if source.isSymbol and source.symId in c.p.inlineVars:
+    let init = c.p.inlineVars.getOrQuit(source.symId)
+    if init.exprKind in CallKinds:
+      var arg = init.childCursor
+      if systemInstance(getType(c.typeCache, arg), "toOpenArray"):
+        skip arg
+        if arg.isSymbol:
+          let parent = arg
+          skip arg
+          if not arg.hasMore and isMutOpenArray(skipModifier(getType(c.typeCache, parent))):
+            result = parent
+
 proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string) =
   ## Only compare siblings with the exact same parent symbol.
   var access = SliceAccess()
@@ -22,7 +38,7 @@ proc checkChildAccess(c: var FirContext; arg, call: Cursor; operation: string) =
       skip source
       held = sliceBounds(source, false)
       held.holder = loan.borrower
-    if source.symId == arg.symId and not disjointIntervals(c, access, held):
+    if childParent(c, source).symId == arg.symId and not disjointIntervals(c, access, held):
       conflict = loan.borrower
       break
   if conflict != NoSymId:
@@ -57,6 +73,7 @@ proc rememberMutableChild(c: var FirContext; init: Cursor; loans: var seq[Borrow
     if systemInstanceName(getType(c.typeCache, src)) notin ["toMutOpenArray", "toOpenArray"]:
       return
     skip src
+    src = childParent(c, src)
   if src.isSymbol and isMutOpenArray(skipModifier(getType(c.typeCache, src))):
     # A direct descriptor copy reborrows the whole view without a call.
     if init.isSymbol: checkChildAccess(c, src, init, "")

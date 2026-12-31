@@ -37,3 +37,14 @@ proc copied() =
   echo data[0], " ", data[1], " ", data[2]
 
 copied()
+
+proc readSibling() =
+  var data = [1, 2, 3, 4]
+  var parent = data.toMutOpenArray()
+  let left = parent.toOpenArray(0, 1)
+  let also = parent.toOpenArray(1, 2)
+  let right = parent.toMutOpenArray(3, 3)
+  right[0] = left[0] + also[0]
+  parent[0] = 9
+
+readSibling()
