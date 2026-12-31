@@ -3605,7 +3605,13 @@ func withSideEffect(x: int): int {.sideEffect.} =
   x * x
 ```
 
-
+A callback declared `{.noSideEffect.}` requires a function or procedure
+with that effect. Taking a `func` as a value preserves its default effect,
+including through an inferred `let`. A plain proc type makes no such
+promise. A pure callback may be passed by value to a plain proc parameter.
+Writable callback slots and nested callback signatures must agree on their
+effects. A direct cast from an impure proc to a `noSideEffect` proc is
+rejected as well.
 
 ## Contracts
 

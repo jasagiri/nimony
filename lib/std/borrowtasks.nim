@@ -1,9 +1,9 @@
-## Joined reads on a worker thread.
+## Joined reads on worker threads.
 ##
-## runBorrowed performs one integer read. startBorrowed and startOwned
-## schedule a scalar reduction with checkpoints. The handle is move-only.
-## Its destructor cancels unfinished work and always waits for the worker.
-## All callbacks are pure, noncapturing procs.
+## runBorrowed performs one integer read. Checkpointed reductions use a
+## dedicated thread (startBorrowed/startOwned) or a reusable BorrowPool
+## (submitBorrowed/submitOwned). Handles are move-only. Destruction cancels
+## unfinished work and waits for active readers.
 
 import std/[atomics, rawthreads, locks, assertions]
 
@@ -57,7 +57,12 @@ type
     processed*: int
     value*: R
   BorrowReducer*[T, R] = proc (part: openArray[T]; acc: R): R {.nimcall, noSideEffect.}
+
+include private/borrowpool
+
+type
   ReadCell[T, R, L] = object
+    ticket: nil PoolTicket
     thread: RawThread
     lock: Lock
     changed: Cond
@@ -84,8 +89,10 @@ func `=wasMoved`[T, R, L](task: var ReadTask[T, R, L]) {.nodestroy, inline.} =
   `=wasMoved`(task.loan)
 
 proc settle[T, R, L](cell: ReadOwner[T, R, L]; cancel: bool) =
-  # Only the owner joins. Release the lock before the worker can finish.
-  if not cell.joined:
+  let job = cell.ticket
+  if job != nil:
+    settleJob(job, cancel)
+  elif not cell.joined:
     acquire(cell.lock)
     if cancel: cell.stop = true
     else: cell.drain = true
@@ -98,8 +105,9 @@ proc `=destroy`[T, R, L](task: ReadTask[T, R, L]) {.sideEffect.} =
   let cell = task.owner
   if cell != nil:
     settle(cell, true)
-    deinitCond(cell.changed)
-    deinitLock(cell.lock)
+    if cell.ticket == nil:
+      deinitCond(cell.changed)
+      deinitLock(cell.lock)
   `=destroy`(task.owner)
   `=destroy`(task.loan)
 
@@ -187,26 +195,97 @@ proc startOwned*[T, R: TaskScalar](source: sink seq[T]; initial: R;
   launch(cell, start)
   result = OwnedTask[T, R](loan: loan, owner: cell)
 
+proc poolChunk[T, R: TaskScalar; L](cell: ptr ReadCell[T, R, L]; input: openArray[T];
+                                   lock: var Lock): bool =
+  # The checkpoint is exactly (processed, value). It lives in the task
+  # between steps, so a resumed step can run on a different worker.
+  let first = cell.progress.processed
+  let next = first + min(cell.size, input.len - first)
+  if first < next:
+    let acc = cell.progress.value
+    release(lock)
+    let value = cell.reduce(input.toOpenArray(first, next - 1), acc)
+    acquire(lock)
+    cell.progress.processed = next
+    cell.progress.value = value
+  result = next == input.len
+
+proc submit[T, R, L](cell: ReadOwner[T, R, L]; pool: BorrowPool; step: ChunkProc;
+                     paused: bool) {.raises.} =
+  let s = pool.state
+  if s == nil or s.closed or cell.size <= 0: raise ValueError
+  let job = PoolTicket(state: s, data: addr cell[], phase: addr cell.progress.phase,
+                       step: step)
+  cell.ticket = job
+  if not paused:
+    acquire(s.lock)
+    enqueue(addr s[], addr job[])
+    release(s.lock)
+
+proc submitBorrowed*[T, R: TaskScalar](source: openArray[T]; pool: BorrowPool;
+    initial: R; reduce: BorrowReducer[T, R]; chunkSize: int;
+    paused = false): BorrowTask[T, R] {.raises.} =
+  ## Keep source loaned to the returned handle. Pause after each nonfinal
+  ## chunk, releasing the worker for another job.
+  let cell = ReadOwner[T, R, openArray[T]](loan: source, reduce: reduce, size: chunkSize,
+    progress: BorrowProgress[R](phase: taskPaused, value: initial, processed: 0))
+  proc step(p: pointer; lock: var Lock): bool {.nimcall.} =
+    let shared = cast[ptr ReadCell[T, R, openArray[T]]](p)
+    result = poolChunk(shared, shared.loan, lock)
+  submit(cell, pool, step, paused)
+  result = BorrowTask[T, R](loan: source, owner: cell)
+
+proc submitOwned*[T, R: TaskScalar](source: sink seq[T]; pool: BorrowPool;
+    initial: R; reduce: BorrowReducer[T, R]; chunkSize: int;
+    paused = false): OwnedTask[T, R] {.raises.} =
+  ## Transfer a sequence to a pooled task. No loan on the caller remains.
+  let loan: seq[T] = @[]
+  let cell = ReadOwner[T, R, seq[T]](loan: source, reduce: reduce, size: chunkSize,
+    progress: BorrowProgress[R](phase: taskPaused, value: initial, processed: 0))
+  proc step(p: pointer; lock: var Lock): bool {.nimcall.} =
+    let shared = cast[ptr ReadCell[T, R, seq[T]]](p)
+    result = poolChunk(shared, shared.loan.toOpenArray(), lock)
+  submit(cell, pool, step, paused)
+  result = OwnedTask[T, R](loan: loan, owner: cell)
+
+proc snapshot[T, R, L](cell: ReadOwner[T, R, L]; waitForPause: bool): BorrowProgress[R] =
+  let job = cell.ticket
+  if job != nil:
+    if isClosed(job): return cell.progress
+    let s = job.state
+    acquire(s.lock)
+    while waitForPause and cell.progress.phase == taskRunning: wait(s.changed, s.lock)
+    result = cell.progress
+    release(s.lock)
+  else:
+    acquire(cell.lock)
+    while waitForPause and cell.progress.phase == taskRunning: wait(cell.changed, cell.lock)
+    result = cell.progress
+    release(cell.lock)
+
 proc pollBorrowed*[T, R, L](task: ReadTask[T, R, L]): BorrowProgress[R] =
   let cell = task.owner
   doAssert cell != nil
-  acquire(cell.lock)
-  result = cell.progress
-  release(cell.lock)
+  result = snapshot(cell, false)
 
 proc waitBorrowed*[T, R, L](task: ReadTask[T, R, L]): BorrowProgress[R] =
   ## Wait for the next pause or the terminal status.
   let cell = task.owner
   doAssert cell != nil
-  acquire(cell.lock)
-  while cell.progress.phase == taskRunning:
-    wait(cell.changed, cell.lock)
-  result = cell.progress
-  release(cell.lock)
+  result = snapshot(cell, true)
 
 proc resumeBorrowed*[T, R, L](task: ReadTask[T, R, L]): bool =
   let cell = task.owner
   doAssert cell != nil
+  let job = cell.ticket
+  if job != nil:
+    if isClosed(job): return false
+    let s = job.state
+    acquire(s.lock)
+    result = cell.progress.phase == taskPaused and not job.stop
+    if result: enqueue(addr s[], addr job[])
+    release(s.lock)
+    return
   acquire(cell.lock)
   result = cell.progress.phase == taskPaused and not cell.stop
   if result:
@@ -218,6 +297,14 @@ proc cancelBorrowed*[T, R, L](task: ReadTask[T, R, L]): bool =
   ## Cooperative cancellation takes effect at a chunk boundary.
   let cell = task.owner
   doAssert cell != nil
+  let job = cell.ticket
+  if job != nil:
+    if isClosed(job): return false
+    let s = job.state
+    acquire(s.lock)
+    result = cancelLocked(job)
+    release(s.lock)
+    return
   acquire(cell.lock)
   result = not cell.stop and cell.progress.phase in {taskPaused, taskRunning}
   if result:
