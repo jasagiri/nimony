@@ -61,3 +61,15 @@ Run the cases with `bin/hastur --no-build test tests/nimony/borrows`.
 The `tregion_*` examples cover child scope, sibling independence, nonzero
 array bounds, all 45 split positions for lengths 0 through 8, invalid
 intervals and split positions, illegal copying and overlapping writes.
+
+## Direct slices on one named sequence or array
+
+The compiler also compares the inclusive bounds of two direct system
+slice calls. When the upper bound of one is a literal below the literal
+lower bound of the other, the second mutable slice does not conflict with
+the first one. The other two endpoints can be dynamic. A shared endpoint
+overlaps. Calls that do not establish this ordering retain the whole
+storage borrow, as do operations that can resize the owner. This rule
+does not interpret indices relative to different descriptors as absolute
+positions and does not use the names of user-defined constructors.
+See `tdisjoint_views` and `tdisjoint_views_errors`.
