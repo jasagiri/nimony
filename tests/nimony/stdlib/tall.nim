@@ -151,6 +151,7 @@ import std/vectors
 import std/volatile
 import std/websocket
 import std/widestrs
+import std/windowtables
 import std/wordwrap
 import std/writenif
 import std/xmlparser
