@@ -27,7 +27,7 @@ import "../core" / [asmslots, machinedesc, analyser, planner, programs, asmbuf,
                     layout, stress]
 import machine_a64 as machine
 import "../core" / lengcheck
-import "../../lib/platform"
+import platform
 from machine_cortexm import nil
 from machine_rv32 import nil
 import emit, value, frame, stmt, asmproc
@@ -128,6 +128,7 @@ proc genProc(g: var CodeGen; info: ProcInfo) =
   # table (regLocal/boundTemps + the ra.locs snapshot) must be reset here or
   # RegisterBindingsMatchLoc breaks.
   g.rb.resetProc(); g.aliasToDecl.clear(); g.savedHomes.clear()
+  g.ovfBridges = @[]; g.ovfMode = OvfNone             # an untested one went with the bindings
   g.noFoldPos = -1
   g.curProcName = g.spelling(info.asmName)            # names the proc in this backend's diagnostics
   # Can an address into THIS frame exist at all? Only a stack-homed symbol has one, and
@@ -341,7 +342,7 @@ proc generateCortexM*(buf: var TokenBuf; inputPath: string; tags: TagPool;
 
 proc generateRv32*(buf: var TokenBuf; inputPath: string; tags: TagPool;
                    board = layout.Layout(); facts: seq[string] = @[];
-                   strict = false; extensions: set[CpuExtensionKind] = {}): string =
+                   strict = false; extensions: set[CpuExtension] = {}): string =
   ## Compile a parsed Leng module to RV32IMAFD asm-NIF, which nifasm's `riscv32`
   ## target assembles into a bare-metal firmware image. `extensions` are
   ## the optional CPU extensions the caller asserted (`zbb` for `cpop`/

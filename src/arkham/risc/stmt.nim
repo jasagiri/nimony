@@ -14,6 +14,7 @@
 
 import std / [assertions, tables, sets, envvars]
 import nifcore, nifcdecl
+import platform
 import "../core" / [asmslots, machinedesc, planner, programs, asmbuf,
                     context, diag, typeutil, constdata, exprpred,
                     mirrors, select, casejmp]
@@ -261,7 +262,7 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
     var isFloat = false
     var whenTrue = true
     block bottomTest:
-      if g.md.arch != Arm64: break bottomTest
+      if g.md.arch != A64: break bottomTest
       var last = default(Cursor)
       var it = c.childCursor.childCursor
       while it.hasMore: (last = it; skip it)
@@ -546,7 +547,12 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
     #   unsigned sub: ovf ⟺ a <u b   (borrow)
     # The bridge(s) stay bound across the `(ovf)` test that follows (only trivial
     # register moves may sit between — the Leng spec guarantees no call/bridge user),
-    # and that test consumes and releases them (see emitCond2's OvfC).
+    # and that test consumes and releases them (see `dropOvfPredicate`).
+    #
+    # `(ovf)` reports the LAST `keepovf`, so this one ends a predicate nobody has
+    # tested: `a * b + c * d` is three of them with one test at most, and a bridge
+    # for each is more than there are.
+    g.dropOvfPredicate()
     var cc = c
     cc.into:
       var opCur = cc                                        # the (op …) value
@@ -733,7 +739,7 @@ proc tryEmitCaseJmp(g: var CodeGen; c: Cursor; flags: set[StmtFlag]): bool =
   result = matchCaseJmp(c, CaseJmpMinBranches, shape)
   if result:
     case g.md.arch
-    of Arm64: g.emitCaseJmp(c, shape, flags, CasejmpA64, StmtsA64, withBase = true)
+    of A64: g.emitCaseJmp(c, shape, flags, CasejmpA64, StmtsA64, withBase = true)
     of ThumbM: g.emitCaseJmp(c, shape, flags, CasejmpM, StmtsM, withBase = false)
     of Rv32: g.emitCaseJmp(c, shape, flags, CasejmpRv, StmtsRv, withBase = true)
     else: result = false
@@ -787,7 +793,7 @@ proc emitProcBody*(g: var CodeGen; info: ProcInfo; frameHasCall: bool) =
   # It is live for the whole body, so no emit-time picker may hand it out: the
   # `regHoldsHome` union carries it (`rebuildHomes`), and `rawHomeRegs` covers the
   # last-resort pickers that judge by live bindings (`takeHeld`, `pickUnboundReg`).
-  if g.md.arch == Arm64 and g.plan.gpReg != NoReg:
+  if g.md.arch == A64 and g.plan.gpReg != NoReg:
     g.ab.tree GpbaseA64: g.emReg g.plan.gpReg
     g.rawHomeRegs.incl g.plan.gpReg
   g.retLabel2 = g.freshLabel()

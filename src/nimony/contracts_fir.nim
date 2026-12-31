@@ -6726,9 +6726,9 @@ proc invalidateStoreTo(c: var FirContext; n: Cursor) =
     skip e # the tuple type
     while e.hasMore:
       invalidateStoreTo(c, e)
+      invalidateContainers(c, e)
       skip e
     return
-  invalidateContainers(c, n)
   let destRoot = writtenRoot(c, n)
   var viaLinear = false
   let viaResult = varResultRoot(c, n, viaLinear)
@@ -7751,6 +7751,7 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
   let written = writtenRootOf(c.typeCache, n, c.p.aliasInits)
+  let dest = n
 
   # Now handle the destination (a Symbol; the NJVL `(v symId version)` form
   # is no longer produced, see the `VV` branch of `traverseStmt`)
@@ -7810,8 +7811,6 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
     assumeEnsures c, valueStart, getVarId(c, symId), call.olds, symId
     if call.olds.len > 0:
       for root in call.mutated: call.ensured.add root
-    if written.barrier: forgetShared(c, [written.sym])
-
     skip n
   else:
     let expected = storeTargetType(c, n)
@@ -7831,7 +7830,10 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
         addAsgnFact c, fact
     markTupleDestInit c, n
     traverseExpr c, n, call
-    if written.barrier: forgetShared(c, [written.sym])
+  # Last: the checks and facts above read the value, which was computed before
+  # the store. `members(g).n = g.n + 1` relates the stored value to the old `g.n`.
+  invalidateContainers(c, dest)
+  if written.barrier: forgetShared(c, [written.sym])
 
 proc traverseAsgn(c: var FirContext; n: var Cursor; call: var CallContext) =
   ## Handle `(asgn dest value)`. The value is the second operand but the first
