@@ -108,7 +108,7 @@ iterator topLevelSyms*(c: var SemContext; identifier: StrId): SymId {.sideEffect
     for sym in it.tab.getOrDefault(k):
       yield sym.name
 
-proc rawBuildSymChoiceForForeignModule(c: var SemContext; dest: var TokenBuf; module: SymId;
+proc rawBuildSymChoiceForForeignModule(c: SemContext; dest: var TokenBuf; module: SymId;
                                        identifier: StrId; info: NifLineInfo;
                                        marker: var HashSet[SymId]): int =
   result = 0
