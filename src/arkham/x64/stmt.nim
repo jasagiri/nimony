@@ -774,10 +774,14 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
     cc.into:
       let kPos = cursorToPosition(g.buf[], c)
       var opCur = cc                                        # the (op …) value
-      # The `(ovf)` that follows reads the flag THIS op sets: emit it even when
-      # constant-foldable (the allocator suppressed the fold at this position too).
-      g.noFoldPos = cursorToPosition(g.buf[], opCur)
-      block:
+      if foldedKeepOvf(opCur):
+        # A plain move would leave a previous operation's flags live.
+        g.ovfMode = OvfNever
+      else:
+        # The following (ovf) needs this op's flags even if the allocator
+        # could still fold it at this position.
+        g.ovfMode = OvfNone
+        g.noFoldPos = cursorToPosition(g.buf[], opCur)
         var opTy = opCur; inc opTy                          # past the op tag → its result type
         g.ovfSigned = isSignedType(opTy)
         # The hardware OF/CF reflects overflow at the OP's width, but arkham keeps int

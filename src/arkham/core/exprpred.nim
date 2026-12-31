@@ -25,6 +25,11 @@ import regbind, context
 # Ports of the allocator's private Builder predicates; these become the only
 # copies once the allocator's expression walk is deleted.
 
+proc foldedKeepOvf*(value: Cursor): bool {.inline.} =
+  ## Like lengc's genKeepOverflow, a non-arithmetic result of rewriting
+  ## x * 1, x + 0, etc. is a store that cannot set the overflow flag.
+  value.kind != TagLit or value.exprKind notin {AddC, SubC, MulC, DivC, ModC}
+
 proc commutativeExpr*(ek: LengExpr): bool {.inline.} =
   ## Integer ops for which `a op b == b op a` (so the heavier operand may be
   ## evaluated first and the lighter one folded after). `sub` is handled too —

@@ -1,0 +1,3 @@
+tests/nimony/borrows/tview_projection_errors.nim(9, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_projection_errors.nim(15, 15) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_projection_errors.nim(17, 47) Error: borrow of 'b' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]

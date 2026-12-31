@@ -1,0 +1,4 @@
+tests/nimony/borrows/tview_ref_seq_errors.nim(8, 16) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_seq_errors.nim(12, 15) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_seq_errors.nim(15, 15) Error: borrow of 'data' escapes the proc; a parameter borrow can only escape via the result [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_seq_errors.nim(19, 19) Error: borrow of 'items' escapes the proc; it does not live long enough [pass --verbose for the Final IR]

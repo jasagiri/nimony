@@ -1,0 +1,26 @@
+tests/nimony/borrows/tview_lent_projection_errors.nim(10, 11) Error: cannot mutate expression first(a).count
+tests/nimony/borrows/tview_lent_projection_errors.nim(11, 15) Error: cannot pass first(a).count to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(12, 18) Error: cannot pass first(a).count to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(13, 11) Error: cannot pass first(a).data to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(15, 7) Error: cannot mutate expression v[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(16, 7) Error: cannot pass v[0].data to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(20, 63) Error: cannot pass first(a).count to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(21, 59) Error: cannot pass a[0].count to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(26, 7) Error: cannot borrow from v[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(30, 7) Error: cannot borrow from v[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(34, 7) Error: cannot borrow from u[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(39, 7) Error: cannot borrow from u[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(43, 7) Error: cannot borrow from u[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(47, 14) Error: cannot borrow from u[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(52, 3) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(59, 7) Error: cannot borrow from u[0].count
+tests/nimony/borrows/tview_lent_projection_errors.nim(65, 11) Error: cannot mutate expression parts(a)[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(66, 15) Error: cannot pass parts(a)[0] to var/out T parameter
+tests/nimony/borrows/tview_lent_projection_errors.nim(72, 15) Error: cannot mutate expression readTuple(a)[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(76, 17) Error: cannot borrow from x[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(80, 17) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(84, 19) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(88, 3) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(92, 3) Error: cannot borrow from u[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(98, 3) Error: cannot borrow from part[0]
+tests/nimony/borrows/tview_lent_projection_errors.nim(102, 3) Error: cannot borrow from u[0]

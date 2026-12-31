@@ -51,3 +51,19 @@ viaObject()
 viaTuple()
 viaDistinct()
 discard escapes()
+
+# The hidden address of a var argument must not hide its owner.
+proc fromVar(s: var seq[int]): openArray[int] = toOpenArray(s)
+
+proc viaVar =
+  var a = @[1]
+  let v = fromVar(a)
+  a.add 2
+  discard v[0]
+
+proc escapeVar(): openArray[int] =
+  var a = @[1]
+  result = fromVar(a)
+
+viaVar()
+discard escapeVar()

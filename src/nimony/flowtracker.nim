@@ -131,8 +131,19 @@ func snapshot(x: Inits): HashSet[SymId] = x.s   # a plain value copy
 # --------------------------------------------------------------- borrows
 
 type
+  BorrowSlot* = object
+    field*: SymId      ## object field, or NoSymId for a positional element
+    index*: int64      ## zero-based, -1 for a dynamic array index
+
+  CallEffect* = enum
+    NoCallEffect, WritesOnCall, CallsOnCall, InheritedWrite
+
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
+    loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
+    refOrigin*: bool   ## loc is an allocation site this local ref can designate
+    onCall*: CallEffect  ## checked only on invoking the holder
+    slots*: seq[BorrowSlot]  ## within borrower, innermost first
     loc*: Cursor       ## the borrowed location, as the lowered module writes
                        ## it; `contracts_fir` reads root, fields and indices
                        ## off the tree
@@ -144,13 +155,15 @@ type
 
   Borrows* = object
     ## Journaled set of the borrows that may be active. Two entries are the
-    ## same borrow when they agree on `borrower` and `path`.
+    ## same borrow when they agree on holder, duration, slots and location.
     s: seq[BorrowInfo]
     journal: seq[BorrowJEntry]
     journaling: bool
 
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
-  a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc)
+  a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
+    a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and
+    a.onCall == b.onCall and a.slots == b.slots
 
 func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
   result = -1
@@ -159,6 +172,14 @@ func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
 
 iterator items*(x: Borrows): BorrowInfo =
   for b in x.s: yield b
+
+iterator held*(x: Borrows): BorrowInfo =
+  ## Delayed writes follow the same control-flow joins and scope exits,
+  ## but naming a closure does not keep its captured storage borrowed.
+  for b in x.s:
+    if b.onCall == NoCallEffect and not b.refOrigin: yield b
+
+func len*(x: Borrows): int {.inline.} = x.s.len
 
 func incl*(x: var Borrows; b: BorrowInfo) =
   if x.s.find(b) < 0:
@@ -169,11 +190,28 @@ func delAt(x: var Borrows; i: int) =
   if x.journaling: x.journal.add BorrowJEntry(added: false, b: x.s[i])
   x.s.del i    # order is irrelevant, so swap-delete is fine
 
-func endBorrowsOf*(x: var Borrows; borrower: SymId) =
-  ## The borrows held by `borrower` end: it died or was rebound.
+func excl*(x: var Borrows; b: BorrowInfo) =
+  let i = x.s.find(b)
+  if i >= 0: x.delAt i
+
+func overwritten(held, written: openArray[BorrowSlot]): bool =
+  ## Paths run from the innermost slot out. Writing `x.a` replaces `x.a.b`
+  ## but neither `x.c` nor a borrow whose field within `x` is unknown.
+  let start = held.len - written.len
+  if start < 0: return false
+  for i in 0 ..< written.len:
+    # Even two dynamic indices need not select the same element.
+    if written[i].index < 0 or held[start + i] != written[i]: return false
+  result = true
+
+func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = [];
+                   callsOnly = false) =
+  ## The holder died or was rebound, possibly just one of its fields.
   var i = 0
   while i < x.s.len:
-    if x.s[i].borrower == borrower: x.delAt i
+    if x.s[i].borrower == borrower and (not callsOnly or x.s[i].onCall != NoCallEffect) and
+        overwritten(x.s[i].slots, slots):
+      x.delAt i
     else: inc i
 
 func checkpoint*(x: Borrows): int {.inline.} = x.journal.len
@@ -272,6 +310,24 @@ func snapshot*(fs: FlowState): FlowSnap =
 
 func borrowsOf*(snap: FlowSnap): seq[BorrowInfo] {.inline.} = snap.borrows
 
+func passFinally*(edge: var seq[BorrowInfo]; fs: FlowState; written: openArray[SymId]) =
+  ## The fin ran on the union of its incoming borrows. For holders it
+  ## wrote, take all possible outcomes. Untouched holders keep only the
+  ## borrows of this edge: a returning path must not burden fall-through.
+  var live: seq[BorrowInfo] = @[]
+  for b in fs.borrows:
+    if b.borrower in written or edge.find(b) >= 0: live.add b
+  edge = live
+
+func passFinally*(edge: var FlowSnap; fs: FlowState; written: openArray[SymId]) =
+  passFinally(edge.borrows, fs, written)
+
+func restoreBorrows*(fs: var FlowState; bs: seq[BorrowInfo]) =
+  setBorrowsTo(fs.borrows, fs.borrows.checkpoint, bs)
+
+func restoreBorrows*(fs: var FlowState; snap: FlowSnap) =
+  fs.restoreBorrows snap.borrows
+
 func inclInits*(fs: var FlowState; snap: FlowSnap) =
   ## Add `snap`'s inits to `fs` (journaled).
   for s in snap.inits: fs.inits.incl s
@@ -292,6 +348,13 @@ func inheritInits*(dst: var FlowState; src: FlowState) =
   ## captured outer local stays proven-initialized inside the nested body.
   for s in src.inits.snapshot:
     dst.inits.incl s
+  for b in src.borrows:
+    # The outer variable can be rebound before this routine runs.
+    # Keep its old writes for checks inside the body only.
+    if b.onCall in {WritesOnCall, InheritedWrite}:
+      var inherited = b
+      inherited.onCall = InheritedWrite
+      dst.borrows.incl inherited
 
 proc joinSnap*(a, b: FlowSnap): FlowSnap =
   ## The lattice join (⊔): a var is initialized only if init on both sides, and

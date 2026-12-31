@@ -60,6 +60,7 @@ type
 
   OvfMode* = enum
     OvfNone,                                  ## no pending keepovf predicate
+    OvfNever,                                 ## optimizer folded the operation away
     OvfSign,                                  ## overflow iff `ovfReg` is negative (signed add/sub)
     OvfCmpLo,                                 ## overflow iff `ovfReg <u ovfReg2` (unsigned carry/borrow)
     OvfNeqZero                                ## overflow iff `ovfReg != 0` (a64 mul: smulh/umulh high half)
@@ -454,9 +455,8 @@ type
                                              ## the `(ovf)` test that immediately follows it picks
                                              ## the right hardware-flag branch (`jo`/`jno` for a
                                              ## signed op, `jb`/`jae` = CF for an unsigned op)
-    ovfMode*: OvfMode                         ## a64: how the pending `(ovf)` test reads the
-                                             ## overflow predicate (no flag-setting arithmetic in
-                                             ## the nifasm a64 vocabulary — see genStmt KeepovfS)
+    ovfMode*: OvfMode                         ## OvfNever after folding, otherwise a64 uses a
+                                             ## register predicate and x64 reads hardware flags
     ovfReg*: Reg                              ## a64 OvfSign: the register holding the sign-bit
                                              ## predicate; OvfCmpLo: the cmp's LHS
     ovfReg2*: Reg                             ## a64 OvfCmpLo: the cmp's RHS

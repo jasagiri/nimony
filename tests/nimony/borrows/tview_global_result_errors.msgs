@@ -1,0 +1,7 @@
+tests/nimony/borrows/tview_global_result_errors.nim(8, 10) Error: borrow of 'storage' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_global_result_errors.nim(11, 18) Error: borrow of 'storage' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_global_result_errors.nim(14, 19) Error: borrow of 'current' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_global_result_errors.nim(17, 9) Error: borrow of 'storage' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_global_result_errors.nim(30, 12) Error: borrow of 'storage' escapes the proc; cannot store a mutable global's borrow through a parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_global_result_errors.nim(33, 7) Error: borrow of 'current' escapes the proc; cannot store a mutable global's borrow through a parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_global_result_errors.nim(36, 15) Error: borrow of 'storage' escapes the proc; cannot store a mutable global's borrow through a parameter [pass --verbose for the Final IR]

@@ -1,0 +1,4 @@
+tests/nimony/borrows/tview_move_args_errors.nim(15, 11) Error: 'a' is borrowed and cannot be passed to a 'sink' parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_move_args_errors.nim(16, 11) Error: 'b' is borrowed and cannot be passed to a 'sink' parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_move_args_errors.nim(17, 22) Error: 'c' is borrowed and cannot be passed to a 'sink' parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_move_args_errors.nim(18, 29) Error: 'd' is borrowed and cannot be passed to a 'sink' parameter [pass --verbose for the Final IR]
