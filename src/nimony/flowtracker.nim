@@ -240,12 +240,21 @@ func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot]
       x.delAt i
     else: inc i
 
+func isDescriptorLoan(b: BorrowInfo): bool {.inline.} =
+  ## Iterator guards, call effects, allocation identities and borrows
+  ## carried in fields have their own lifetimes.
+  b.onCall == NoCallEffect and not b.refOrigin and not b.loopOnly and b.slots.len == 0
+
 func endViewRead*(x: var Borrows; holder: SymId) =
-  ## Last use of the descriptor does not end a loop guard or call effect.
   for i in countdown(x.s.high, 0):
     let b = x.s[i]
-    if b.borrower == holder and b.onCall == NoCallEffect and not b.refOrigin and
-        not b.loopOnly and b.slots.len == 0:
+    if b.borrower == holder and b.isDescriptorLoan: x.delAt i
+
+func endDeadViews*(x: var Borrows; candidates, live: HashSet[SymId]) =
+  ## Inspect the active loans only, recording removals for branch rollback.
+  for i in countdown(x.s.high, 0):
+    let b = x.s[i]
+    if b.isDescriptorLoan and b.borrower in candidates and b.borrower notin live:
       x.delAt i
 
 func checkpoint*(x: Borrows): int {.inline.} = x.journal.len
