@@ -812,6 +812,12 @@ proc outlivesProc(c: var FirContext; s: SymId): bool =
   result = x.crossedProc > 0 or x.kind in {GvarY, TvarY, GletY, TletY} or
            (isParamLike(x.kind) and x.typ.typeKind in {MutT, OutT})
 
+proc storeOutlivesProc(c: var FirContext; root: SymId; dest: Cursor): bool =
+  # A by-value parameter is local, but a write through one of its refs
+  # reaches an object the caller can still observe after the call.
+  result = outlivesProc(c, root) or
+    (isParamLike(localInfoOf(c, root).kind) and throughPointer(c, dest, {RefT}))
+
 proc callValueType(c: var FirContext; n: Cursor): Cursor =
   ## A `lent` or `var` result, e.g. a container's `[]`, can itself refer
   ## to a view. Loading its value copies the view, not its elements.
@@ -7218,7 +7224,7 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
       return
     let storage = if cursorIsNil(arg): view else: arg
     let root = locRootSym(c, storage)
-    if root != NoSymId and outlivesProc(c, root):
+    if root != NoSymId and storeOutlivesProc(c, root, storage):
       checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
       if root == c.p.resultSym: checkResultBorrow(c, value, carried)
     storeThroughVarResult(c, storage, carried)
@@ -7252,11 +7258,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       skip e
     return
   let root = locRootSym(c, n)
-  # A by-value parameter is local, but a write through one of its refs
-  # reaches an object the caller can still observe after the call.
-  if root != NoSymId and carried.len > 0 and
-      (outlivesProc(c, root) or
-       (isParamLike(localInfoOf(c, root).kind) and throughPointer(c, n, {RefT}))):
+  if root != NoSymId and carried.len > 0 and storeOutlivesProc(c, root, n):
     checkBorrowOutlivesProc(c, value, carried, root, throughPointer(c, n, {PtrT}))
     if root == c.p.resultSym: checkResultBorrow(c, value, carried)
 
@@ -7269,7 +7271,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       return
     elif ownsViewStorage(typ):
       let owner = locRootSym(c, arg)
-      if owner != NoSymId and owner != root and outlivesProc(c, owner):
+      if owner != NoSymId and owner != root and storeOutlivesProc(c, owner, arg):
         checkBorrowOutlivesProc(c, value, carried, owner)
         if owner == c.p.resultSym: checkResultBorrow(c, value, carried)
       storeThroughVarResult(c, arg, carried)
