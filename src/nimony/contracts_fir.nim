@@ -200,8 +200,8 @@ type
     seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
     callbackViews: Table[int, Cursor]  # unconditional slice assignments by write index
     branchDepth: int
-    unreadArms: Table[int, seq[SymId]] # final branch arms with no remaining reads
-    lastViewReads: Table[int, seq[SymId]] # completed statement -> local holders
+    readHolders: HashSet[SymId] # locals eligible for lastViewRead
+    liveViews: Table[int, HashSet[SymId]] # live-in sets by statement identity
     callbackViewInits: Table[SymId, Cursor]  # var initializers are not stored in the type cache
     takenCallbacks: Table[int, seq[BorrowInfo]]  # call results before pop or move changes their source
     procCanRaise: bool
@@ -9711,9 +9711,8 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   if n.finalIrKind != UnknownV:
     call = freshCall()
   let start = n
-  if c.p.unreadArms.len != 0 and toUniqueId(start) in c.p.unreadArms:
-    for holder in c.p.unreadArms.getOrQuit(toUniqueId(start)):
-      c.p.flow.borrows.endViewRead(holder)
+  if c.p.liveViews.len != 0 and toUniqueId(start) in c.p.liveViews:
+    c.p.flow.borrows.endDeadViews(c.p.readHolders, c.p.liveViews.getOrQuit(toUniqueId(start)))
   # See `stmtContext`: a statement from another file is expanded code, and
   # naming it would send the reader to a template body in the stdlib.
   if n.info.isValid and (cursorIsNil(c.p.currentProcStart) or
@@ -9901,9 +9900,6 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   if conditional: dec c.p.branchDepth
   if c.p.lentTemps.len > 0: readTemps c, start
   if c.p.hiddenViews.len > 0: reportHiddenViews c
-  if c.p.lastViewReads.len != 0 and toUniqueId(start) in c.p.lastViewReads:
-    for holder in c.p.lastViewReads.getOrQuit(toUniqueId(start)):
-      c.p.flow.borrows.endViewRead(holder)
 
 proc traverseToplevel(c: var FirContext; n: var Cursor; call: var CallContext) =
   ## `call` as for `traverseStmt`.
