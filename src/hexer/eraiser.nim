@@ -23,8 +23,8 @@ one pass that implements them.
   like any other use of `result` (and of a retyped local, whose check has
   passed), is simply `result[1] = x`. Rebuilding the whole tuple there would
   nest `x` one level deep, which hides a `.passive` call from `cps`: it ends
-  a state only where a suspension point is the ROOT of the value.
-- `return x` builds the tuple. `result` itself already IS the tuple, so
+  a state only where a suspension point is the root of the value.
+- `return x` builds the tuple. `result` itself is the tuple already, so
   `return result` needs no rebuild — and must not get one, see `trRet`.
 - `raise e` becomes `raise (e, result)`.
 
@@ -43,7 +43,7 @@ Downstream consequences of it all happening here:
 - The destroyer sees a tuple-typed temp like any other local, and `cps` sees a
   coroutine that happens to return a tuple. Neither has to know about this
   pass.
-- A pass that runs LATER and still needs to signal an error must emit the
+- A pass that runs later and still needs to signal an error must emit the
   finished form, because nothing lowers raises after this point. The
   duplifier's out-of-memory check is the only such case; it goes through
   `builtintypes.addRaisedCode`.
@@ -57,11 +57,11 @@ pass.** What that removed elsewhere:
   `finallySection` per scope and a fresh-variable cloner purely to replicate
   `finally` bodies; a `raise` is now an ordinary routine exit, and a `jmp` to a
   handler unwinds through the same scope walk a `break` always did.
-- `lengcgen` no longer has an `except` label stack. Its `trTry` handles only
-  the handler-less `try`/`finally` that `cps` builds for the `corofor`
-  trampoline, and its `trRaise` only ever emits a `return`.
+- `lengcgen` no longer has an `except` label stack. No `try` reaches its
+  `trTry`, as no later pass builds one, and its `trRaise` only ever emits a
+  `return`.
 
-The one `raise` that still reaches codegen is the kind a LATER pass emits for
+The one `raise` that still reaches codegen is the kind a later pass emits for
 an unrecoverable failure — the duplifier's out-of-memory check — which no
 handler catches and which builds its payload with
 `builtintypes.addRaisedCode`.
@@ -75,7 +75,7 @@ import ".." / nimony / [nimony_model, decls, programs, typenav, sizeof, typeprop
                         builtintypes, reporters]
 import ".." / models / tags
 import ".." / finalir / finalir_model
-import passes
+import passes, closuretypes
 include ".." / nimony / nif_annotations
 
 type
@@ -95,8 +95,12 @@ type
       ## declarations go by: a local is only ever used after it is declared,
       ## so a single forward pass sees every declaration before every use.
     canRaise: bool
-      ## Does the ROUTINE being translated raise? Decides whether `result` and
+      ## Does the routine being translated raise? Decides whether `result` and
       ## the returns carry a tuple.
+    inCoroIter: bool
+      ## Is it a `.closure` or `.passive` iterator? See `refuseInFinally`.
+    isClosureIter: bool
+      ## Is it a `.closure` iterator? See `emitDroppedCheck`.
     resultSym: SymId
     retType: Cursor
       ## The routine's source-level return type, i.e. before
@@ -104,17 +108,35 @@ type
     exits: seq[ExitScope]
       ## The constructs a `raise`/`break`/`return` has to unwind through,
       ## innermost last. See `ExitScope`.
+    returned: TokenBuf
+      ## What the `return`s that owe a `finally` hand back once it has run:
+      ## the location of `result`, or a `.`. The same for all of a routine, see
+      ## `trRet`.
     errorCodeType: TokenBuf
       ## `ErrorCode`, the type of a synthesized handler binding: it has to
       ## outlive the `TypeCache` entries that point into it.
 
   ExitKind = enum
-    TryExit     ## the BODY of a `try` (never its handler or its finally:
+    TryExit     ## the body of a `try` (never its handler or its finally:
                 ## those are translated with the frame already popped, so a
                 ## raise in them propagates past this `try`, as it must)
-    BlockExit   ## a `block`/`while`/`corofor` that a `break` can target
+    BlockExit   ## a `block`/`while` that a `break` can target
     LabelScope  ## a replicated `finally` body: it declares labels of its own
                 ## and nothing else, so a `jmp` inside it leaves no region
+
+  WayOutKind = enum
+    ToLabel     ## a `jmp` to a `(lab)` outside the `try`
+    ToHandler   ## a raise on its way to an enclosing `try`'s handler
+    ToReturn    ## a `return`
+    ToCaller    ## a raise that leaves the routine
+
+  WayOut = object
+    ## Where control goes once every `finally` in between has run.
+    kind: WayOutKind
+    target: SymId
+      ## The label, for the kinds that have one.
+    pad: SymId
+      ## `(lab)` behind the `try` where this way out runs the `finally`.
 
   ExitScope = object
     kind: ExitKind
@@ -132,6 +154,11 @@ type
       ## it, which a bare `raise` in the handler raises again.
     fin: Cursor
       ## This `try`'s `(fin ...)` body, to replicate on every way out.
+    waysOut: seq[WayOut]
+      ## The ways out of this `try` met so far that owe its `fin`; `trTry`
+      ## emits a pad for each, see `leaveBy`.
+    leaving: SymId
+      ## The variable that hands the code of a `ToCaller` raise to its pad.
     labels: HashSet[SymId]
       ## `TryExit`: the `(lab)`s declared inside the region. A `(jmp L)` to
       ## any other label leaves the region and owes its `finally`.
@@ -201,7 +228,7 @@ proc finishRaiseTuple(c: var Context; dest: var TokenBuf; info: NifLineInfo) =
 proc addErrorCodeOf(c: var Context; dest: var TokenBuf; target: SymId;
                     isVoidCall: bool; info: NifLineInfo) =
   ## The error code sitting in a raising call's temp. A void call's temp holds
-  ## only the code, so it IS the code.
+  ## only the code, so it is the code itself.
   if isVoidCall:
     dest.addSymUse target, info
   else:
@@ -225,7 +252,7 @@ proc collectLabels(n: Cursor; labels: var HashSet[SymId]) =
 
 proc freshVars(n: var Cursor; newVars: var Table[SymId, SymId]; idgen: var int;
                dest: var TokenBuf) =
-  ## Copy a subtree, renaming every local and label it DECLARES: a `finally`
+  ## Copy a subtree, renaming every local and label it declares: a `finally`
   ## body is replicated once per exit and the copies cannot share declarations.
   ## Labels are renamed up front (`emitFinCopy`) since their `jmp`s come first.
   case n.kind
@@ -236,7 +263,16 @@ proc freshVars(n: var Cursor; newVars: var Table[SymId, SymId]; idgen: var int;
   of TagLit:
     let isLocalDecl = n.stmtKind in {VarS, LetS, CursorS, PatternvarS, BlockS}
     let isLab = n.stmtKind == LabS
+    # a field shares its symbol with a local of the same name, not its
+    # identity: the selector of a `dot`/`ddot` and the key of a `kv` stay
+    let isSel = n.exprKind in {DotX, DdotX}
+    let isKey = n.substructureKind == KvU
     copyInto dest, n:
+      if isSel:
+        freshVars(n, newVars, idgen, dest) # the object
+        while n.hasMore: dest.takeTree n # selector, depth, access token
+      elif isKey:
+        dest.takeTree n # the field name
       if isLocalDecl and n.isSymbolDef:
         let repl = pool.symId("`ffv." & $idgen)
         newVars[n.symId] = repl
@@ -260,9 +296,9 @@ proc freshLabel(c: var Context; prefix: string): SymId =
   inc c.tmpCounter
 
 proc emitFinCopy(c: var Context; dest: var TokenBuf; fin: Cursor) =
-  ## Emit one copy of a `finally` body, its locals renamed. Every exit out of
-  ## a `try` gets its own copy — that is what "the finally runs on every path"
-  ## means once the paths are explicit jumps.
+  ## Emit one copy of a `finally` body, its locals renamed. The normal end of
+  ## the body, that of each handler and every pad (`emitWaysOut`) get a copy of
+  ## their own; exits with the same target share a pad and so its copy.
   if cursorIsNil(fin): return
   var copied = createTokenBuf(30)
   var newVars = initTable[SymId, SymId]()
@@ -288,25 +324,7 @@ proc emitFinCopy(c: var Context; dest: var TokenBuf; fin: Cursor) =
   discard c.exits.pop()
   endRead n
 
-proc replicateFin(c: var Context; dest: var TokenBuf; idx: int) =
-  ## `emitFinCopy` for an exit scope, with its `fin` DETACHED for the
-  ## duration: a `raise` inside the copy unwinds this very stack, and would
-  ## otherwise replicate the same body forever.
-  if cursorIsNil(c.exits[idx].fin): return
-  let saved = c.exits[idx].fin
-  c.exits[idx].fin = default(Cursor)
-  emitFinCopy c, dest, saved
-  c.exits[idx].fin = saved
-
-proc emitFinsDownTo(c: var Context; dest: var TokenBuf; stopAt: int) =
-  ## Replicate the `finally` of every exit scope from the innermost down to
-  ## `stopAt`, in the order they are left.
-  var i = c.exits.len - 1
-  while i >= stopAt:
-    replicateFin c, dest, i
-    dec i
-
-proc catchingFrame(c: Context): int =
+func catchingFrame(c: Context): int =
   ## Index of the `try` whose handler catches a raise thrown here, or -1 when
   ## nothing does and the raise leaves the routine.
   result = -1
@@ -316,36 +334,158 @@ proc catchingFrame(c: Context): int =
       return i
     dec i
 
+proc refuseInFinally(c: Context; stopAt: int; what: string; info: NifLineInfo) =
+  ## An iterator whose loop is left early returns from its `yield`, which runs
+  ## its `finally` sections: nobody is there to take a value from them, and a
+  ## jump would keep the iterator from returning. `stopAt`: the scopes that
+  ## `what` leaves.
+  if c.inCoroIter:
+    for i in stopAt ..< c.exits.len:
+      if c.exits[i].kind == LabelScope:
+        refuse info, "cannot " & what & " a `finally` section of a `.closure` or `.passive` iterator, which also runs when the iterator is closed"
+
+proc trRetOperand(c: var Context; dest: var TokenBuf; n: var Cursor) =
+  ## What a `ret` that leaves the routine returns for `n`.
+  if not c.canRaise:
+    tr c, dest, n
+  elif n.kind == DotToken:
+    if c.resultSym != SymId(0) and not isVoidType(c.retType):
+      # A `.passive` iterator's bare `return`: `result` is the slot its
+      # loop variable lives in, already the success tuple, and it says
+      # `Success` unless a raise left first.
+      dest.addSymUse c.resultSym, n.info
+    else:
+      dest.addSymUse pool.symId(SuccessName), n.info
+    inc n
+  elif n.kind == Symbol and n.symId == c.resultSym:
+    # `(ret result)` — the trailing return every value-returning routine
+    # ends with. `result` is the success tuple already, and its code half
+    # is `Success` on every path that reaches here (a raising path returns
+    # its own tuple and never falls through), so hand it back untouched.
+    #
+    # Rebuilding it as `(Success, result[1])` would be correct but is a
+    # read of the payload, and the duplifier — which runs after this pass —
+    # rightly answers a read in owned position with a `=dup`, so the
+    # rebuild leaked the value it was supposed to be returning.
+    dest.addSymUse n.symId, n.info
+    inc n
+  else:
+    let retType = c.retType
+    let maybeClose = produceSuccessTuple(c, dest, retType, n.info)
+    tr c, dest, n
+    if maybeClose:
+      dest.addParRi() # tuple constructor
+
+func finallyOnWayOut(c: Context; w: WayOut): int =
+  ## Index of the innermost `try` that `w` leaves and whose `finally` it owes,
+  ## or -1. A `jmp` is forward-only, so it leaves exactly the regions that do
+  ## not declare its label.
+  result = -1
+  for i in countdown(c.exits.len - 1, 0):
+    case w.kind
+    of ToLabel:
+      if c.exits[i].kind in {TryExit, LabelScope} and w.target in c.exits[i].labels: return -1
+    of ToHandler:
+      if c.exits[i].kind == TryExit and c.exits[i].label == w.target: return -1
+    of ToReturn, ToCaller: discard
+    if not cursorIsNil(c.exits[i].fin): return i
+
+proc leaveBy(c: var Context; dest: var TokenBuf; w: WayOut; code: TokenBuf;
+             info: NifLineInfo) =
+  ## Leave the current position by `w`. The `finally` a way out owes runs once
+  ## the scopes of the `try` have been left, their locals destroyed: so the exit
+  ## becomes a `jmp` to a pad behind those scopes, and the pad runs the
+  ## `finally` and goes on from there. `code`: the error of a `ToCaller`.
+  let i = finallyOnWayOut(c, w)
+  if i >= 0:
+    if w.kind == ToCaller:
+      if c.exits[i].leaving == NoSymId:
+        let leaving = freshLabel(c, "`leaving.")
+        c.exits[i].leaving = leaving
+      copyIntoKind dest, AsgnS, info:
+        dest.addSymUse c.exits[i].leaving, info
+        dest.add code
+    var pad = NoSymId
+    for known in c.exits[i].waysOut:
+      if known.kind == w.kind and known.target == w.target: pad = known.pad
+    if pad == NoSymId:
+      pad = freshLabel(c, "`finlab.")
+      c.exits[i].waysOut.add WayOut(kind: w.kind, target: w.target, pad: pad)
+    copyIntoKind dest, JmpS, info:
+      dest.addSymUse pad, info
+    return
+  case w.kind
+  of ToLabel, ToHandler:
+    copyIntoKind dest, JmpS, info:
+      dest.addSymUse w.target, info
+  of ToReturn:
+    copyIntoKind dest, RetS, info:
+      if c.returned.len == 0:
+        dest.addDotToken()
+      else:
+        var returned = createTokenBuf(8)
+        returned.add c.returned
+        var operand = beginRead(returned)
+        trRetOperand c, dest, operand
+        endRead operand
+  of ToCaller:
+    if not isVoidType(c.retType) and c.resultSym != SymId(0):
+      # `result` is the tuple already: set its code half and hand it back
+      # whole. Rebuilding it as `(code, result[1])` reads the payload, which
+      # the duplifier must answer with a `=dup` — see `trRet`.
+      copyIntoKind dest, AsgnS, info:
+        copyIntoKind dest, TupatX, info:
+          dest.addSymUse c.resultSym, info
+          dest.addIntLit 0, info
+        dest.add code
+      copyIntoKind dest, RetS, info:
+        dest.addSymUse c.resultSym, info
+    else:
+      let retType = c.retType
+      copyIntoKind dest, RetS, info:
+        produceRaiseTuple c, dest, retType, info
+        dest.add code
+        finishRaiseTuple c, dest, info
+
+proc emitWaysOut(c: var Context; dest: var TokenBuf; t: ExitScope; info: NifLineInfo) =
+  ## The pads of the `try` `t`, whose frame is off the stack: a raise in its
+  ## `finally` must propagate, and what the pad goes on to is outside of it.
+  ##
+  ## A `ref` error in flight lives in the threadvar `exc`, which a `finally` is
+  ## free to use itself: a `raise` in it overwrites `exc` and an `except` there
+  ## resets it to nil (#3371). So the error is moved out of `exc` while it runs
+  ## and back in afterwards. If it raises instead, the new error wins and the
+  ## saved one dies with the scope.
+  for w in t.waysOut:
+    copyIntoKind dest, LabS, info:
+      dest.addSymDef w.pad, info
+    # a scope: the other ways out jump past what the copy declares
+    copyIntoKind dest, ScopeS, info:
+      if w.kind in {ToHandler, ToCaller}:
+        let saved = freshLabel(c, "`savedExc.")
+        addExcMoveOut dest, saved, info
+        emitFinCopy c, dest, t.fin
+        addExcMoveBack dest, saved, info
+      else:
+        emitFinCopy c, dest, t.fin
+    var code = createTokenBuf(1)
+    if w.kind == ToCaller: code.addSymUse t.leaving, info
+    leaveBy c, dest, WayOut(kind: w.kind, target: w.target), code, info
+
 proc emitUnwind(c: var Context; dest: var TokenBuf; code: TokenBuf;
                 info: NifLineInfo) =
   ## The whole way out for one raise: hand the code to the catching handler's
-  ## binding if it has one, run every `finally` being left, then jump — to the
-  ## handler, or clean out of the routine.
+  ## binding if it has one, then leave — to the handler, or clean out of the
+  ## routine.
   let target = catchingFrame(c)
-  if target >= 0 and c.exits[target].exceptVar != NoSymId:
-    copyIntoKind dest, AsgnS, info:
-      dest.addSymUse c.exits[target].exceptVar, info
-      dest.add code
-  emitFinsDownTo c, dest, (if target >= 0: target + 1 else: 0)
   if target >= 0:
-    copyIntoKind dest, JmpS, info:
-      dest.addSymUse c.exits[target].label, info
-  elif not isVoidType(c.retType) and c.resultSym != SymId(0):
-    # `result` already IS the tuple: set its code half and hand it back
-    # whole. Rebuilding it as `(code, result[1])` reads the payload, which
-    # the duplifier must answer with a `=dup` — see `trRet`.
-    copyIntoKind dest, AsgnS, info:
-      copyIntoKind dest, TupatX, info:
-        dest.addSymUse c.resultSym, info
-        dest.addIntLit 0, info
-      dest.add code
-    copyIntoKind dest, RetS, info:
-      dest.addSymUse c.resultSym, info
+    if c.exits[target].exceptVar != NoSymId:
+      copyIntoKind dest, AsgnS, info:
+        dest.addSymUse c.exits[target].exceptVar, info
+        dest.add code
+    leaveBy c, dest, WayOut(kind: ToHandler, target: c.exits[target].label), code, info
   else:
-    copyIntoKind dest, RetS, info:
-      produceRaiseTuple c, dest, c.retType, info
-      dest.add code
-      finishRaiseTuple c, dest, info
+    leaveBy c, dest, WayOut(kind: ToCaller), code, info
 
 proc addPropagationCheck(c: var Context; dest: var TokenBuf; target: SymId;
                          isVoidCall: bool; info: NifLineInfo) =
@@ -382,7 +522,7 @@ proc takeRaisingHeader(c: var Context; dest: var TokenBuf; decl: Cursor;
 
 proc takeLocalHeader(c: var TypeCache; dest: var TokenBuf; n: var Cursor;
                      kind: SymKind; isTuple: bool) =
-  ## The local is REGISTERED with its source-level type even when the emitted
+  ## The local is registered with its source-level type even when the emitted
   ## declaration widens to a tuple: every use of it is projected onto the value
   ## half, so the source-level type is what a type query about a use must
   ## answer.
@@ -406,7 +546,7 @@ proc takeLocalHeader(c: var TypeCache; dest: var TokenBuf; n: var Cursor;
 
 proc trCall(c: var Context; dest: var TokenBuf; n: var Cursor; targetIsTuple: bool) =
   ## `targetIsTuple` says the destination this call's value flows into already
-  ## HAS the success-tuple shape — a retyped local, or `result`. Then the
+  ## has the success-tuple shape — a retyped local, or `result`. Then the
   ## call's result travels there whole and needs neither a temp nor a wrapper.
   let head = n.load()
   let info = n.info
@@ -434,7 +574,7 @@ proc trCall(c: var Context; dest: var TokenBuf; n: var Cursor; targetIsTuple: bo
     block:
       let symId = pool.symId("`canRaise." & $c.tmpCounter)
       inc c.tmpCounter
-      # The temp holds the call's RETURN VALUE — an owned, freshly
+      # The temp holds the call's return value — an owned, freshly
       # constructed value — so it must be an owning local. As a CursorS the
       # duplifier could only `=dup` out of it (a cursor is a borrow) and the
       # destroyer never released it: every `dest = raisingCall()` leaked the
@@ -458,7 +598,7 @@ proc trCall(c: var Context; dest: var TokenBuf; n: var Cursor; targetIsTuple: bo
           dest.addSymUse symId, info
           dest.addIntLit 1, info
   else:
-    # A NON-raising call feeding a tuple-shaped destination is the mirror
+    # A non-raising call feeding a tuple-shaped destination is the mirror
     # case: the value is fine, it just has to arrive wrapped.
     var needsTuple = targetIsTuple and not canRaise
     if needsTuple:
@@ -475,7 +615,7 @@ proc trLocal(c: var Context; dest: var TokenBuf; n: var Cursor) =
   let kind = n.symKind
   copyInto dest, n:
     let target = n.symId
-    # Look ahead at the initialiser BEFORE emitting the type: a raising call
+    # Look ahead at the initialiser before emitting the type: a raising call
     # makes this local hold the success tuple, and the type is the next thing
     # we write down.
     var val = n
@@ -511,7 +651,7 @@ proc trResultDecl(c: var Context; dest: var TokenBuf; n: var Cursor) =
 # -------------------- statements -------------------------------------------
 
 proc trStmtsInto(c: var Context; dest: var TokenBuf; n: var Cursor) =
-  ## The statement-insertion loop, into an ALREADY-OPEN statement list:
+  ## The statement-insertion loop, into a statement list that is already open:
   ## whatever `trCall` collected in `c.hoisted` while translating one
   ## statement goes in front of it. An enclosing statement's own hoists are
   ## parked across the descent.
@@ -540,13 +680,27 @@ proc trScope(c: var Context; dest: var TokenBuf; n: var Cursor) =
   trStmtList c, dest, n
   c.typeCache.closeScope()
 
+proc emitDroppedCheck(c: var Context; dest: var TokenBuf; info: NifLineInfo) =
+  ## An iterator's body runs only while a loop drives it: the loop variable it
+  ## yields into and the arguments it borrows belong to that loop. A value that
+  ## is dropped while parked has no loop, so no statement of the body runs
+  ## anymore, no `finally` either: it returns, which destroys the locals and
+  ## closes the iterators of its own loops.
+  var leave = createTokenBuf(16)
+  copyIntoKind leave, RetS, info:
+    leave.addDotToken()
+  emitIterCheck dest, "`iterDropped." & $c.tmpCounter, "iterDropped", leave, info
+  inc c.tmpCounter
+
 proc trProcDecl(c: var Context; dest: var TokenBuf; n: var Cursor) =
   let decl = n
   var r = asRoutine(n)
   var c2 = Context(ptrSize: c.ptrSize, typeCache: move(c.typeCache),
-                   hoisted: createTokenBuf(16),
+                   hoisted: createTokenBuf(16), returned: createTokenBuf(4),
                    tupleVars: initHashSet[SymId](),
                    canRaise: hasPragma(r.pragmas, RaisesP),
+                   inCoroIter: r.kind == IteratorY,
+                   isClosureIter: r.kind == IteratorY and hasPragma(r.pragmas, ClosureP),
                    retType: r.retType, resultSym: SymId(0),
                    errorCodeType: move(c.errorCodeType))
 
@@ -558,6 +712,8 @@ proc trProcDecl(c: var Context; dest: var TokenBuf; n: var Cursor) =
       let symId = r.name.symId
       if isLocalDecl(symId):
         c2.typeCache.registerLocal(symId, r.kind, decl)
+    if isConcrete and not isAsm and n.kind != DotToken:
+      # No body (`.`): an importc or forward declaration stays bodyless.
       c2.typeCache.openScope()
       let info = n.info
       copyIntoKind dest, StmtsS, info:
@@ -578,36 +734,47 @@ proc trProcDecl(c: var Context; dest: var TokenBuf; n: var Cursor) =
   c.errorCodeType = move(c2.errorCodeType)
 
 proc trRet(c: var Context; dest: var TokenBuf; n: var Cursor) =
-  ## Leaving the routine runs every enclosing `finally` first.
-  emitFinsDownTo c, dest, 0
-  if c.canRaise:
-    copyInto dest, n:
-      if n.kind == DotToken:
-        dest.addSymUse pool.symId(SuccessName), n.info
-        inc n
-      elif n.kind == Symbol and n.symId == c.resultSym:
-        # `(ret result)` — the trailing return every value-returning routine
-        # ends with. `result` ALREADY IS the success tuple, and its code half
-        # is `Success` on every path that reaches here (a raising path returns
-        # its own tuple and never falls through), so hand it back untouched.
-        #
-        # Rebuilding it as `(Success, result[1])` would be correct but is a
-        # READ of the payload, and the duplifier — which runs after this pass —
-        # rightly answers a read in owned position with a `=dup`, so the
-        # rebuild leaked the value it was supposed to be returning.
-        dest.addSymUse n.symId, n.info
-        inc n
-      else:
-        let maybeClose = produceSuccessTuple(c, dest, c.retType, n.info)
-        tr c, dest, n
-        if maybeClose:
-          dest.addParRi() # tuple constructor
+  let info = n.info
+  let way = WayOut(kind: ToReturn)
+  if finallyOnWayOut(c, way) >= 0:
+    # The value is read here, the `finally` may change it, and may change
+    # `result`: `return x` is `result = x; return result`. A captured `result`
+    # is a field by now and `lambdalifting` has written that assignment.
+    var operand = n.childCursor
+    if operand.kind != DotToken and c.resultSym != SymId(0) and
+        not (operand.kind == Symbol and operand.symId == c.resultSym):
+      var asgn = createTokenBuf(16)
+      copyIntoKind asgn, AsgnS, info:
+        asgn.addSymUse c.resultSym, info
+        asgn.addSubtree operand
+      var a = beginRead(asgn)
+      tr c, dest, a
+      endRead a
+      if c.returned.len == 0: c.returned.addSymUse c.resultSym, info
+    else:
+      if operand.kind == TagLit and operand.exprKind != DotX:
+        bug "`return` with a value in front of a `finally`", n
+      if c.returned.len == 0: c.returned.addSubtree operand
+      elif not sameTrees(operand, readonlyCursorAt(c.returned, 0)):
+        bug "`return`s of different locations in one routine", n
+    leaveBy c, dest, way, createTokenBuf(1), info
+    skip n
   else:
     copyInto dest, n:
-      tr c, dest, n
+      trRetOperand c, dest, n
+
+proc isFixedValue(code: var TokenBuf): bool =
+  ## Whether `code` is an enum field or a `const`, as in `raise ValueError`: nothing
+  ## that runs later can change it.
+  result = false
+  var n = beginRead(code)
+  if n.kind == Symbol:
+    let res = tryLoadSym(n.symId)
+    result = res.status == LacksNothing and res.decl.symKind in {EfldY, ConstY}
+  endRead(n)
 
 proc trRaise(c: var Context; dest: var TokenBuf; n: var Cursor) =
-  ## A `raise` the SOURCE wrote. The ones this pass produces for a failing
+  ## A `raise` written in the source. The ones this pass produces for a failing
   ## call are built by `addPropagationCheck` and never come back through here.
   let info = n.info
   if n.childCursor.kind == DotToken:
@@ -627,14 +794,23 @@ proc trRaise(c: var Context; dest: var TokenBuf; n: var Cursor) =
       else: code.addSymUse pool.symId(FailureName), info
       emitUnwind c, dest, code, info
     else:
-      emitFinsDownTo c, dest, 0
-      copyIntoKind dest, RetS, info:
-        dest.addDotToken()
+      leaveBy c, dest, WayOut(kind: ToReturn), createTokenBuf(1), info
     return
 
   var code = createTokenBuf(8)
   n.into:
     tr c, code, n
+  if not isFixedValue(code):
+    # Read here: the `finally` sections and destructors on the way out can change
+    # what the code is read from.
+    let raised = freshLabel(c, "`raised.")
+    copyIntoKind dest, LetS, info:
+      dest.addSymDef raised, info
+      dest.addEmpty2 info # export marker, pragmas
+      dest.addSymUse pool.symId(ErrorCodeName), info
+      dest.add code
+    code.shrink 0
+    code.addSymUse raised, info
   emitUnwind c, dest, code, info
 
 proc trScopeOf(c: var Context; dest: var TokenBuf; n: var Cursor; info: NifLineInfo) =
@@ -656,25 +832,30 @@ proc trTry(c: var Context; dest: var TokenBuf; n: var Cursor) =
   ## the very end, now built here, so nothing downstream has to know what a
   ## `try` is:
   ##
-  ##   <except binding>      # declared BEFORE, the raise sites assign to it
+  ##   <except binding>      # declared up front, the raise sites assign to it
   ##   (scope <body>)        # a raise inside became a `jmp` to `exlab`
   ##   <finally>             # the fall-through path's copy
   ##   (jmp `exend.N)
   ##   (lab :`exlab.N)
   ##   (scope <handler>)
   ##   <finally>             # the caught path's copy
+  ##   (jmp `exend.N)
+  ##   (lab :`finlab.N)      # a pad: one for each target of the exits that
+  ##   (scope <finally>)     # leave the body or a handler and owe the finally
+  ##   <go on to the target>
   ##   (lab :`exend.N)
   ##
-  ## The labels are DIRECT children of the enclosing statement list on purpose:
+  ## The labels are direct children of the enclosing statement list on purpose:
   ## `destroyer.collectLabels` scans direct children only, and a label it
   ## cannot see is a jump whose scope exits run no destructors.
   ##
   ## The handler skips the fall-through path's finally and gets its own copy,
-  ## because the raise that reached it did NOT run this `try`'s finally — an
-  ## exception caught here has its cleanup owed at the END of the handler, the
+  ## because the raise that reached it did not run this `try`'s finally — an
+  ## exception caught here has its cleanup owed at the end of the handler, the
   ## same ordering the destroyer used to produce.
   let info = n.info
   let tryStart = n
+  let destStart = dest.len
   var body = sub(n)
   var probe = body
   skip probe                 # -> first `except`, or the `fin`, or nothing
@@ -684,7 +865,7 @@ proc trTry(c: var Context; dest: var TokenBuf; n: var Cursor) =
   let fin = if q.substructureKind == FinU: q.childCursor else: default(Cursor)
 
   let handlerLab = if hasExcept: freshLabel(c, "`exlab.") else: NoSymId
-  let endLab = if hasExcept: freshLabel(c, "`exend.") else: NoSymId
+  let endLab = freshLabel(c, "`exend.")
 
   # `except E as e:` — the binding is declared in front of the `try`, because
   # the sites that assign to it are inside the body.
@@ -717,10 +898,10 @@ proc trTry(c: var Context; dest: var TokenBuf; n: var Cursor) =
   c.exits.add ExitScope(kind: TryExit, label: handlerLab, exceptVar: excVar,
                         fin: fin, labels: ensureMove bodyLabels)
   trScopeOf c, dest, body, info
-  # The frame comes off before the finally: a raise inside it propagates PAST
+  # The frame comes off before the finally: a raise inside it propagates out of
   # this `try`, and must not replicate the body it is already running.
-  discard c.exits.pop()
-  # Emitted AFTER the scope, so a body local's destructor runs before the
+  var frame = c.exits.pop()
+  # Emitted after the scope, so a body local's destructor runs before the
   # finally — which is well defined precisely because a `try` body is a real
   # scope and its finally can never name what it declares.
   emitFinCopy c, dest, fin
@@ -741,40 +922,58 @@ proc trTry(c: var Context; dest: var TokenBuf; n: var Cursor) =
       first = false
       var hh = sub(h)
       skip hh                # the `E as e` binding or the matched type
-      # A raise inside the handler propagates PAST this `try` — it is not
+      # A raise inside the handler propagates out of this `try` — it is not
       # caught by the handler it is raised in — but still owes this `try`'s
       # finally, so the frame stays on the stack without a catch label.
       var handlerLabels = initHashSet[SymId]()
       collectLabels hh, handlerLabels
       c.exits.add ExitScope(kind: TryExit, label: NoSymId, exceptVar: NoSymId,
                             reraise: excVar, fin: fin,
-                            labels: ensureMove handlerLabels)
+                            labels: ensureMove handlerLabels,
+                            waysOut: move frame.waysOut, leaving: frame.leaving)
       trScopeOf c, dest, hh, hinfo
-      discard c.exits.pop()
+      frame = c.exits.pop()
       emitFinCopy c, dest, fin
       skip h
 
+  if frame.waysOut.len > 0:
+    copyIntoKind dest, JmpS, info:
+      dest.addSymUse endLab, info
+    emitWaysOut c, dest, frame, info
+  if hasExcept or frame.waysOut.len > 0:
     copyIntoKind dest, LabS, info:
       dest.addSymDef endLab, info
+  if frame.leaving != NoSymId:
+    # `dest` was at a statement boundary at `destStart`
+    var decl = createTokenBuf(8)
+    copyIntoKind decl, VarS, info:
+      decl.addSymDef frame.leaving, info
+      decl.addEmpty2 info # export marker, pragmas
+      decl.addSymUse pool.symId(ErrorCodeName), info
+      decl.addDotToken()
+    dest.insert decl, destStart
 
   n = tryStart
   skip n
 
 proc trJmp(c: var Context; dest: var TokenBuf; n: var Cursor) =
-  ## A `jmp` is forward-only, so it leaves exactly the `try` regions that do
-  ## not declare its label, and owes their `finally`.
-  let lab = n.childCursor
+  let target = n.childCursor.symId
   var i = c.exits.len - 1
-  while i >= 0:
-    if c.exits[i].kind in {TryExit, LabelScope} and
-        lab.symId in c.exits[i].labels:
-      break
-    dec i
-  emitFinsDownTo c, dest, i + 1
-  takeTree dest, n
+  while i >= 0 and not (c.exits[i].kind in {TryExit, LabelScope} and target in c.exits[i].labels): dec i
+  refuseInFinally c, i + 1, "jump out of", n.info
+  leaveBy c, dest, WayOut(kind: ToLabel, target: target), createTokenBuf(1), n.info
+  skip n
+
+proc trCoroFor(c: var Context; dest: var TokenBuf; n: var Cursor) =
+  ## `(corofor (call iter args...) join)` starts a `.passive` iterator: the call
+  ## has no value and raises nothing, its arguments are ordinary operands.
+  copyInto dest, n:
+    copyInto dest, n:
+      while n.hasMore: tr c, dest, n
+    tr c, dest, n
 
 proc trLoopOrBlock(c: var Context; dest: var TokenBuf; n: var Cursor) =
-  ## `block`/`while`/`corofor`: a `break` inside lands here, so the unwinder
+  ## `block`/`while`: a `break` inside lands here, so the unwinder
   ## has to be able to stop at it.
   var label = NoSymId
   if n.stmtKind == BlockS:
@@ -836,16 +1035,36 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
         tr c, dest, n
         while n.hasMore:
           dest.takeTree n
-    of OconstrX:
+    of OconstrX, NewobjX:
+      # A `ref` object's constructor has the shape of an object's: a field's key shares its symbol with a
+      # local of the same name and is not that local.
       trObjConstr c, dest, n
     else:
       case n.stmtKind
       of ProcS, FuncS, MethodS, ConverterS:
         trProcDecl c, dest, n
+      of IteratorS:
+        # A `.passive` or `.closure` iterator is a coroutine like any other: a
+        # raising one yields into an `(ErrorCode, T)` slot, see lambdalifting's
+        # `raisingLoopVars`.
+        let pragmas = asRoutine(n).pragmas
+        if hasPragma(pragmas, PassiveP) or hasPragma(pragmas, ClosureP):
+          trProcDecl c, dest, n
+        else:
+          copyInto dest, n:
+            while n.hasMore:
+              tr c, dest, n
       of LocalDecls - {ResultS}:
         trLocal c, dest, n
       of ResultS:
         trResultDecl c, dest, n
+      of YldS:
+        let info = n.info
+        refuseInFinally c, 0, "`yield` in", info
+        copyInto dest, n:
+          while n.hasMore:
+            tr c, dest, n
+        if c.isClosureIter: emitDroppedCheck c, dest, info
       of ScopeS:
         trScope c, dest, n
       of StmtsS, AlwaysS:
@@ -860,15 +1079,17 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
         bug "`break` reached Hexer: the Final IR lowers every `break` to a `jmp`", n
       of JmpS:
         trJmp c, dest, n
-      of BlockS, WhileS, CoroforS:
+      of BlockS, WhileS:
         trLoopOrBlock c, dest, n
+      of CoroforS:
+        trCoroFor c, dest, n
       of MacroS, TemplateS, TypeS:
         takeTree dest, n
-      of AsgnS, CallS, CmdS, IteratorS, EmitS, IfS, WhenS,
-         ContinueS, ForS, CaseS, YldS,
-         PragmasS, PragmaxS, InclS, ExclS, IncludeS, ImportS, ImportasS,
+      of AsgnS, CallS, CmdS, EmitS, IfS, WhenS,
+         ContinueS, ForS, CaseS,
+         PragmasS, PragmaxS, InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS,
          FromimportS, ImportexceptS, ExportS, ExportexceptS, CommentS,
-         DiscardS, UnpackdeclS, AssumeS, AssertS, CallstrlitS,
+         DiscardS, UnpackdeclS, AssumeS, AssertS, InvariantS, CallstrlitS,
          InfixS, PrefixS, HcallS, StaticstmtS, BindS, MixinS, UsingS,
          AsmS, DeferS, LabS, NoStmt:
         # generic container: copy the head and recurse into the children
@@ -881,7 +1102,7 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
 proc injectRaisingCalls*(pass: var Pass; ptrSize: int) =
   var n = pass.n  # Extract cursor locally
   var c = Context(ptrSize: ptrSize, typeCache: createTypeCache(pass.bits),
-                  hoisted: createTokenBuf(16), tupleVars: initHashSet[SymId](),
+                  hoisted: createTokenBuf(16), returned: createTokenBuf(4), tupleVars: initHashSet[SymId](),
                   errorCodeType: createTokenBuf(1))
   c.errorCodeType.addSymUse pool.symId(ErrorCodeName), NoLineInfo
   c.retType = c.typeCache.builtins.voidType

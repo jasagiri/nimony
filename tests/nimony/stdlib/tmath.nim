@@ -1,8 +1,10 @@
-import std/[math, assertions]
+import std/[math, assertions, fenv]
 
+# `std/fenv`'s literals rather than an `importc` of `<float.h>`: a C header
+# macro has no value in a native build, where it reads as zero.
 let
-  FLT_MIN {.importc: "FLT_MIN", header: "<float.h>".}: float32
-  DBL_MIN {.importc: "DBL_MIN", header: "<float.h>".}: float64
+  FLT_MIN = minimumPositiveValue(float32)
+  DBL_MIN = minimumPositiveValue(float64)
 
 block:  # signbit
   assert not signbit(0.0)
@@ -151,6 +153,10 @@ block: # round
   assert round(0.0) == 0.0
   assert round(-2.1) == -2.0
   assert round(-2.9) == -3.0
+  assert round(3.14159, 2) == 3.14
+  assert round(1234.5678, -2) == 1200.0
+  assert round(2.5'f32, 0) == 3.0'f32
+  assert round(0.125'f32, 1) == 0.1'f32
 
 block: # trunc
   assert trunc(2.9) == 2.0
@@ -342,6 +348,21 @@ block: # pow
   assert pow(-Inf.float32, 3.0'f32) == -Inf.float32
   assert pow(-Inf.float32, -2.0'f32) == 0.0'f32
   assert pow(-2.0'f32, 0.5'f32).isNaN
+
+  block: # issue #3681: x just below 1 and |y| just above 2^27
+    let y = cast[float32](0xCD000001'u32)   # -(2^27 + 16)
+    # (x, pow(x, y), pow(x, -y)) as bits
+    const cases = [
+      (0x3F7FFFF3'u32, 0x7F800000'u32, 0x00000000'u32),
+      (0x3F7FFFF4'u32, 0x7F800000'u32, 0x000005A9'u32),
+      (0x3F7FFFF5'u32, 0x7EF88538'u32, 0x0041ED1A'u32),
+      (0x3F7FFFF6'u32, 0x792ABD43'u32, 0x05BFEB17'u32),
+      (0x3F7FFFF7'u32, 0x736A9A99'u32, 0x0B8BAC79'u32)]
+    for c in cases:
+      let x = cast[float32](c[0])
+      # within 1 ulp
+      assert abs(int64(cast[uint32](pow(x, y))) - int64(c[1])) <= 1
+      assert abs(int64(cast[uint32](pow(x, -y))) - int64(c[2])) <= 1
 
   # C99 power special cases, including sign preservation for odd powers.
   assert pow(-1.0, Inf) == 1.0
@@ -794,6 +815,9 @@ block: # binom
   assert binom(101, 100) == 101
   assert binom(9999, 2) == 49985001
 
+func genericGcd[T: SomeInteger and IntegerArithmetic](x, y: T): T = gcd(x, y)
+func genericLcm[T: SomeInteger and IntegerArithmetic](x, y: T): T = lcm(x, y)
+
 block:  # gcd
   assert gcd(0, 0) == 0
   assert gcd(0, 1) == 1
@@ -833,6 +857,19 @@ block:  # gcd
 
   assert gcd(@[2, 6, 12]) == 2
 
+  assert gcd(0u, 0u) == 0u
+  assert gcd(0u, 12u) == 12u
+  assert gcd(12u, 0u) == 12u
+  assert gcd(12u, 8u) == 4u
+  assert gcd(12'u8, 8'u8) == 4'u8
+  assert gcd(12'u16, 8'u16) == 4'u16
+  assert gcd(12'u32, 8'u32) == 4'u32
+  assert gcd(12'u64, 8'u64) == 4'u64
+  assert gcd(@[12u, 8u, 4u]) == 4u
+
+  assert genericGcd(12u, 8u) == 4u
+  assert genericGcd(12, 8) == 4
+
 block:  # lcm
   assert lcm(1, 1) == 1
   assert lcm(1, 2) == 2
@@ -849,3 +886,15 @@ block:  # lcm
 
   assert lcm([3, 5, 7]) == 105
   assert lcm([4, 6, 9, 12]) == 36
+
+  assert lcm(0u, 1u) == 0u
+  assert lcm(1u, 0u) == 0u
+  assert lcm(4u, 6u) == 12u
+  assert lcm(4'u8, 6'u8) == 12'u8
+  assert lcm(4'u16, 6'u16) == 12'u16
+  assert lcm(4'u32, 6'u32) == 12'u32
+  assert lcm(4'u64, 6'u64) == 12'u64
+  assert lcm(@[4u, 6u, 9u, 12u]) == 36u
+
+  assert genericLcm(4u, 6u) == 12u
+  assert genericLcm(4, 6) == 12

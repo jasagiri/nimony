@@ -37,7 +37,7 @@ type
     argumentNames: seq[string]
     options: seq[OptionSpec]
 
-proc toPascalCase(s: string): string =
+func toPascalCase(s: string): string =
   result = newStringOfCap(s.len)
   var upperNext = true
   for c in s:
@@ -53,7 +53,7 @@ proc toPascalCase(s: string): string =
   if result.len == 0:
     result = "Value"
 
-proc toCamelCase(s: string): string =
+func toCamelCase(s: string): string =
   result = newStringOfCap(s.len)
   var seenWord = false
   var upperNext = false
@@ -73,28 +73,31 @@ proc toCamelCase(s: string): string =
   if result.len == 0:
     result = "value"
 
-proc argumentFieldName(name: string): string =
+func isVariadic(name: string): bool =
+  result = name.endsWith("...")
+
+func argumentFieldName(name: string): string =
   result = toCamelCase(name)
 
-proc commandEnumName(name: string): string =
+func commandEnumName(name: string): string =
   result = "cmd" & toPascalCase(name)
 
-proc optionFieldName(option: OptionSpec): string =
+func optionFieldName(option: OptionSpec): string =
   result = toCamelCase(option.longName)
 
-proc optionEnumPrefix(option: OptionSpec): string =
+func optionEnumPrefix(option: OptionSpec): string =
   result = "cli" & toPascalCase(option.longName)
 
-proc optionEnumTypeName(option: OptionSpec): string =
+func optionEnumTypeName(option: OptionSpec): string =
   result = "Cli" & toPascalCase(option.longName)
 
-proc optionEnumNoneName(option: OptionSpec): string =
+func optionEnumNoneName(option: OptionSpec): string =
   result = option.optionEnumPrefix & "None"
 
-proc optionEnumValueName(option: OptionSpec; choice: string): string =
+func optionEnumValueName(option: OptionSpec; choice: string): string =
   result = option.optionEnumPrefix & toPascalCase(choice)
 
-proc positionalMode(spec: CliSpec): PositionalMode =
+func positionalMode(spec: CliSpec): PositionalMode =
   if spec.commands.len == 0:
     if spec.argumentNames.len == 0:
       result = pmNone
@@ -106,7 +109,7 @@ proc positionalMode(spec: CliSpec): PositionalMode =
       if command.argumentNames.len > 0:
         return pmInlineCommand
 
-proc parseSectionHeader(line: string): SectionKind =
+func parseSectionHeader(line: string): SectionKind =
   if line.startsWith("Usage:"):
     result = skUsage
   elif line.startsWith("Arguments:"):
@@ -118,20 +121,20 @@ proc parseSectionHeader(line: string): SectionKind =
   else:
     result = skNone
 
-proc parseEntryHead(line: string): string =
+func parseEntryHead(line: string): string =
   result = line.strip(trailing = false)
   var i = 0
-  while i + 1 < result.len:
+  while i < result.len - 1:
     if result[i] in Whitespace and result[i + 1] in Whitespace:
       return result.substr(0, i - 1)
     inc i
 
-proc parseArgument(spec: var CliSpec; head: string) =
+func parseArgument(spec: var CliSpec; head: string) =
   let tokenLen = skipUntil(head, Whitespace)
   if tokenLen > 0:
     spec.argumentNames.add head.substr(0, tokenLen - 1)
 
-proc parseCommand(spec: var CliSpec; head: string) =
+func parseCommand(spec: var CliSpec; head: string) =
   var name = ""
   var argumentNames: seq[string] = @[]
   for token in strutils.splitWhitespace(head):
@@ -142,7 +145,7 @@ proc parseCommand(spec: var CliSpec; head: string) =
   if name.len > 0:
     spec.commands.add CommandSpec(name: name, argumentNames: argumentNames)
 
-proc parseOption(spec: var CliSpec; head: string) =
+func parseOption(spec: var CliSpec; head: string) =
   var option = OptionSpec(kind: fkBool)
   for rawPart in head.split(','):
     let part = rawPart.strip()
@@ -166,7 +169,7 @@ proc parseOption(spec: var CliSpec; head: string) =
   if option.longName != "help":
     spec.options.add option
 
-proc parseSectionEntry(spec: var CliSpec; section: SectionKind; line: string) =
+func parseSectionEntry(spec: var CliSpec; section: SectionKind; line: string) =
   let head = parseEntryHead(line)
   if head.len > 0:
     case section
@@ -179,7 +182,7 @@ proc parseSectionEntry(spec: var CliSpec; section: SectionKind; line: string) =
     of skUsage, skNone:
       discard
 
-proc parseSpec(rawSpec: string): CliSpec =
+func parseSpec(rawSpec: string): CliSpec =
   result = CliSpec()
   var currentSection = skNone
   for rawLine in rawSpec.splitLines():
@@ -188,6 +191,11 @@ proc parseSpec(rawSpec: string): CliSpec =
       currentSection = header
     elif not rawLine.isEmptyOrWhitespace:
       parseSectionEntry result, currentSection, rawLine
+
+func requiredArguments(names: seq[string]): int =
+  result = names.len
+  if names.len > 0 and names[^1].isVariadic:
+    dec result
 
 proc extractSpecNode(n: NifCursor): NifCursor =
   result = callArgs(n)
@@ -261,6 +269,19 @@ proc emitEnumField(dest: var NifBuilder; fieldName: string)
     dest.addEmptyNode4()
 
 # (fld ARG . . string .)*
+proc emitArgumentField(dest: var NifBuilder; name: string)
+    {.ensuresNif: addedNested(dest).} =
+  if name.isVariadic:
+    dest.withTree FldU, NoLineInfo:
+      dest.addIdent(argumentFieldName(name))
+      dest.addEmptyNode2()
+      dest.withTree AtX, NoLineInfo:
+        dest.addIdent("seq")
+        dest.addIdent("string")
+      dest.addEmptyNode()
+  else:
+    emitFieldDecl dest, argumentFieldName(name), "string"
+
 proc emitArgumentFieldDecls(dest: var NifBuilder; spec: CliSpec)
     {.ensuresNif: addedAny(dest).} =
   case spec.positionalMode()
@@ -268,14 +289,15 @@ proc emitArgumentFieldDecls(dest: var NifBuilder; spec: CliSpec)
     discard
   of pmFlat, pmSharedCommand:
     for argumentName in spec.argumentNames:
-      emitFieldDecl dest, argumentFieldName(argumentName), "string"
+      emitArgumentField dest, argumentName
   of pmInlineCommand:
     var emitted: seq[string] = @[]
     for command in spec.commands:
       for argumentName in command.argumentNames:
-        if argumentName notin emitted:
-          emitted.add argumentName
-          emitFieldDecl dest, argumentFieldName(argumentName), "string"
+        let field = argumentFieldName(argumentName)
+        if field notin emitted:
+          emitted.add field
+          emitArgumentField dest, argumentName
 
 template withOfIdent(dest: var NifBuilder; valueName: string; body: untyped) =
   dest.withTree OfU, NoLineInfo:
@@ -457,6 +479,13 @@ proc emitCommandChoice(dest: var NifBuilder; rawSpec: string; spec: CliSpec)
       dest.withTree StmtsS, NoLineInfo:
         emitUnexpectedArgument dest, rawSpec
 
+proc emitAppendArgument(dest: var NifBuilder; name: string)
+    {.ensuresNif: addedStmt(dest).} =
+  dest.withTree CallS, NoLineInfo:
+    dest.bindSym("cliAddArgument")
+    emitDotExpr dest, "result", argumentFieldName(name)
+    emitDotExpr dest, "p", "key"
+
 # (case argSlot
 #   (of INT (stmts SLOT_BODY (cmd inc argSlot)))+
 #   (else (stmts (call cliUnexpectedArgument SPEC (dot p key)))))
@@ -466,12 +495,21 @@ proc emitArgumentSlots(dest: var NifBuilder; rawSpec: string; argumentNames: seq
     dest.addIdent("argSlot")
     for i, argumentName in argumentNames:
       dest.withOfInt i + slotOffset:
-        emitAssignResultFieldFromField dest,
-          argumentFieldName(argumentName), "p", "key"
+        if argumentName.isVariadic:
+          if i != argumentNames.len - 1:
+            dest.addTree(errorTree("variadic argument must be last"))
+          else:
+            emitAppendArgument dest, argumentName
+        else:
+          emitAssignResultFieldFromField dest,
+            argumentFieldName(argumentName), "p", "key"
         emitCallStmt1 dest, "inc", "argSlot"
     dest.withTree ElseU, NoLineInfo:
       dest.withTree StmtsS, NoLineInfo:
-        emitUnexpectedArgument dest, rawSpec
+        if argumentNames.len > 0 and argumentNames[^1].isVariadic:
+          emitAppendArgument dest, argumentNames[^1]
+        else:
+          emitUnexpectedArgument dest, rawSpec
 
 # (case (dot result command)
 #   (of COMMAND_ENUM (stmts (call cliUnexpectedArgument SPEC (dot p key))))?
@@ -526,7 +564,7 @@ proc emitInlineCommandMissingCheck(dest: var NifBuilder; rawSpec: string; spec: 
   dest.withTree CaseS, NoLineInfo:
     emitDotExpr dest, "result", "command"
     for command in spec.commands:
-      let requiredSlots = 1 + command.argumentNames.len
+      let requiredSlots = 1 + requiredArguments(command.argumentNames)
       dest.withOfIdent commandEnumName(command.name):
         dest.withTree IfS, NoLineInfo:
           dest.withTree ElifU, NoLineInfo:
@@ -636,13 +674,13 @@ proc emitParseProc(dest: var NifBuilder; rawSpec: string; spec: CliSpec;
       of pmFlat:
         dest.withTree IfS, NoLineInfo:
           dest.withTree ElifU, NoLineInfo:
-            emitLtIntExpr dest, "argSlot", spec.argumentNames.len
+            emitLtIntExpr dest, "argSlot", requiredArguments(spec.argumentNames)
             dest.withTree StmtsS, NoLineInfo:
               dest.withTree CallS, NoLineInfo:
                 dest.bindSym("cliMissingArguments")
                 dest.addStrLit(rawSpec)
       of pmSharedCommand:
-        emitSharedCommandMissingCheck dest, rawSpec, spec.argumentNames.len
+        emitSharedCommandMissingCheck dest, rawSpec, requiredArguments(spec.argumentNames)
       of pmInlineCommand:
         emitInlineCommandMissingCheck dest, rawSpec, spec
 

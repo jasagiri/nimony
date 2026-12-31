@@ -10,10 +10,9 @@
 ## the nativenif tools: arkham codegen, nifasm assembler/linker) so the whole
 ## pipeline resolves cross-module symbols the same way.
 ##
-## Originally `nativenif/src/common/nifmodules.nim`; promoted here so nimony's
-## lengc and the nativenif tools share one implementation (the nativenif tools
-## already reach into `nimony/src/lib` for `nifcore`/`nifreader` — they now do
-## so for this too).
+## Originally `src/common/nifmodules.nim`; promoted here so nimony's lengc and
+## the native back-end tools share one implementation (those tools already
+## import `src/lib` for `nifcore`/`nifreader` — they now do so for this too).
 ##
 ## Every NIF module carries an embedded `.indexat`/`.index` (hexer output;
 ## `nimony/tools/reindex.nim` ensures even hand-written fixtures have one). We
@@ -97,7 +96,7 @@ proc openForeignModule*(path: string): ForeignModule =
       result.hasEmbeddedIndex = true
       result.index = readEmbeddedIndex(result.r)
 
-proc hasDecl*(m: ForeignModule; name: string): bool =
+func hasDecl*(m: ForeignModule; name: string): bool =
   m.decls.hasKey(name) or m.index.hasKey(name)
 
 proc getDecl*(m: ForeignModule; name: string; tags: TagPool; pool: Pool = nil;
@@ -106,7 +105,7 @@ proc getDecl*(m: ForeignModule; name: string; tags: TagPool; pool: Pool = nil;
   ## symbol's byte offset and parses just that one tree into its own buffer
   ## (kept alive in `declBufs`). Cached.
   ##
-  ## `withLineInfo`: for consumers that COPY the decl's line info into their own
+  ## `withLineInfo`: for consumers that copy the decl's line info into their own
   ## output (the inter-module inliner splices foreign bodies). A decl's first
   ## token holds only a position delta against its parent, the module's
   ## toplevel `(stmts)`, so the parse is seeded with that root's absolute info
@@ -137,7 +136,7 @@ proc getDecl*(m: ForeignModule; name: string; tags: TagPool; pool: Pool = nil;
     else:
       m.r.jumpTo(pos)
       parse(m.r, buf)                         # exactly one balanced decl tree
-  # Take the cursor on the LOCAL buffer *before* moving it into `declBufs`
+  # Take the cursor on the local buffer *before* moving it into `declBufs`
   # (the leng/nimony pattern, see nifmodules.getDeclOrNil): `beginRead` installs
   # the buffer's ref-counted cursor owner, which then travels with the buffer
   # when `declBufs` later grows and relocates its elements. Doing `beginRead` on

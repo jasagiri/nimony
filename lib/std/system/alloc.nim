@@ -13,9 +13,8 @@
 include osalloc
 include valgrind
 
-template track(op, address, size) {.untyped.} =
-  when defined(memTracker):
-    memTrackerOp(op, address, size)
+when defined(debugHeapLinks) or defined(nimAvlcorruption):
+  proc cprintf(frmt: cstring) {.varargs, importc: "printf", header: "<stdio.h>", sideEffect.}
 
 # We manage *chunks* of memory. Each chunk is a multiple of the page size.
 # Each chunk starts at an address that is divisible by the page size.
@@ -136,7 +135,7 @@ type
     freeList: ptr FreeCell   # Singly linked list of cells. They may be from foreign chunks or from the current chunk.
                              #  Should be `nil` when the chunk isn't active in `a.freeSmallChunks`.
     free: int32              # Bytes this chunk is able to provide using both the accumulator and free cells.
-                             # When a cell is considered foreign, its source chunk's free field is NOT adjusted until it
+                             # When a cell is considered foreign, its source chunk's free field is not adjusted until it
                              #  reaches dealloc while the source chunk is active.
                              # Instead, the receiving chunk gains the capacity and thus reserves space in the foreign chunk.
     acc: uint32              # Offset from data, used when there are no free cells available but the chunk is considered free.
@@ -153,7 +152,7 @@ type
     data {.align: MemAlign.}: UncheckedArray[byte]      # start of usable memory
 
   HeapLinks = object
-    count: range[0..HeapLinksCap]  # NOT `len`: a `len`-named field would share the system module's
+    count: range[0..HeapLinksCap]  # Not `len`: a `len`-named field would share the system module's
                 # `len.N` symbol counter (makeFieldSym/makeGlobalSym both use
                 # c.globals) and shift the string `len` overload the compiler
                 # hardcodes as `len.5` in hexer/desugar.nim.
@@ -204,13 +203,25 @@ type
     # owning thread is retired.
     region: MemRegion
     next: ptr RegionHandle
+    # Collection epochs (`requestCollect`): who may work on the region right
+    # now, the last epoch it was collected for, and what it held then.
+    live: ptr MemRegion       # the thread's `allocator`, or `region` when pooled
+    allNext: ptr RegionHandle # `allRegions`; handles are never freed
+    state: int                # RegionOnline..RegionOnlineParticipant
+    seenEpoch: int
+    seenRelease: int          # the last `gReleaseEpoch` it gave its pages back for
+    occSnapshot: int
+    participant: bool
+      # The owner's own record of its promise (`regionParticipate`), so that
+      # `regionOnline` knows which online state to go back to. Only the owner
+      # reads it: collectors learn of the promise from `state` alone.
 
 template withFreeCell(f, body: untyped) {.untyped.} =
   ## Run `body` with the `FreeCell` header of `f` temporarily visible to valgrind.
   ##
   ## Every cell on a free list is a block this allocator has already declared dead
   ## (`vgFreeLike`), so valgrind holds it inaccessible — which is the whole point,
-  ## since that is what catches a use-after-free. But the free list itself LIVES in
+  ## since that is what catches a use-after-free. But the free list itself lives in
   ## those dead cells: the `next` link is written over the block's first bytes. So
   ## the allocator is the one program that must legitimately touch freed memory,
   ## and without this the very first `dealloc` would report an invalid write
@@ -251,6 +262,21 @@ else:
 template atomicStatDec(x, diff: untyped) {.untyped.} = dec x, diff
 template atomicStatInc(x, diff: untyped) {.untyped.} = inc x, diff
 
+when defined(allocStats):
+  # Measurement only (-d:allocStats): live bytes and live blocks per size
+  # class, process-wide (atomic, unlike the per-region `occ`). Answers "what is
+  # a connection made of" without a profiler.
+  const StatBuckets = 128
+    ## 64-byte steps up to 8 KB, then everything above in the last bucket:
+    ## exact enough to name the block a connection is made of.
+  var gStatBytes*: array[StatBuckets, int]
+  var gStatCount*: array[StatBuckets, int]
+
+  func statBucket(n: int): int =
+    if n >= 8 * 1024: return StatBuckets - 1
+    result = n div 64
+
+
 const
   fsLookupTable: array[byte, int8] = [
     -1'i8, 0, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
@@ -268,23 +294,23 @@ const
     7, 7, 7, 7, 7, 7, 7, 7
   ]
 
-proc msbit(x: uint32): int {.inline.} =
+func msbit(x: uint32): int {.inline.} =
   let a = if x <= 0xff_ff'u32:
             (if x <= 0xff: 0 else: 8)
           else:
             (if x <= 0xff_ff_ff'u32: 16 else: 24)
   result = int(fsLookupTable[byte(x shr a)]) + a
 
-proc lsbit(x: uint32): int {.inline.} =
+func lsbit(x: uint32): int {.inline.} =
   msbit(x and ((not x) + 1))
 
-proc setBit(nr: int; dest: var uint32) {.inline.} =
+func setBit(nr: int; dest: var uint32) {.inline.} =
   dest = dest or (1u32 shl (nr and 0x1f))
 
-proc clearBit(nr: int; dest: var uint32) {.inline.} =
+func clearBit(nr: int; dest: var uint32) {.inline.} =
   dest = dest and not (1u32 shl (nr and 0x1f))
 
-proc mappingSearch(r: var int; fl: var FlIndex; sl: var SlIndex) {.inline.} =
+func mappingSearch(r: var int; fl: var FlIndex; sl: var SlIndex) {.inline.} =
   #let t = (1 shl (msbit(uint32 r) - MaxLog2Sli)) - 1
   # This diverges from the standard TLSF algorithm because we need to ensure
   # PageSize alignment:
@@ -297,7 +323,7 @@ proc mappingSearch(r: var int; fl: var FlIndex; sl: var SlIndex) {.inline.} =
   # `r` is a page-aligned big-chunk size no larger than `MaxBigChunkSize`, so
   # its top bit picks a first-level class and the `MaxLog2Sli` bits below it a
   # second-level one. Nothing the prover can follow: `msbit` is a table lookup.
-  {.assume: 0 <= f - FliOffset and f - FliOffset < RealFli and 0 <= s and s < MaxSli.}
+  {.assume: FliOffset <= f and f < FliOffset + RealFli and 0 <= s and s < MaxSli.}
   fl = f - FliOffset
   sl = s
   sysAssert((r and PageMask) == 0, "mappingSearch: still not aligned")
@@ -305,17 +331,17 @@ proc mappingSearch(r: var int; fl: var FlIndex; sl: var SlIndex) {.inline.} =
 # See http://www.gii.upv.es/tlsf/files/papers/tlsf_desc.pdf for details of
 # this algorithm.
 
-proc mappingInsert(r: int): tuple[fl: FlIndex, sl: SlIndex] {.inline.} =
+func mappingInsert(r: int): tuple[fl: FlIndex, sl: SlIndex] {.inline.} =
   sysAssert((r and PageMask) == 0, "mappingInsert: still not aligned")
   let f = msbit(uint32 r)
   let s = (r shr (f - MaxLog2Sli)) - MaxSli
   # `r` is the size of a big chunk in the matrix: see `mappingSearch`.
-  {.assume: 0 <= f - FliOffset and f - FliOffset < RealFli and 0 <= s and s < MaxSli.}
+  {.assume: FliOffset <= f and f < FliOffset + RealFli and 0 <= s and s < MaxSli.}
   result = (FlIndex(f - FliOffset), SlIndex(s))
 
 template mat(): untyped {.untyped.} = a.matrix[fl][sl]
 
-proc findSuitableBlock(a: MemRegion; fl: var FlIndex; sl: var SlIndex): PBigChunk {.inline.} =
+func findSuitableBlock(a: MemRegion; fl: var FlIndex; sl: var SlIndex): PBigChunk {.inline.} =
   let tmp = a.slBitmap[fl] and (not 0u32 shl int(sl))
   result = nil
   if tmp != 0:
@@ -373,14 +399,14 @@ proc addChunkToMatrix(a: var MemRegion; b: PBigChunk) =
   setBit(sl, a.slBitmap[fl])
   setBit(fl, a.flBitmap)
 
-proc incCurrMem(a: var MemRegion, bytes: int) {.inline.} =
+func incCurrMem(a: var MemRegion, bytes: int) {.inline.} =
   atomicStatInc(a.currMem, bytes)
 
-proc decCurrMem(a: var MemRegion, bytes: int) {.inline.} =
+func decCurrMem(a: var MemRegion, bytes: int) {.inline.} =
   a.maxMem = max(a.maxMem, a.currMem)
   atomicStatDec(a.currMem, bytes)
 
-proc getMaxMem(a: var MemRegion): int =
+func getMaxMem(a: var MemRegion): int =
   # Since we update maxPagesCount only when freeing pages,
   # maxPagesCount may not be up to date. Thus we use the
   # maximum of these both values here:
@@ -422,8 +448,6 @@ proc llAlloc(a: var MemRegion, size: int): pointer =
     sysAssert roundup(size+sizeof(LLChunk), PageSize) == PageSize, "roundup 6"
     var old = a.llmem # can be nil and is correct with nil
     a.llmem = cast[PLLChunk](allocPages(a, PageSize))
-    when defined(nimAvlcorruption):
-      trackLocation(a.llmem, PageSize)
     incCurrMem(a, PageSize)
     a.llmem.size = PageSize - sizeof(LLChunk)
     a.llmem.acc = sizeof(LLChunk)
@@ -454,8 +478,6 @@ when not UseDestructors:
     result.link[0] = bottom
     result.link[1] = bottom
     result.level = 1
-    #when defined(nimAvlcorruption):
-    #  track("allocAvlNode", result, sizeof(AvlNode))
     sysAssert(bottom == addr(a.bottomData), "bottom data")
     sysAssert(bottom.link[0] == bottom, "bottom link[0]")
     sysAssert(bottom.link[1] == bottom, "bottom link[1]")
@@ -479,7 +501,7 @@ proc addHeapLink(a: var MemRegion; p: PBigChunk, size: int): ptr HeapLinks =
     # The search above stops at the first node that is not full.
     {.assume: L < HeapLinksCap.}
     it.chunks[L] = (p, size)
-    inc it.count
+    it.count = L + 1 # not `inc it.count`: the write above forgets `it.count`
     result = it
 
 when not UseDestructors:
@@ -494,7 +516,7 @@ proc llDeallocAll(a: var MemRegion) =
     it = next
   a.llmem = nil
 
-proc intSetGet(t: IntSet, key: int): PTrunk =
+func intSetGet(t: IntSet, key: int): PTrunk =
   var it = t.data[key and high(t.data)]
   while it != nil:
     if it.key == key: return it
@@ -512,7 +534,7 @@ proc intSetPut(a: var MemRegion, key: int): PTrunk =
     a.chunkStarts.data[key and high(a.chunkStarts.data)] = result
     result.key = key
 
-proc contains(s: IntSet, key: int): bool =
+func contains(s: IntSet, key: int): bool =
   var t = intSetGet(s, key shr TrunkShift)
   if t != nil:
     var u = key and TrunkMask
@@ -550,28 +572,41 @@ iterator elements(t: IntSet): int {.inline.} =
         inc(i)
       r = r.next
 
-proc isSmallChunk(c: PChunk): bool {.inline.} =
+func isSmallChunk(c: PChunk): bool {.inline.} =
   result = c.size <= SmallChunkSize-smallChunkOverhead()
 
-proc chunkUnused(c: PChunk): bool {.inline.} =
+func chunkUnused(c: PChunk): bool {.inline.} =
   result = (c.prevSize and 1) == 0
 
 # allObjects / iterToProc removed: dead code (GC object traversal, unused here).
 
 when not UseDestructors:
-  proc isCell(p: pointer): bool {.inline.} =
+  func isCell(p: pointer): bool {.inline.} =
     result = cast[ptr FreeCell](p).zeroField >% 1
 
 # ------------- chunk management ----------------------------------------------
-proc pageIndex(c: PChunk): int {.inline.} =
+func pageIndex(c: PChunk): int {.inline.} =
   result = cast[int](c) shr PageShift
 
-proc pageIndex(p: pointer): int {.inline.} =
+func pageIndex(p: pointer): int {.inline.} =
   result = cast[int](p) shr PageShift
 
-proc pageAddr(p: pointer): PChunk {.inline.} =
+func pageAddr(p: pointer): PChunk {.inline.} =
   result = cast[PChunk](cast[int](p) and not PageMask)
   #sysAssert(Contains(allocator.chunkStarts, pageIndex(result)))
+
+when defined(allocStats):
+  proc statAdd(p: pointer) {.inline.} =
+    let c = pageAddr(p)
+    let b = statBucket(c.size) and (StatBuckets - 1)
+    atomicStatInc(gStatBytes[b], c.size)
+    atomicStatInc(gStatCount[b], 1)
+
+  proc statDel(p: pointer) {.inline.} =
+    let c = pageAddr(p)
+    let b = statBucket(c.size) and (StatBuckets - 1)
+    atomicStatDec(gStatBytes[b], c.size)
+    atomicStatDec(gStatCount[b], 1)
 
 when usesRegionHandles:
   var
@@ -589,9 +624,49 @@ when usesRegionHandles:
 
   proc moveMemRegion(dest, source: ptr MemRegion) {.inline.} =
     # MemRegion owns only raw allocator state, so transfer it bitwise and
-    # clear the source to leave exactly one owner.
+    # clear the source to leave exactly one owner. Deliberately a `proc`: the
+    # transfer writes through raw pointers and must stay visibly effectful.
+
     copyMem(dest, source, sizeof(MemRegion))
     zeroMem(source, sizeof(MemRegion))
+
+  # --- collection epochs ---------------------------------------------------
+  # Only the owner of a region mutates it, so what other threads freed into it
+  # waits on its handle's queues until the owner gets to them. A caller that
+  # needs every region to have done that (an exact process-wide
+  # `getOccupiedMem`, handing free pages back to the OS) bumps `gCollectEpoch`
+  # and waits until every handle's `seenEpoch` has caught up.
+  #
+  # A region catches up in one of two ways. Its thread passes a safepoint
+  # (`regionSafepoint`) and collects itself. Or its thread is offline, blocked
+  # in a call that does not touch the heap, and then the waiter collects the
+  # region on its behalf: it moves `state` from RegionOffline to
+  # RegionCollecting, which the owner cannot leave offline through until the
+  # waiter is done. A pooled region (its thread has exited) is offline for good.
+  #
+  # Whether a running thread promised safepoints is part of `state` too, not a
+  # word of its own: a collector whose CAS failed decides from the `expected`
+  # it got back, and nothing can change between that and a second load.
+  # (With a separate flag, a participant could exit and its region be checked
+  # out by a thread that made no promise in between, and the collector skipped
+  # a region it had to wait for.)
+  const
+    RegionOnline = 0     # its thread may use it; only that thread collects it
+    RegionOffline = 1    # nobody uses it; a waiter may take it to collect it
+    RegionCollecting = 2 # a waiter is collecting it
+    RegionOnlineParticipant = 3
+      # RegionOnline, and its thread promised safepoints: collections wait
+
+  var
+    gCollectEpoch: int
+    gReleaseEpoch: int
+      # Counts the collections that also give free pages back to the OS. It is
+      # bumped before `gCollectEpoch`, so a region that sees such a request's
+      # epoch sees its release too. A counter and not a flag: requests merge
+      # when a region catches up with several epochs at once, and a flag could
+      # be cleared by one region before another has acted on it.
+    allRegions: ptr RegionHandle
+      # Every handle ever made; written under `regionPoolLock`, read without.
 
   proc acquireMemRegion(a: var MemRegion) =
     if a.regionHandle != nil:
@@ -610,8 +685,22 @@ when usesRegionHandles:
       let newHandle = cast[ptr RegionHandle](osAllocPages(handleSize))
       zeroMem(newHandle, sizeof(RegionHandle))
       a.regionHandle = newHandle
+      # Nothing to collect yet: it starts out caught up.
+      newHandle.seenEpoch = atomicLoadN(addr gCollectEpoch, ATOMIC_ACQUIRE)
+      newHandle.seenRelease = atomicLoadN(addr gReleaseEpoch, ATOMIC_RELAXED)
+      newHandle.live = addr a
+      lockRegionPool()
+      newHandle.allNext = allRegions
+      atomicStoreN(addr allRegions, newHandle, ATOMIC_RELEASE)
+      unlockRegionPool()
     else:
+      # A waiter may be collecting the pooled region: wait for it to finish.
+      var expected = RegionOffline
+      while not atomicCompareExchangeN(addr handle.state, addr expected,
+          RegionOnline, false, ATOMIC_ACQUIRE, ATOMIC_RELAXED):
+        expected = RegionOffline
       moveMemRegion(addr a, addr handle.region)
+      handle.live = addr a
 
   proc releaseMemRegion(a: var MemRegion) =
     # Zeroing `a` also clears `a.regionHandle`, which is what keeps a late
@@ -625,6 +714,12 @@ when usesRegionHandles:
       return
     let handle = a.regionHandle
     moveMemRegion(addr handle.region, addr a)
+    handle.live = addr handle.region
+    # The promise was the thread's; the next thread to check it out makes its
+    # own. The Offline store below drops it from `state` as well.
+    handle.participant = false
+    # From here on a waiter may collect it, in the pool or out of it.
+    atomicStoreN(addr handle.state, RegionOffline, ATOMIC_RELEASE)
 
     lockRegionPool()
     handle.next = regionPool
@@ -663,13 +758,10 @@ proc requestOsChunks(a: var MemRegion, size: int): PBigChunk =
 
   incCurrMem(a, size)
   inc(a.freeMem, size)
-  let heapLink = a.addHeapLink(result, size)
+  let heapLink {.used.} = a.addHeapLink(result, size)
   when defined(debugHeapLinks):
     cprintf("owner: %p; result: %p; next pointer %p; size: %ld\n", addr(a),
       result, heapLink, size)
-
-  when defined(memtracker):
-    trackLocation(addr result.size, sizeof(int))
 
   sysAssert((cast[int](result) and PageMask) == 0, "requestOsChunks 1")
   #zeroMem(result, size)
@@ -697,10 +789,10 @@ proc requestOsChunks(a: var MemRegion, size: int): PBigChunk =
   a.lastSize = size # for next request
   sysAssert((cast[int](result) and PageMask) == 0, "requestOschunks: unaligned chunk")
 
-proc isAccessible(a: MemRegion, p: pointer): bool {.inline.} =
+func isAccessible(a: MemRegion, p: pointer): bool {.inline.} =
   result = contains(a.chunkStarts, pageIndex(p))
 
-proc contains[T](list, x: T): bool {.untyped.} =
+func listContains[T](list, x: T): bool {.untyped.} =
   result = false
   var it = list
   while it != nil:
@@ -708,7 +800,7 @@ proc contains[T](list, x: T): bool {.untyped.} =
     it = it.next
 
 proc listAdd[T](head: var T, c: T) {.inline, untyped.} =
-  sysAssert(c notin head, "listAdd 1")
+  sysAssert(not listContains(head, c), "listAdd 1")
   sysAssert c.prev == nil, "listAdd 2"
   sysAssert c.next == nil, "listAdd 3"
   c.next = head
@@ -718,7 +810,7 @@ proc listAdd[T](head: var T, c: T) {.inline, untyped.} =
   head = c
 
 proc listRemove[T](head: var T, c: T) {.inline, untyped.} =
-  sysAssert(c in head, "listRemove")
+  sysAssert(listContains(head, c), "listRemove")
   if c == head:
     head = c.next
     sysAssert c.prev == nil, "listRemove 2"
@@ -740,7 +832,6 @@ proc updatePrevSize(a: var MemRegion, c: PBigChunk,
 proc splitChunk2(a: var MemRegion, c: PBigChunk, size: int): PBigChunk =
   result = cast[PBigChunk](cast[int](c) +% size)
   result.size = c.size - size
-  track("result.size", addr result.size, sizeof(int))
   when not defined(nimOptimizedSplitChunk):
     # still active because of weird codegen issue on some of our CIs:
     result.next = nil
@@ -822,7 +913,6 @@ proc getBigChunk(a: var MemRegion, size: int): PBigChunk =
       splitChunk(a, result, size)
   # set 'used' to to true:
   result.prevSize = 1
-  track("setUsedToFalse", addr result.size, sizeof(int))
   sysAssert result.owner == regionOwner(a), "getBigChunk: No owner set!"
 
   incl(a, pageIndex(result))
@@ -857,7 +947,7 @@ proc getSmallChunk(a: var MemRegion): PSmallChunk =
 
 # -----------------------------------------------------------------------------
 when not UseDestructors:
-  proc isAllocatedPtr(a: MemRegion, p: pointer): bool {.gcsafe.}
+  func isAllocatedPtr(a: MemRegion, p: pointer): bool {.gcsafe.}
 
 when true:
   template allocInv(a: MemRegion): bool = true
@@ -958,7 +1048,7 @@ when UseDestructors:
   # `f` is a cell of a foreign thread's chunk, already declared free by the
   # `vgFreeLike` at the top of `rawDealloc`; `atomicPrepend` writes its `next`.
   # The window goes here and not inside `atomicPrepend`, which is shared with
-  # the big-chunk lists — those links live in the chunk HEADER, outside any
+  # the big-chunk lists — those links live in the chunk header, outside any
   # block valgrind knows about, and wrapping them would be describing memory
   # that was never handed out.
   when usesRegionHandles:
@@ -974,7 +1064,7 @@ when UseDestructors:
   const MaxSteps = 20
 
   proc compensateCounters(a: var MemRegion; c: PSmallChunk; size: int) =
-    # rawDealloc did NOT do the usual:
+    # rawDealloc did not do the usual:
     # `inc(c.free, size); dec(a.occ, size)` because it wasn't the owner of these
     # memory locations. We have to compensate here for these for the entire list.
     var it = c.freeList
@@ -1011,7 +1101,7 @@ when defined(heaptrack):
   proc heaptrack_malloc(a: pointer, size: int) {.cdecl, importc, dynlib: heaptrackLib.}
   proc heaptrack_free(a: pointer) {.cdecl, importc, dynlib: heaptrackLib.}
 
-proc smallChunkAlignOffset(alignment: int): int {.inline.} =
+func smallChunkAlignOffset(alignment: int): int {.inline.} =
   ## Compute the initial data offset so that data + result + sizeof(FreeCell)
   ## is alignment-aligned within a page-aligned small chunk.
   if alignment <= MemAlign:
@@ -1020,7 +1110,7 @@ proc smallChunkAlignOffset(alignment: int): int {.inline.} =
     result = align(smallChunkOverhead() + sizeof(FreeCell), alignment) -
              smallChunkOverhead() - sizeof(FreeCell)
 
-proc bigChunkAlignOffset(alignment: int): int {.inline.} =
+func bigChunkAlignOffset(alignment: int): int {.inline.} =
   ## Compute the alignment offset for big chunk data.
   if alignment == 0:
     result = 0
@@ -1048,7 +1138,7 @@ template fetchSharedCells(a, tc, s, size: untyped) {.untyped.} =
 
 template rawAllocAux(aligned: untyped) {.untyped.} =
   when nimMaxHeap != 0 and nimHardenOutOfMem:
-    # The recoverable form of the `nimMaxHeap` cap. Checked HERE and not in
+    # The recoverable form of the `nimMaxHeap` cap. Checked here and not in
     # `allocPages`, because `nil` is already what every caller of `rawAlloc`
     # expects on failure, while `allocPages`' three callers dereference its
     # result immediately.
@@ -1177,7 +1267,9 @@ template rawAllocAux(aligned: untyped) {.untyped.} =
   when logAlloc: cprintf("var pointer_%p = alloc(%ld) # %p\n", result, requestedSize, addr a)
   when defined(heaptrack):
     heaptrack_malloc(result, requestedSize)
-  # The USABLE size, not `requestedSize` — the same number `allocatedSize` will
+  when defined(allocStats):
+    statAdd(result)
+  # The usable size, not `requestedSize` — the same number `allocatedSize` will
   # report for this pointer.
   #
   # Reporting the request instead is the tighter bound and it is wrong here, which
@@ -1211,13 +1303,83 @@ proc rawAlloc0(a: var MemRegion, requestedSize: int): pointer =
   result = rawAlloc(a, requestedSize)
   if result != nil: zeroMem(result, requestedSize)
 
+proc deallocOwnedCell(a: var MemRegion; c: PSmallChunk; f: ptr FreeCell) {.inline.} =
+  ## The owner's half of freeing a small cell: `c` is `f`'s chunk and `a`
+  ## owns it. `rawDealloc` comes here for its own cells, and so does
+  ## `drainForeignFrees` for the cells other threads queued for it.
+  let s = c.size
+  {.assume: 0 <= s and s < SmallChunkSize.}
+  # We own the block, there is no foreign thread involved.
+  dec a.occ, s
+  untrackSize(s)
+  sysAssert a.occ >= 0, "rawDealloc: negative occupied memory (case A)"
+  sysAssert(((cast[int](f) and PageMask) - smallChunkOverhead() - c.chunkAlignOff) %%
+            s == 0, "rawDealloc 3")
+  when not UseDestructors:
+    #echo("setting to nil: ", $cast[int](addr(f.zeroField)))
+    withFreeCell(f):
+      sysAssert(f.zeroField != 0, "rawDealloc 1")
+      f.zeroField = 0
+  when overwriteFree:
+    # set to 0xff to check for usage after free bugs:
+    nimSetMem(cast[pointer](cast[int](f) +% sizeof(FreeCell)), -1'i32,
+            s -% sizeof(FreeCell))
+  let activeChunk = a.freeSmallChunks[s shr MemAlignShift]
+  if activeChunk != nil and c != activeChunk and
+      activeChunk.chunkAlignOff == c.chunkAlignOff:
+    # This pointer is not part of the active chunk, lend it out
+    #  and do not adjust the current chunk (same logic as compensateCounters.)
+    # Put the cell into the active chunk,
+    #  may prevent a queue of available chunks from forming in a.freeSmallChunks[s shr MemAlignShift].
+    #  This queue would otherwise waste memory in the form of free cells until we return to those chunks.
+    withFreeCell(f):
+      f.next = activeChunk.freeList
+    activeChunk.freeList = f # lend the cell
+    activeChunk.free = activeChunk.free + int32(s) # By not adjusting the current chunk's capacity it is prevented from being freed
+    activeChunk.foreignCells = activeChunk.foreignCells + 1'i32 # The cell is now considered foreign from the perspective of the active chunk
+  else:
+    withFreeCell(f):
+      f.next = c.freeList
+    c.freeList = f
+    if c.free < s:
+      # The chunk could not have been active as it didn't have enough space to give
+      listAdd(a.freeSmallChunks[s shr MemAlignShift], c)
+      c.free = c.free + int32(s)
+    else:
+      c.free = c.free + int32(s)
+      # FIX: Don't free small chunks to avoid race condition with sharedFreeLists.
+      #
+      # Race condition: Between checking foreignCells==0 and calling freeBigChunk,
+      # another thread may read chunk.owner and decide to add a cell to our
+      # sharedFreeLists. If we free the chunk, that cell becomes orphaned.
+      #
+      # SOLUTION: Never free small chunks. They remain in freeSmallChunks[s] and
+      # are reused on next allocation. This maintains the invariant that chunks
+      # in freeSmallChunks[s] have c.free >= s (completely free chunks satisfy this).
+      # If a chunk becomes exhausted (c.free < s), it's removed by line 949.
+      #
+      # TRADEOFF: Memory not returned to OS. Bounded by peak concurrent allocation
+      # per size class (~4KB per active size class per thread, typically <1MB total).
+      #
+      # VERIFIED: TLA+ formal proof shows no race - see VERIFICATION_RESULTS.md
+      #
+      # Original code (removed to fix race):
+      sysAssert(c.free >= s, "Invariant violated: chunk in freeSmallChunks has insufficient space")
+      when false:
+        if c.free == SmallChunkSize-smallChunkOverhead() and c.foreignCells == 0:
+          listRemove(a.freeSmallChunks[s shr MemAlignShift], c)
+          c.size = SmallChunkSize
+          freeBigChunk(a, cast[PBigChunk](c))
+
 proc rawDealloc(a: var MemRegion, p: pointer) =
+  when defined(allocStats):
+    statDel(p)
   when defined(nimTypeNames):
     inc(a.deallocCounter)
   when defined(heaptrack):
     heaptrack_free(p)
   # Announced here, at the top, rather than once the bookkeeping below is done:
-  # THIS is the stack that freed the block, and it is the stack a later
+  # This is the stack that freed the block, and it is the stack a later
   # use-after-free report has to name. Everything below that touches the cell's
   # own bytes goes through `withFreeCell`.
   vgFreeLike(p, 0)
@@ -1236,67 +1398,7 @@ proc rawDealloc(a: var MemRegion, p: pointer) =
     var f = cast[ptr FreeCell](p)
     let owner = c.owner
     if owner == regionOwner(a):
-      # We own the block, there is no foreign thread involved.
-      dec a.occ, s
-      untrackSize(s)
-      sysAssert a.occ >= 0, "rawDealloc: negative occupied memory (case A)"
-      sysAssert(((cast[int](p) and PageMask) - smallChunkOverhead() - c.chunkAlignOff) %%
-                s == 0, "rawDealloc 3")
-      when not UseDestructors:
-        #echo("setting to nil: ", $cast[int](addr(f.zeroField)))
-        withFreeCell(f):
-          sysAssert(f.zeroField != 0, "rawDealloc 1")
-          f.zeroField = 0
-      when overwriteFree:
-        # set to 0xff to check for usage after free bugs:
-        nimSetMem(cast[pointer](cast[int](p) +% sizeof(FreeCell)), -1'i32,
-                s -% sizeof(FreeCell))
-      let activeChunk = a.freeSmallChunks[s shr MemAlignShift]
-      if activeChunk != nil and c != activeChunk and
-          activeChunk.chunkAlignOff == c.chunkAlignOff:
-        # This pointer is not part of the active chunk, lend it out
-        #  and do not adjust the current chunk (same logic as compensateCounters.)
-        # Put the cell into the active chunk,
-        #  may prevent a queue of available chunks from forming in a.freeSmallChunks[s shr MemAlignShift].
-        #  This queue would otherwise waste memory in the form of free cells until we return to those chunks.
-        withFreeCell(f):
-          f.next = activeChunk.freeList
-        activeChunk.freeList = f # lend the cell
-        activeChunk.free = activeChunk.free + int32(s) # By not adjusting the current chunk's capacity it is prevented from being freed
-        activeChunk.foreignCells = activeChunk.foreignCells + 1'i32 # The cell is now considered foreign from the perspective of the active chunk
-      else:
-        withFreeCell(f):
-          f.next = c.freeList
-        c.freeList = f
-        if c.free < s:
-          # The chunk could not have been active as it didn't have enough space to give
-          listAdd(a.freeSmallChunks[s shr MemAlignShift], c)
-          c.free = c.free + int32(s)
-        else:
-          c.free = c.free + int32(s)
-          # FIX: Don't free small chunks to avoid race condition with sharedFreeLists.
-          #
-          # RACE CONDITION: Between checking foreignCells==0 and calling freeBigChunk,
-          # another thread may read chunk.owner and decide to add a cell to our
-          # sharedFreeLists. If we free the chunk, that cell becomes orphaned.
-          #
-          # SOLUTION: Never free small chunks. They remain in freeSmallChunks[s] and
-          # are reused on next allocation. This maintains the invariant that chunks
-          # in freeSmallChunks[s] have c.free >= s (completely free chunks satisfy this).
-          # If a chunk becomes exhausted (c.free < s), it's removed by line 949.
-          #
-          # TRADEOFF: Memory not returned to OS. Bounded by peak concurrent allocation
-          # per size class (~4KB per active size class per thread, typically <1MB total).
-          #
-          # VERIFIED: TLA+ formal proof shows no race - see VERIFICATION_RESULTS.md
-          #
-          # Original code (REMOVED to fix race):
-          sysAssert(c.free >= s, "Invariant violated: chunk in freeSmallChunks has insufficient space")
-          when false:
-            if c.free == SmallChunkSize-smallChunkOverhead() and c.foreignCells == 0:
-              listRemove(a.freeSmallChunks[s shr MemAlignShift], c)
-              c.size = SmallChunkSize
-              freeBigChunk(a, cast[PBigChunk](c))
+      deallocOwnedCell(a, c, f)
     else:
       when logAlloc: cprintf("dealloc(pointer_%p) # SMALL FROM %p CALLER %p\n", p, c.owner, addr(a))
 
@@ -1311,7 +1413,7 @@ proc rawDealloc(a: var MemRegion, p: pointer) =
     # set to 0xff to check for usage after free bugs:
     when overwriteFree: nimSetMem(p, -1'i32, c.size -% bigChunkOverhead())
     when logAlloc: cprintf("dealloc(pointer_%p) # BIG %p\n", p, c.owner)
-    # A big chunk goes back to the CHUNK allocator, which owns the whole range
+    # A big chunk goes back to the chunk allocator, which owns the whole range
     # again — and that layer writes wherever it likes in it. `splitChunk2` lays a
     # new header down at an interior page boundary; coalescing reads its
     # neighbours' headers. Those are page-aligned addresses anywhere inside what
@@ -1320,7 +1422,7 @@ proc rawDealloc(a: var MemRegion, p: pointer) =
     # writing 4064 bytes into a freed 8152-byte block, in `trepro_typecache_uaf`).
     #
     # Handing the range back is the honest description, and it costs exactly one
-    # thing, stated plainly: a use-after-free on a BIG block is not caught. The
+    # thing, stated plainly: a use-after-free on a big block is not caught. The
     # accounting is untouched — the `vgFreeLike` above already recorded the free —
     # so leaks and double-frees on big blocks are still found, and small cells,
     # which is where strings, seqs and refs almost always live, keep full
@@ -1331,7 +1433,7 @@ proc rawDealloc(a: var MemRegion, p: pointer) =
     # get subtly wrong change, and an incomplete one produces false reports that
     # look precisely like the bug someone would be hunting.
     #
-    # DEFINED and not UNDEFINED: the chunk header in this range is real data the
+    # Defined and not undefined: the chunk header in this range is real data the
     # allocator wrote and is about to read back (`c.size`, `c.owner`, the
     # `prevSize` links coalescing walks). Calling it undefined says "addressable
     # but meaningless", which turns the very next `rawDealloc` into "conditional
@@ -1353,7 +1455,7 @@ proc rawDealloc(a: var MemRegion, p: pointer) =
   #when logAlloc: cprintf("dealloc(pointer_%p)\n", p)
 
 when not UseDestructors:
-  proc isAllocatedPtr(a: MemRegion, p: pointer): bool =
+  func isAllocatedPtr(a: MemRegion, p: pointer): bool =
     if isAccessible(a, p):
       var c = pageAddr(p)
       if not chunkUnused(c):
@@ -1376,7 +1478,7 @@ when not UseDestructors:
     a.minLargeObj = lowGauge(a.root)
     a.maxLargeObj = highGauge(a.root)
 
-  proc interiorAllocatedPtr(a: MemRegion, p: pointer): pointer =
+  func interiorAllocatedPtr(a: MemRegion, p: pointer): pointer =
     if isAccessible(a, p):
       var c = pageAddr(p)
       if not chunkUnused(c):
@@ -1415,7 +1517,7 @@ when not UseDestructors:
             result = k
             sysAssert isAllocatedPtr(a, result), " result wrong pointer!"
 
-proc ptrSize(p: pointer): int =
+func ptrSize(p: pointer): int =
   when not UseDestructors:
     var x = cast[pointer](cast[int](p) -% sizeof(FreeCell))
     var c = pageAddr(p)
@@ -1436,7 +1538,6 @@ proc alloc(allocator: var MemRegion, size: Natural): pointer {.inline, gcsafe.} 
     cast[ptr FreeCell](result).zeroField = 1 # mark it as used
     sysAssert(not isAllocatedPtr(allocator, result), "alloc")
     result = cast[pointer](cast[int](result) +% sizeof(FreeCell))
-    track("alloc", result, size)
   else:
     result = rawAlloc(allocator, size)
 
@@ -1453,7 +1554,6 @@ proc dealloc(allocator: var MemRegion, p: pointer) {.inline.} =
     sysAssert(cast[ptr FreeCell](x).zeroField == 1, "dealloc: object header corrupted")
     rawDealloc(allocator, x)
     sysAssert(not isAllocatedPtr(allocator, x), "dealloc: object still accessible")
-    track("dealloc", p, 0)
   else:
     rawDealloc(allocator, p)
 
@@ -1493,14 +1593,178 @@ proc deallocOsPages(a: var MemRegion) =
   # And then we free the pages that are in use for the page bits:
   llDeallocAll(a)
 
-proc getFreeMem(a: MemRegion): int {.inline.} = result = a.freeMem
-proc getTotalMem(a: MemRegion): int {.inline.} = result = a.currMem
-proc getOccupiedMem(a: MemRegion): int {.inline.} =
+func getFreeMem(a: MemRegion): int {.inline.} = result = a.freeMem
+func getTotalMem(a: MemRegion): int {.inline.} = result = a.currMem
+func getOccupiedMem(a: MemRegion): int {.inline.} =
   result = a.occ
   # a.currMem - a.freeMem
 
+when usesRegionHandles:
+  proc drainForeignFrees(a: var MemRegion) =
+    ## Takes in everything other threads freed into `a` so far, all of it:
+    ## the allocation paths take it in lazily (a size class's cells when its
+    ## chunk runs dry, `MaxSteps` big chunks per big allocation), and until
+    ## then those bytes still count as occupied. Every queued cell is a cell of
+    ## one of `a`'s own chunks, so each takes the owner's path. A region
+    ## already handed back (`releaseMemRegion`) has nothing to drain.
+    let handle = a.regionHandle
+    if handle != nil:
+      for s in 0 .. high(SharedFreeLists):
+        if atomicLoadN(addr handle.sharedFreeLists[s], ATOMIC_RELAXED) != nil:
+          var it = atomicExchangeN(addr handle.sharedFreeLists[s], nil, ATOMIC_ACQUIRE)
+          while it != nil:
+            var next: ptr FreeCell = nil
+            withFreeCell(it):
+              next = it.next
+            deallocOwnedCell(a, cast[PSmallChunk](pageAddr(it)), it)
+            it = next
+      while true:
+        let c = takeFromSharedFreeListBigChunks(a)
+        if c == nil: break
+        deallocBigChunk(a, c)
+
+var gReleasedBytes: int # by all threads so far
+
+proc releaseFreePages(a: var MemRegion): int =
+  ## Gives the interior pages of every free big chunk of `a` back to the OS,
+  ## keeping them mapped (`osReleasePages`); answers the bytes handed back.
+  ##
+  ## Only whoever may mutate `a` calls it: its thread, or a waiter collecting
+  ## it. Called explicitly, never from alloc/dealloc. What it relies on:
+  ## - a free chunk in the matrix holds nothing past its header (`BigChunk`,
+  ##   which fits in its first page): with `overwriteFree` off nothing is
+  ##   written there, and a later split or `getSmallChunk` writes every header
+  ##   field it reads back (`splitChunk2`, `rawAlloc`);
+  ## - coalescing reads only the headers at chunk starts (`chunkStarts`), and
+  ##   an interior page of a free chunk is never one: a merge `excl`s the
+  ##   absorbed header, a split `incl`s the new one;
+  ## - small chunks are never returned to the matrix (see `rawDealloc`), so
+  ##   their cells cannot be touched.
+  ## `osReleasePages` clips each range to whole OS pages, which may be larger
+  ## than `PageSize`; a chunk smaller than an OS page releases nothing.
+  ## Huge chunks (`HugeChunkSize`, ~1008 MiB and up) are never in the matrix.
+  ## Already-released chunks are advised again: the matrix keeps no record of
+  ## it, and a second advice on absent pages is a page-table walk.
+  when usesRegionHandles:
+    # Blocks other threads freed wait on the handle's queues; take them in, so
+    # the big ones coalesce with their neighbours before the walk.
+    drainForeignFrees(a)
+  result = 0
+  for fl in 0 ..< RealFli:
+    if (a.flBitmap and (1'u32 shl fl)) != 0:
+      for sl in 0 ..< MaxSli:
+        var c = a.matrix[fl][sl]
+        while c != nil:
+          if c.size > PageSize:
+            inc result, osReleasePages(cast[pointer](c) +! PageSize, c.size - PageSize)
+          c = c.next
+  if result != 0:
+    discard atomicAddFetch(addr gReleasedBytes, result, ATOMIC_RELAXED)
+
+when usesRegionHandles:
+  proc collectRegion(a: var MemRegion; epoch: int) =
+    ## Brings `a` up to `epoch`. Only whoever may mutate `a` calls it: its
+    ## online thread, or a waiter that took it offline-to-collecting.
+    let handle = a.regionHandle
+    # `epoch` was read with acquire, so this load sees every release that was
+    # requested along with it. `seenRelease` belongs to whoever may mutate `a`.
+    let release = atomicLoadN(addr gReleaseEpoch, ATOMIC_RELAXED)
+    if release != handle.seenRelease:
+      handle.seenRelease = release
+      discard releaseFreePages(a) # drains too
+    else:
+      drainForeignFrees(a)
+    atomicStoreN(addr handle.occSnapshot, a.occ, ATOMIC_RELAXED)
+    atomicStoreN(addr handle.seenEpoch, epoch, ATOMIC_RELEASE)
+
+  proc regionSafepoint(a: var MemRegion) {.inline.} =
+    ## The owner's check: one load when no collection was requested.
+    let handle = a.regionHandle
+    if handle != nil:
+      let e = atomicLoadN(addr gCollectEpoch, ATOMIC_ACQUIRE)
+      if e != atomicLoadN(addr handle.seenEpoch, ATOMIC_RELAXED):
+        collectRegion(a, e)
+
+  proc regionOffline(a: var MemRegion) {.inline.} =
+    ## The owner will not touch `a` until `regionOnline`: a waiter may collect
+    ## it meanwhile. For blocking calls that never allocate or free.
+    let handle = a.regionHandle
+    if handle != nil:
+      # Offline already (a nested window): a waiter may be collecting it, and
+      # storing Offline would let `regionOnline` take it back meanwhile. Only
+      # the owner leaves an online state, so nothing changes after the load.
+      let state = atomicLoadN(addr handle.state, ATOMIC_RELAXED)
+      if state == RegionOnline or state == RegionOnlineParticipant:
+        atomicStoreN(addr handle.state, RegionOffline, ATOMIC_RELEASE)
+
+  proc regionOnline(a: var MemRegion) =
+    ## Takes `a` back, waiting out a waiter that is collecting it. Online
+    ## already (a nested offline window has ended) is fine.
+    let handle = a.regionHandle
+    if handle != nil:
+      let online = if handle.participant: RegionOnlineParticipant
+                   else: RegionOnline
+      var expected = RegionOffline
+      while not atomicCompareExchangeN(addr handle.state, addr expected,
+          online, false, ATOMIC_ACQUIRE, ATOMIC_RELAXED):
+        if expected == RegionOnline or expected == RegionOnlineParticipant:
+          break
+        expected = RegionOffline
+
+  proc regionParticipate(a: var MemRegion) =
+    ## The owner's promise to pass a safepoint or be offline every so often:
+    ## from now on collections wait for `a` while its thread runs. Without it
+    ## a running thread's region is skipped, so a thread that never thinks of
+    ## collections cannot stall them.
+    let handle = a.regionHandle
+    if handle != nil:
+      handle.participant = true
+      # Offline right now: `regionOnline` comes back as a participant.
+      var expected = RegionOnline
+      discard atomicCompareExchangeN(addr handle.state, addr expected,
+          RegionOnlineParticipant, false, ATOMIC_RELEASE, ATOMIC_RELAXED)
+
+  proc requestCollect(releasePages: bool): int =
+    ## Starts a collection and answers its ticket for `collectStep`.
+    if releasePages:
+      discard atomicAddFetch(addr gReleaseEpoch, 1, ATOMIC_RELAXED)
+    result = atomicAddFetch(addr gCollectEpoch, 1, ATOMIC_SEQ_CST)
+
+  proc collectStep(self: var MemRegion; ticket: int): bool =
+    ## One pass over all regions on behalf of the calling thread, whose region
+    ## is `self`: collects its own and every offline one that has not caught up
+    ## with `ticket`. Answers whether all of them have, the running regions of
+    ## threads that do not participate aside: those are skipped, while those of
+    ## participants catch up at their next safepoint.
+    result = true
+    var h = atomicLoadN(addr allRegions, ATOMIC_ACQUIRE)
+    while h != nil:
+      if atomicLoadN(addr h.seenEpoch, ATOMIC_ACQUIRE) < ticket:
+        let e = atomicLoadN(addr gCollectEpoch, ATOMIC_ACQUIRE)
+        if h == self.regionHandle:
+          collectRegion(self, e)
+        else:
+          var expected = RegionOffline
+          if atomicCompareExchangeN(addr h.state, addr expected,
+              RegionCollecting, false, ATOMIC_ACQUIRE, ATOMIC_RELAXED):
+            collectRegion(h.live[], e)
+            atomicStoreN(addr h.state, RegionOffline, ATOMIC_RELEASE)
+          elif expected == RegionCollecting or
+              expected == RegionOnlineParticipant:
+            # Another waiter is finishing it, or its thread will.
+            result = false
+      h = h.allNext
+
+  proc sumRegionOccupied(): int =
+    ## The sum of every region's occupied bytes as of its last collection.
+    result = 0
+    var h = atomicLoadN(addr allRegions, ATOMIC_ACQUIRE)
+    while h != nil:
+      inc result, atomicLoadN(addr h.occSnapshot, ATOMIC_RELAXED)
+      h = h.allNext
+
 when defined(nimTypeNames):
-  proc getMemCounters(a: MemRegion): (int, int) {.inline.} =
+  func getMemCounters(a: MemRegion): (int, int) {.inline.} =
     (a.allocCounter, a.deallocCounter)
 
 # ---------------------- thread memory region -------------------------------

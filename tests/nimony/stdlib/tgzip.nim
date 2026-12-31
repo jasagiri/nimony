@@ -6,7 +6,7 @@
 import std / [syncio, assertions, compress/checksums, compress/deflate,
               compress/gzip]
 
-proc corpus(): string =
+func corpus(): string =
   ## Text with long and short repeats, and a stretch of noise that has none.
   result = ""
   for i in 0..<3000:
@@ -123,6 +123,57 @@ proc failures() =
   try: discard uncompress(packed, limit = data.len)
   except ErrorCode as x: e = x
   assert e == Success
+  # Without a `limit` the default one holds: concatenated members of 1 MiB
+  # each, a few kilobytes in all, do not get to fill memory.
+  var zeros = newString(1 shl 20)
+  let member = compress(zeros)
+  var bomb = ""
+  for i in 0 ..< DefaultInflateLimit div zeros.len + 1: bomb.add member
+  e = Success
+  try: discard uncompress(bomb)
+  except ErrorCode as x: e = x
+  assert e == ContentTooLong
+  var out0 = ""
+  assert inflate(deflate(zeros), out0, limit = 1000) == infOutputFull
+  # Zero and negative `limit` must refuse stored, fixed-Huffman, and LZ77
+  # back-reference blocks with `infOutputFull` and 0 bytes appended.
+  let storedBlk = "\x01\x05\x00\xFA\xFFhello"
+  var storedCheck = ""
+  assert inflate(storedBlk, storedCheck) == infDone and storedCheck == "hello"
+  for lim in [0, -1, -100]:
+    var sOut = ""
+    assert inflate(storedBlk, sOut, limit = lim) == infOutputFull
+    assert sOut.len == 0
+
+  let fixedBlk = "\x4B\x04\x00"  # BFINAL=1, BTYPE=01 (fixed Huffman), 'a', EOB
+  var fixedCheck = ""
+  assert inflate(fixedBlk, fixedCheck) == infDone and fixedCheck == "a"
+  for lim in [0, -1, -100]:
+    var fOut = ""
+    assert inflate(fixedBlk, fOut, limit = lim) == infOutputFull
+    assert fOut.len == 0
+
+  var rep = ""
+  for i in 0 ..< 32: rep.add 'a'
+  let lzBlk = deflate(rep)
+  for lim in [0, -1]:
+    var lOut = ""
+    assert inflate(lzBlk, lOut, limit = lim) == infOutputFull
+    assert lOut.len == 0
+  # Also exercise the `copyLeft > 0` LZ77 back-reference loop directly when
+  # resumed with `limit = 0` and `limit = -1`.
+  var inf = initInflater()
+  inf.feed(lzBlk)
+  var part = ""
+  assert inf.inflate(part, limit = 2) == infOutputFull and part == "aa"
+  assert inf.inflate(part, limit = 0) == infOutputFull and part.len == 2
+  assert inf.inflate(part, limit = -1) == infOutputFull and part.len == 2
+  assert inf.inflate(part) == infDone and part == rep
+
+  var decNeg = initDecoder(fmtGzip)
+  decNeg.feed(member)
+  var decOut = ""
+  assert decNeg.decode(decOut, limit = -1) == infOutputFull and decOut.len == 0
   # Not DEFLATE at all.
   var out1 = ""
   assert inflate("\xFF\xFF\xFF\xFF", out1) == infError

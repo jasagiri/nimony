@@ -11,10 +11,10 @@
 # Generates LLVM IR for expressions. Each expression returns an LLValue
 # and may emit LLInstr instructions to the current block.
 
-proc zeroVal(typ: LLType): LLValue {.inline.} =
+func zeroVal(typ: LLType): LLValue {.inline.} =
   if typ != nil and typ.kind == llPtr: llNull(typ) else: llIntTextC("0", typ)
 
-proc isFloatType(t: LLType): bool {.inline.} =
+func isFloatType(t: LLType): bool {.inline.} =
   t != nil and t.kind == llFloat
 
 proc scalarTypeKind(c: var LLVMCode; typ: Cursor): LengType =
@@ -33,13 +33,13 @@ proc pointeeType(c: var LLVMCode; typ: Cursor): Cursor =
 
 
 proc coerceInPlace(c: var LLVMCode; val: var LLValue;
-                   srcTypeCursor, destTypeCursor: Cursor; isCast: bool) =
+                   srcTypeCursor, destTypeCursor: Cursor) =
   ## Coerce `val` to `destTypeCursor`, overwriting it. `coerceValueLLVM` returns
   ## through a `var` out-param, and handing it the same variable as both the
   ## (immutable) input and the output aliases the two -- route it through a
   ## temporary instead.
   var coerced = LLValue()
-  coerceValueLLVM(c, val, srcTypeCursor, destTypeCursor, isCast, coerced)
+  coerceValueLLVM(c, val, srcTypeCursor, destTypeCursor, coerced)
   val = coerced
 
 proc signedBinOp(c: var LLVMCode; n: var Cursor; op: string;
@@ -52,9 +52,9 @@ proc signedBinOp(c: var LLVMCode; n: var Cursor; op: string;
     let srcRhs = getType(c.m, n)
     var rhs = LLValue(); genExprLLVM(c, n, rhs)
     if not typeEq(lhs.typ, typLL):
-      coerceInPlace(c, lhs, srcLhs, typCursor, true)
+      coerceInPlace(c, lhs, srcLhs, typCursor)
     if not typeEq(rhs.typ, typLL):
-      coerceInPlace(c, rhs, srcRhs, typCursor, true)
+      coerceInPlace(c, rhs, srcRhs, typCursor)
     let t = c.nextTemp()
     let res = llReg(t, typLL)
     c.emit newLLBinInstr(res = res, binOp = op,
@@ -73,15 +73,36 @@ proc unsignedBinOp(c: var LLVMCode; n: var Cursor; signedOp, unsignedOp: string;
     let srcRhs = getType(c.m, n)
     var rhs = LLValue(); genExprLLVM(c, n, rhs)
     if not typeEq(lhs.typ, typLL):
-      coerceInPlace(c, lhs, srcLhs, typCursor, true)
+      coerceInPlace(c, lhs, srcLhs, typCursor)
     if not typeEq(rhs.typ, typLL):
-      coerceInPlace(c, rhs, srcRhs, typCursor, true)
+      coerceInPlace(c, rhs, srcRhs, typCursor)
     let op = if isUnsigned: unsignedOp else: signedOp
+    # A signed `div`/`mod` is total: `low(T) div -1` is `low(T)` and
+    # `low(T) mod -1` is 0, but `sdiv`/`srem` are undefined there. Divide by 1
+    # instead of -1 (`srem a, 1` is already the 0), and negate a quotient.
+    let guardDiv = op in ["sdiv", "srem"] and not isFloatType(typLL) and
+        not (rhs.kind == llvInt and rhs.intText != "-1")
+    var isNegOne = LLValue()
+    if guardDiv:
+      isNegOne = llReg(c.nextTemp(), c.prim.i1)
+      c.emit LLInstr(kind: llIcmp, result: isNegOne, icmpPred: "eq",
+                     icmpLhs: rhs, icmpRhs: llIntTextC("-1", typLL))
+      let safeRhs = llReg(c.nextTemp(), typLL)
+      c.emit LLInstr(kind: llSelect, result: safeRhs, selCond: isNegOne,
+                     selTrue: llIntTextC("1", typLL), selFalse: rhs)
+      rhs = safeRhs
     let t = c.nextTemp()
     let res = llReg(t, typLL)
     c.emit newLLBinInstr(res = res, binOp = op,
                          binLhs = lhs, binRhs = rhs)
     result = res
+    if guardDiv and op == "sdiv":
+      let negated = llReg(c.nextTemp(), typLL)
+      c.emit newLLBinInstr(res = negated, binOp = "sub",
+                           binLhs = llIntTextC("0", typLL), binRhs = lhs)
+      result = llReg(c.nextTemp(), typLL)
+      c.emit LLInstr(kind: llSelect, result: result, selCond: isNegOne,
+                     selTrue: negated, selFalse: res)
     while n.hasMore: skip n
 
 proc cmpOp(c: var LLVMCode; n: var Cursor; signedPred, unsignedPred: string;
@@ -98,9 +119,9 @@ proc cmpOp(c: var LLVMCode; n: var Cursor; signedPred, unsignedPred: string;
     # LLVM cmp needs both operands at one type: widen the narrower one.
     if not typeEq(lhs.typ, rhs.typ):
       if typeSizeBits(c, lhsType) < typeSizeBits(c, rhsType):
-        coerceInPlace(c, lhs, lhsType, rhsType, false)
+        coerceInPlace(c, lhs, lhsType, rhsType)
       else:
-        coerceInPlace(c, rhs, rhsType, lhsType, false)
+        coerceInPlace(c, rhs, rhsType, lhsType)
     let t = c.nextTemp()
     if isFloatType(lhs.typ):
       let fpPred = case signedPred
@@ -115,7 +136,8 @@ proc cmpOp(c: var LLVMCode; n: var Cursor; signedPred, unsignedPred: string;
                      fcmpLhs: lhs, fcmpRhs: rhs)
       result = res
     else:
-      let pred = if unsignedPred != "" and lhsTK in {UT, CT, BoolT}:
+      # An address compares unsigned (`ult`), like `u`/`c`/`bool`.
+      let pred = if unsignedPred != "" and lhsTK in {UT, CT, BoolT, PtrT, AptrT, ProctypeT}:
                    unsignedPred
                  else:
                    signedPred
@@ -142,10 +164,10 @@ proc getExternName(c: var LLVMCode; s: SymId): string =
   else:
     result = ""
 
-proc memoryOrderToLLVM(val: LLValue): LLAtomicOrdering =
+func memoryOrderToLLVM(val: LLValue): LLAtomicOrdering =
   result = llaoSeqCst
 
-proc atomicAlign(c: var LLVMCode; typ: LLType): int {.inline.} =
+func atomicAlign(c: var LLVMCode; typ: LLType): int {.inline.} =
   if typ == nil: c.bits div 8
   elif typ.kind == llPtr: c.bits div 8
   elif typ.kind == llInt:
@@ -157,7 +179,7 @@ proc atomicAlign(c: var LLVMCode; typ: LLType): int {.inline.} =
     else: c.bits div 8
   else: c.bits div 8
 
-proc declareExtern(c: var LLVMCode; e: LLExternDecl) =
+func declareExtern(c: var LLVMCode; e: LLExternDecl) =
   if e.name notin c.declaredExterns:
     c.declaredExterns.incl e.name
     c.module.externs.add e
@@ -176,7 +198,7 @@ proc genAtomicCall(c: var LLVMCode; externName: string; args: seq[LLValue];
   of "__atomic_store_n":
     c.emit LLInstr(kind: llStore, storeValue: args[1], storePtr: args[0],
                    storeAtomic: true, storeOrdering: ordering,
-                       storeAlign: align)
+                   storeAlign: atomicAlign(c, args[1].typ))
     result = llNoneVal()
   of "__atomic_exchange_n":
     let t = c.nextTemp()
@@ -315,6 +337,18 @@ proc genAtomicCall(c: var LLVMCode; externName: string; args: seq[LLValue];
                      callRetType: retType, callArgs: args)
       result = res
 
+func sizeToI64(c: var LLVMCode; v: LLValue): LLValue =
+  ## The `llvm.mem*` intrinsics take an `i64` length; a Leng size expression
+  ## is whatever integer the target's `int` is. Sizes are never negative, so a
+  ## narrower one zero-extends.
+  if v.kind == llvInt or (v.typ.kind == llInt and v.typ.intBits == 64):
+    result = v.withType(c.prim.i64)
+  else:
+    let t = c.nextTemp()
+    result = llReg(t, c.prim.i64)
+    c.emit LLInstr(kind: llZext, result: result, castOp: "zext", castSrc: v,
+                   castDstType: c.prim.i64)
+
 proc genMemIntrinsicCall(c: var LLVMCode; externName: string; args: seq[
     LLValue]; retType: LLType; result: var LLValue) =
   case externName
@@ -390,7 +424,7 @@ const
     "__builtin_expect"
   ]
 
-proc genGccBuiltinCall(c: var LLVMCode; externName: string; args: seq[LLValue];
+func genGccBuiltinCall(c: var LLVMCode; externName: string; args: seq[LLValue];
     retType: LLType; result: var LLValue) =
   let isI32 = retType.kind == llInt and retType.intBits == 32
   template callIntrinsic(iname: string; rtype: LLType): LLValue =
@@ -399,6 +433,14 @@ proc genGccBuiltinCall(c: var LLVMCode; externName: string; args: seq[LLValue];
     c.emit LLInstr(kind: llCall, result: res,
       callCallee: llGlobalRef(iname, c.prim.ptrT),
       callRetType: rtype, callArgs: @[args[0], llIntTextC("0", c.prim.i1)])
+    res
+  template callUnary(iname: string; rtype: LLType): LLValue =
+    # `llvm.ctpop` and `llvm.bswap` take the value alone: no `is_zero_poison` flag
+    let t = c.nextTemp()
+    let res = llReg(t, rtype)
+    c.emit LLInstr(kind: llCall, result: res,
+      callCallee: llGlobalRef(iname, c.prim.ptrT),
+      callRetType: rtype, callArgs: @[args[0]])
     res
   case externName
   of "__builtin_ctzll":
@@ -422,7 +464,7 @@ proc genGccBuiltinCall(c: var LLVMCode; externName: string; args: seq[LLValue];
   of "__builtin_clz":
     result = callIntrinsic("llvm.ctlz.i32", c.prim.i32)
   of "__builtin_popcountll":
-    let r = callIntrinsic("llvm.ctpop.i64", c.prim.i64)
+    let r = callUnary("llvm.ctpop.i64", c.prim.i64)
     if isI32:
       let t = c.nextTemp(); let res = llReg(t, c.prim.i32)
       c.emit LLInstr(kind: llTrunc, result: res, castOp: "trunc", castSrc: r,
@@ -430,17 +472,122 @@ proc genGccBuiltinCall(c: var LLVMCode; externName: string; args: seq[LLValue];
       result = res
     else: result = r
   of "__builtin_popcount":
-    result = callIntrinsic("llvm.ctpop.i32", c.prim.i32)
+    result = callUnary("llvm.ctpop.i32", c.prim.i32)
   of "__builtin_bswap16":
-    result = callIntrinsic("llvm.bswap.i16", c.prim.i16)
+    result = callUnary("llvm.bswap.i16", c.prim.i16)
   of "__builtin_bswap32":
-    result = callIntrinsic("llvm.bswap.i32", c.prim.i32)
+    result = callUnary("llvm.bswap.i32", c.prim.i32)
   of "__builtin_bswap64":
-    result = callIntrinsic("llvm.bswap.i64", c.prim.i64)
+    result = callUnary("llvm.bswap.i64", c.prim.i64)
   of "__builtin_expect":
     result = args[0]
+  of "__builtin_sqrt", "__builtin_sqrtf", "__builtin_floor", "__builtin_floorf",
+     "__builtin_ceil", "__builtin_ceilf", "__builtin_trunc", "__builtin_truncf",
+     "__builtin_round", "__builtin_roundf":
+    # `__builtin_floorf` → `llvm.floor.f32`: the one-operand float intrinsics.
+    let single = externName[^1] == 'f'
+    let stem = externName.substr(len("__builtin_"),
+                                 externName.len - 1 - ord(single))
+    let t = c.nextTemp()
+    let res = llReg(t, retType)
+    c.emit LLInstr(kind: llCall, result: res,
+      callCallee: llGlobalRef("llvm." & stem & (if single: ".f32" else: ".f64"),
+                              c.prim.ptrT),
+      callRetType: retType, callArgs: @[args[0]])
+    result = res
   else:
     discard
+
+proc genInstrLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
+  # A builtin-backed row lowers exactly like the GCC builtin it stands for, and
+  # `genGccBuiltinCall` already emits those: the `llvm.cttz`/`ctlz`/`ctpop`/
+  # `bswap` call, the `i1 is_zero_poison` operand, and the i64→i32 truncation.
+  # It is keyed on the builtin name, which is what `cBuiltinFor` returns, so
+  # `(instr …)` needs no lowering of its own — resolve the row and reuse it.
+  # A target-pinned row has no portable spelling by construction, so there
+  # `cBuiltinFor` yields "" and this rejects rather than substituting.
+  let start = n
+  let retType = genTypeLLVMReadOnly(c, getType(c.m, start))    
+  n.into:
+    var bits = 0
+    let op = intrinsicOfCallee(c.m, n, bits)   # `n` is at the callee symbol
+    if op == NoIntrinsicOp:
+      error c.m, "callee of (instr ...) carries no instruction/intrinsic pragma: ", start
+
+    var args: seq[LLValue] = @[]
+    skip n                                  # the callee symbol
+    let firstArg = n
+    let nLocs = if op.isMemOp: memLocOperands(op) else: 0
+    while n.hasMore:
+      var a = LLValue()
+      if args.len < nLocs and n.exprKind != HaddrC:
+        # a block-memory row's read location, a bare lvalue: pass its address
+        var lv = LLValue()
+        genLvalueLLVM(c, n, lv)
+        a = lv.withType(c.prim.ptrT)
+      else:
+        genExprLLVM(c, n, a)
+      args.add a
+
+    c.setLoc(start.info)
+    if op.isVolatile:
+      # A device register needs one access at the pointee’s width, never
+      # split into several accesses or widened to the size of the value.
+      let cell = pointeeType(c, getType(c.m, firstArg))
+      if cursorIsNil(cell): error c.m, "expected a volatile cell pointer: ", firstArg
+      let typ = genTypeLLVMReadOnly(c, cell)
+      if typ.kind != llPtr and (typ.kind != llInt or typ.intBits notin [8, 16, 32, 64] or
+                               typ.intBits > c.bits):
+        error c.m, "volatile access requires a single machine load or store: ", start
+      if op == VolatileLoadOp:
+        result = llReg(c.nextTemp(), typ)
+        c.emit LLInstr(kind: llLoad, result: result, loadPtr: args[0], loadVolatile: true)
+      else:
+        var value = firstArg
+        skip value
+        coerceInPlace(c, args[1], getType(c.m, value), cell)
+        c.emit LLInstr(kind: llStore, storeValue: args[1], storePtr: args[0], storeVolatile: true)
+        result = llNoneVal()
+    elif op.isAtomic:
+      genAtomicCall(c, cBuiltinFor(op, bits), args, retType, result)
+    elif op.isMemOp:
+      # The same lowering as a call to the importc'd C function of that name. The
+      # location operands are pointers here (`(haddr L)`, or a bare lvalue's
+      # address); an absent byte count is the size of the first location's type.
+      let nLoc = memLocOperands(op)
+      var size: LLValue
+      if args.len > nLoc:
+        size = sizeToI64(c, args[nLoc])
+      else:
+        var inner = firstArg
+        if inner.exprKind == HaddrC: inc inner
+        let typ = genTypeLLVMReadOnly(c, getType(c.m, inner))
+        let t1 = c.emitGEP(typ, llNull(c.prim.ptrT), [llIntTextC("1", c.prim.i32)],
+            inbounds = false)
+        let t2 = c.nextTemp()
+        let res = llReg(t2, c.llIntBits(c.bits))
+        c.emit LLInstr(kind: llPtrtoint, result: res, castOp: "ptrtoint", castSrc: t1,
+                       castDstType: c.llIntBits(c.bits))
+        size = sizeToI64(c, res)
+      let callArgs =
+        if op == ZeroMemOp: @[args[0], llIntTextC("0", c.prim.i32), size]
+        else: @[args[0], args[1], size]
+      let name = case op
+                 of ZeroMemOp: "memset"
+                 of CopyMemOp: "memcpy"
+                 else: "memcmp"
+      genMemIntrinsicCall(c, name, callArgs, retType, result)
+
+    else:
+      let builtin = cBuiltinFor(op, bits)
+      if builtin.len == 0:
+        # We can't find gcc builtin for it, but it means that intrinsic is
+        # target specific and currently unsupported
+
+        error c.m, "the LLVM backend has no lowering for this instruction: ", start
+
+      genGccBuiltinCall(c, builtin, args, retType, result)
+
 
 proc genCallWithType(c: var LLVMCode; n: var Cursor; retType: LLType;
     result: var LLValue) =
@@ -495,29 +642,70 @@ proc genCallWithType(c: var LLVMCode; n: var Cursor; retType: LLType;
     result = res
 
 proc genCallLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
-  genCallWithType(c, n, c.prim.ptrT, result)
+  let ptrT = c.prim.ptrT
+  genCallWithType(c, n, ptrT, result)
 
 proc genCallExprLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   genCallLLVM(c, n, result)
 
-proc isLengInt(tk: LengType): bool {.inline.} =
+func isLengInt(tk: LengType): bool {.inline.} =
   tk in {IT, UT, CT, BoolT, EnumT}
 
-proc isLengFloat(tk: LengType): bool {.inline.} =
+func isLengFloat(tk: LengType): bool {.inline.} =
   tk == FT
 
-proc isLengPtr(tk: LengType): bool {.inline.} =
+func isLengPtr(tk: LengType): bool {.inline.} =
   tk in {PtrT, AptrT, ProctypeT}
 
+func wrapInt(x: uint64; bits: int; unsigned: bool): uint64 =
+  ## `x` truncated to `bits`, then zero- or sign-extended back to 64 bits.
+  result = x
+  if bits < 64:
+    let mask = (1'u64 shl bits) - 1'u64
+    if unsigned or ((x shr (bits - 1)) and 1'u64) == 0'u64: result = x and mask
+    else: result = x or not mask
+
+func intLiteralBits(text: string): uint64 =
+  ## Canonical integer text as a 64-bit bit pattern, including negative values.
+  let neg = text.len > 0 and text[0] == '-'
+  var x = 0'u64
+  for i in (if neg: 1 else: 0) ..< text.len:
+    x = x * 10'u64 + uint64(ord(text[i]) - ord('0'))
+  if neg: x = 0'u64 - x
+  result = x
+
+func foldIntConst(text: string; srcBits: int; srcUnsigned: bool;
+                  destTyp: LLType; destUnsigned: bool): LLValue =
+  ## The decimal integer constant `text` of a `srcBits` wide type, converted to
+  ## `destTyp` as `trunc`, `zext` or `sext` would convert it.
+  var x = intLiteralBits(text)
+  x = wrapInt(wrapInt(x, srcBits, srcUnsigned), destTyp.intBits, destUnsigned)
+  result = llIntTextC(if destUnsigned: $x else: $cast[int64](x), destTyp)
+
 proc coerceValueLLVM(c: var LLVMCode; val: LLValue; srcTypeCursor, destTypeCursor: Cursor;
-                     isCast: bool; result: var LLValue) =
+                     result: var LLValue) =
   let destTyp = genTypeLLVMReadOnly(c, destTypeCursor)
+  let destTK = scalarTypeKind(c, destTypeCursor)
+  if destTK == BoolT and scalarTypeKind(c, srcTypeCursor) in
+      {IT, UT, CT, FT, PtrT, AptrT, ProctypeT}:
+    # A bool is `x != 0`, as a C cast to `bool` makes it; a `trunc` (or no
+    # instruction, from an `i8`) would keep the low byte: 256 gave false, 2 a
+    # bool that is neither.
+    let nonZero = llReg(c.nextTemp(), c.prim.i1)
+    if isFloatType(val.typ):
+      c.emit LLInstr(kind: llFcmp, result: nonZero, fcmpPred: "une",
+                     fcmpLhs: val, fcmpRhs: llFloatText("0.0", val.typ))
+    else:
+      c.emit LLInstr(kind: llIcmp, result: nonZero, icmpPred: "ne",
+                     icmpLhs: val, icmpRhs: zeroVal(val.typ))
+    result = llReg(c.nextTemp(), destTyp)
+    c.emit LLInstr(kind: llZext, result: result, castOp: "zext",
+                   castSrc: nonZero, castDstType: destTyp)
+    return
   if typeEq(val.typ, destTyp):
     result = val
     return
-
   let srcTK = scalarTypeKind(c, srcTypeCursor)
-  let destTK = scalarTypeKind(c, destTypeCursor)
   let t = c.nextTemp()
 
   if isLengPtr(srcTK) and isLengPtr(destTK):
@@ -546,24 +734,33 @@ proc coerceValueLLVM(c: var LLVMCode; val: LLValue; srcTypeCursor, destTypeCurso
     result = res
   elif isLengFloat(srcTK) and isLengInt(destTK):
     let res = llReg(t, destTyp)
-    c.emit LLInstr(kind: llFptosi, result: res, castOp: "fptosi", castSrc: val,
-        castDstType: destTyp)
+    if destTK in {UT, CT, BoolT}:
+      c.emit LLInstr(kind: llFptoui, result: res, castOp: "fptoui",
+          castSrc: val, castDstType: destTyp)
+    else:
+      c.emit LLInstr(kind: llFptosi, result: res, castOp: "fptosi",
+          castSrc: val, castDstType: destTyp)
     result = res
   elif isLengInt(srcTK) and isLengFloat(destTK):
     let res = llReg(t, destTyp)
-    c.emit LLInstr(kind: llSitofp, result: res, castOp: "sitofp", castSrc: val,
-        castDstType: destTyp)
+    if srcTK in {UT, CT, BoolT}:
+      c.emit LLInstr(kind: llUitofp, result: res, castOp: "uitofp",
+          castSrc: val, castDstType: destTyp)
+    else:
+      c.emit LLInstr(kind: llSitofp, result: res, castOp: "sitofp",
+          castSrc: val, castDstType: destTyp)
     result = res
   elif isLengInt(srcTK) and isLengInt(destTK):
     # Constant integer casts fold to the target type with no instruction.
     if val.kind == llvInt:
-      result = val.withType(destTyp)
+      result = foldIntConst(val.intText, val.typ.intBits, srcTK in {UT, CT, BoolT},
+                            destTyp, destTK in {UT, CT, BoolT})
       return
     let srcBits = typeSizeBits(c, srcTypeCursor)
     let destBits = typeSizeBits(c, destTypeCursor)
     if srcBits < destBits:
       let res = llReg(t, destTyp)
-      if isCast or srcTK in {UT, CT, BoolT}:
+      if srcTK in {UT, CT, BoolT}:
         c.emit LLInstr(kind: llZext, result: res, castOp: "zext", castSrc: val,
             castDstType: destTyp)
       else:
@@ -584,19 +781,21 @@ proc coerceValueLLVM(c: var LLVMCode; val: LLValue; srcTypeCursor, destTypeCurso
     if typeEq(anonDestType, val.typ):
       result = val.withType(destTyp)
       return
-    let res = llReg(t, destTyp)
-    c.emit LLInstr(kind: llBitcast, result: res, castOp: "bitcast",
-        castSrc: val, castDstType: destTyp)
-    result = res
+
+    # scalars already checked
+    # This means that frontend forgot to generate memcpy
+    # and old bitcast generation in this branch was wrong
+    error c.m,
+      "the LLVM backend cannot convert " & serialize(val.typ) & " to: ",
+      destTypeCursor
 
 proc genConvOrCast(c: var LLVMCode; n: var Cursor; result: var LLValue) =
-  let isCast = n.exprKind == CastC
   n.into:
     let destTypeCursor = n
     skip n
     let srcTypeCursor = getType(c.m, n)
     var val = LLValue(); genExprLLVM(c, n, val)
-    coerceValueLLVM(c, val, srcTypeCursor, destTypeCursor, isCast, result)
+    coerceValueLLVM(c, val, srcTypeCursor, destTypeCursor, result)
     while n.hasMore: skip n
 
 proc genAddrLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
@@ -634,6 +833,25 @@ proc emitBaseGEP(c: var LLVMCode; objType: LLType; baseValue: LLValue;
       curBody = navigateToObjectBody(c.m, baseTypeCursor)
   nifBody = curBody
 
+func isAddressableExpr(n: Cursor): bool {.inline.} =
+  ## True iff `genLvalueLLVM` can take `n`'s address directly; false ⇒ it's a
+  ## pure rvalue (aconstr/oconstr/par/call) that must be materialised into a temp.
+  case n.exprKind
+  of NoExpr: result = n.kind == Symbol
+  of DerefC, AtC, PatC, DotC, ErrvC, OvfC, BaseobjC: result = true
+  else: result = false
+
+proc genAggregateBase(c: var LLVMCode; n: var Cursor; result: var LLValue) =
+  if isAddressableExpr(n):
+    genLvalueLLVM(c, n, result)
+  else:
+    # Evaluate an rvalue exactly once and give it an address for the GEP.
+    var val = LLValue()
+    genExprLLVM(c, n, val)
+    result = llReg(c.nextTemp(), c.prim.ptrT)
+    c.emitAlloca(result.regName, val.typ)
+    c.emitStore(val, result)
+
 proc genDotLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   var objType: Cursor
   var obj = LLValue()
@@ -641,10 +859,13 @@ proc genDotLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   var inhDepth = 0
   n.into:
     objType = getNominalType(c.m, n)
-    genLvalueLLVM(c, n, obj)
+    genAggregateBase(c, n, obj)
     fldSym = n.symId
     skip n
-    if n.kind == IntLit:
+    # A `dot` only carries an inheritance depth when it has one. After the
+    # field symbol the bounded scope can be empty, so do not read `kind`
+    # past it: the next tree's literal would be mistaken for a depth.
+    if n.hasMore and n.kind == IntLit:
       inhDepth = int(intVal(n))
       inc n
     while n.hasMore: skip n
@@ -664,13 +885,17 @@ proc genDotLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
       gepType = genTypeLLVMReadOnly(c, curType)
   result = genFieldPtrLLVM(c, curBody, fldSym, gepType, gepTarget).withType(c.prim.ptrT)
 
-proc isAddressableExpr(n: Cursor): bool {.inline.} =
-  ## True iff `genLvalueLLVM` can take `n`'s address directly; false ⇒ it's a
-  ## pure rvalue (aconstr/oconstr/par/call) that must be materialised into a temp.
-  case n.exprKind
-  of NoExpr: result = n.kind == Symbol
-  of DerefC, AtC, PatC, DotC, ErrvC, OvfC, BaseobjC: result = true
-  else: result = false
+proc genIndexLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
+  ## C's integer promotion (`byte` 200 must not become -56).
+  ## Other backends also do it, but integer promotion might be incorrect.
+  let typ = scalarTypeKind(c, getType(c.m, n))
+  genExprLLVM(c, n, result)
+  if typ in {UT, CT, BoolT} and result.typ.kind == llInt and
+      result.typ.intBits < c.bits:
+    let wide = llReg(c.nextTemp(), c.llIntBits(c.bits))
+    c.emit LLInstr(kind: llZext, result: wide, castOp: "zext", castSrc: result,
+                   castDstType: wide.typ)
+    result = wide
 
 proc genAtLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   var arrType: Cursor
@@ -678,18 +903,8 @@ proc genAtLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   var idx = LLValue()
   n.into:
     arrType = getType(c.m, n)
-    if isAddressableExpr(n):
-      genLvalueLLVM(c, n, arr)
-    else:
-      # Rvalue base has no address (only an SSA value) — alloca + store to give
-      # it a home, then address that.
-      var val = LLValue(); genExprLLVM(c, n, val)
-      let typ = genTypeLLVMReadOnly(c, arrType)
-      let tmp = c.nextTemp()
-      c.emitAlloca(tmp, typ)
-      c.emitStore(val, llReg(tmp, c.prim.ptrT))
-      arr = llReg(tmp, c.prim.ptrT)
-    genExprLLVM(c, n, idx)
+    genAggregateBase(c, n, arr)
+    genIndexLLVM(c, n, idx)
     while n.hasMore: skip n
   let arrTypeName = genTypeLLVMReadOnly(c, arrType)
   result = c.emitGEP(arrTypeName, arr,
@@ -702,7 +917,7 @@ proc genPatLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   n.into:
     baseType = getType(c.m, n)
     genExprLLVM(c, n, base)
-    genExprLLVM(c, n, idx)
+    genIndexLLVM(c, n, idx)
     while n.hasMore: skip n
   let elemCursor = pointeeType(c, baseType)
   if cursorIsNil(elemCursor):
@@ -768,7 +983,7 @@ proc genLvalueLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
       skip n
       genLvalueLLVM(c, n, result)
       while n.hasMore: skip n
-  of SufC, ParC, AddrC, HaddrC, NilC, InfC, NeginfC, NanC, FalseC, TrueC,
+  of SufC, ParC, AddrC, HaddrC, NilC, InfC, NeginfC, NanC, FalseC, TrueC, DefinedC,
      AndC, OrC, NotC, NegC, SizeofC, AlignofC, OffsetofC,
      OconstrC, AconstrC,
      AddC, SubC, MulC, DivC, ModC, ShrC, ShlC,
@@ -875,21 +1090,16 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   of TrueC:
     skip n
     result = llIntTextC("1", c.prim.i8)
+  of DefinedC:
+    # a platform test outside an `ite` condition: just its value
+    result = llIntTextC(if platformTestHolds(n, c.m.facts): "1" else: "0", c.prim.i8)
+    skip n
   of NilC:
     skip n
     result = llNull(c.prim.ptrT)
-  of InfC:
+  of InfC, NeginfC, NanC:
+    result = specialFloat(n.exprKind, c.prim.f64)
     skip n
-    result = LLValue(kind: llvFloat, floatText: "0x7FF0000000000000",
-        typ: c.prim.f64)
-  of NeginfC:
-    skip n
-    result = LLValue(kind: llvFloat, floatText: "0xFFF0000000000000",
-        typ: c.prim.f64)
-  of NanC:
-    skip n
-    result = LLValue(kind: llvFloat, floatText: "0x7FF8000000000000",
-        typ: c.prim.f64)
   of AddC: signedBinOp(c, n, "add", result)
   of SubC: signedBinOp(c, n, "sub", result)
   of MulC: signedBinOp(c, n, "mul", result)
@@ -904,8 +1114,12 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
     var typ: LLType
     var val = LLValue()
     n.into:
+      let typCursor = n
       typ = genTypeLLVM(c, n)
+      let srcType = getType(c.m, n)
       genExprLLVM(c, n, val)
+      if not typeEq(val.typ, typ):
+        coerceInPlace(c, val, srcType, typCursor)
       while n.hasMore: skip n
     let t = c.nextTemp()
     let res = llReg(t, typ)
@@ -938,7 +1152,8 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
     var lhs = LLValue()
     var rhs = LLValue()
     n.into:
-      c.emitAlloca(resName, c.prim.i8)
+      let i8 = c.prim.i8
+      c.emitAlloca(resName, i8)
       c.emitStore(llIntTextC("0", c.prim.i8), llReg(resName, c.prim.ptrT))
       genExprLLVM(c, n, lhs)
       let lhsBool = c.nextTemp()
@@ -965,7 +1180,7 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
       c.setLoc(andInfo)
       c.emit LLInstr(kind: llBr, brTarget: endLabel)
       discard c.startBlock(endLabel)
-      result = c.emitLoad(llReg(resName, c.prim.ptrT), c.prim.i8)
+      result = c.emitLoad(llReg(resName, c.prim.ptrT), i8)
       while n.hasMore: skip n
   of OrC:
     let orInfo = n.info
@@ -973,7 +1188,8 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
     var lhs = LLValue()
     var rhs = LLValue()
     n.into:
-      c.emitAlloca(resName, c.prim.i8)
+      let i8 = c.prim.i8
+      c.emitAlloca(resName, i8)
       c.emitStore(llIntTextC("1", c.prim.i8), llReg(resName, c.prim.ptrT))
       genExprLLVM(c, n, lhs)
       let lhsBool = c.nextTemp()
@@ -1000,7 +1216,7 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
       c.setLoc(orInfo)
       c.emit LLInstr(kind: llBr, brTarget: endLabel)
       discard c.startBlock(endLabel)
-      result = c.emitLoad(llReg(resName, c.prim.ptrT), c.prim.i8)
+      result = c.emitLoad(llReg(resName, c.prim.ptrT), i8)
       while n.hasMore: skip n
   of NotC:
     let notInfo = n.info
@@ -1025,37 +1241,7 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
     let retType = genTypeLLVMReadOnly(c, retTypeCursor)
     genCallWithType(c, n, retType, result)
   of InstrC:
-    # A portable row lowers exactly like the GCC builtin it stands for, and
-    # `genGccBuiltinCall` already emits those: the `llvm.cttz`/`ctlz`/`ctpop`/
-    # `bswap` call, the `i1 is_zero_poison` operand, and the i64→i32 truncation.
-    # It is keyed on the builtin NAME, which is what `cBuiltinFor` returns, so
-    # `(instr …)` needs no lowering of its own — resolve the row and reuse it.
-    # A target-pinned row has no portable spelling by construction, so there
-    # `cBuiltinFor` yields "" and this rejects rather than substituting.
-    let start = n
-    let retType = genTypeLLVMReadOnly(c, getType(c.m, start))
-    var args: seq[LLValue] = @[]
-    var builtin = ""
-    n.into:
-      var bits = 0
-      let op = intrinsicOfCallee(c.m, n, bits)   # `n` is at the callee symbol
-      builtin = if op == NoIntrinsicOp: "" else: cBuiltinFor(op, bits)
-      if op.isAtomic:
-        # `cBuiltinFor` DOES name a builtin for these, but `genGccBuiltinCall`
-        # below knows only the bit-counting family and its `else` branch emits
-        # NOTHING — an atomic silently dropped, the one failure mode a
-        # concurrency primitive must not have. Reject until the `atomicrmw` /
-        # `cmpxchg` lowering exists. (The same hole swallowed these when they
-        # were `importc` calls; naming them makes it reportable.)
-        error c.m, "the LLVM backend has no lowering for the atomics yet: ", start
-      elif builtin.len == 0:
-        error c.m, "the LLVM backend has no lowering for this instruction: ", start
-      skip n                                  # the callee symbol
-      while n.hasMore:
-        var a = LLValue()
-        genExprLLVM(c, n, a)
-        args.add a
-    genGccBuiltinCall(c, builtin, args, retType, result)
+    genInstrLLVM(c, n, result)
   of AddrC, HaddrC:
     genAddrLLVM(c, n, result)
   of DerefC:
@@ -1139,6 +1325,10 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
       else: discard
       if typeEq(val.typ, targetTyp):
         result = val
+      elif val.kind == llvInt and not isFloatType(targetTyp):
+        # A suffixed integer literal is a constant of its suffix type.
+        result = foldIntConst(val.intText, 64, value.kind == UIntLit, targetTyp,
+                              suffixStr.startsWith("u"))
       else:
         let t = c.nextTemp()
         let res = llReg(t, targetTyp)
@@ -1186,6 +1376,7 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
           n.into:
             let fldSym = n.symId
             skip n
+            let srcType = getType(c.m, n)
             var fieldVal = LLValue(); genExprLLVM(c, n, fieldVal)
             let inhDepth = if n.hasMore and n.kind == IntLit: (let d = int(
                 intVal(n)); skip n; d) else: 0
@@ -1202,6 +1393,8 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
                 curBody = navigateToObjectBody(c.m, curType)
                 gepType = genTypeLLVMReadOnly(c, curType)
             let fldPtr = genFieldPtrLLVM(c, curBody, fldSym, gepType, gepTarget)
+            let fldType = typeOfField(c.m, curBody, fldSym)
+            coerceInPlace(c, fieldVal, srcType, fldType)
             c.emitStore(fieldVal, fldPtr)
             while n.hasMore: skip n
         else:
@@ -1217,7 +1410,7 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
     n.into:
       arrayTypeCursor = n
       typ = genTypeLLVM(c, n)
-      expectedLen = fixedArrayLen(c, arrayTypeCursor)
+      expectedLen = fixedArrayLen(c.m, arrayTypeCursor)
       var elemBody = navigateToObjectBody(c.m, arrayTypeCursor)
       inc elemBody
       let elemTyp = genTypeLLVMReadOnly(c, elemBody)
@@ -1233,16 +1426,21 @@ proc genExprBodyLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
                        ivElement: elemVal, ivAggType: typ, ivIndex: idx)
         current = res
         inc idx
-      if expectedLen >= 0 and idx != expectedLen:
-        error c.m, "array literal element count does not match its declared length: ", arrayTypeCursor
-      result = current
+      if idx == 0:
+        # `(aconstr T)`: the all-zero array, whatever `T`'s length
+        result = llZeroInit(typ)
+      else:
+        if expectedLen >= 0 and idx != expectedLen:
+          error c.m, "array literal element count does not match its declared length: ", arrayTypeCursor
+        result = current
   of BaseobjC:
     let loadType = genTypeLLVMReadOnly(c, getType(c.m, n))
     var lval = LLValue(); genLvalueLLVM(c, n, lval)
     result = c.emitLoad(lval, loadType)
   of ErrvC, OvfC:
     var lval = LLValue(); genLvalueLLVM(c, n, lval)
-    result = c.emitLoad(lval, c.prim.i8)
+    let i8 = c.prim.i8
+    result = c.emitLoad(lval, i8)
 
 proc genCondLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue) =
   let condInfo = n.info

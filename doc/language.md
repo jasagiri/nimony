@@ -11,6 +11,7 @@ There is one important exception: **Nimony is case sensitive** like most other m
 
 A program consists of one or more modules. A module is a file that contains code. A module can `import` other modules. The `system` module is the only exception: It is always automatically imported. `system` contains all the "builtin" names like `int` or `string`.
 A module's name can be used to disambiguate names. For example if both the `system` and a `foreign` module contain a `delay` proc, `system.delay` can be used to clarify that it is the `system` module's `delay` proc.
+A module's name is its file name without the extension and must not start with a digit: `01_x.nim` can be neither compiled nor imported as a module (it can still be included).
 
 
 ## Order of evaluation
@@ -71,6 +72,52 @@ The following integer types are pre-defined:
 | `uint64` | 64 bits | 0..18,446,744,073,709,551,615 | `'u64` | 64-bit unsigned integer |
 
 **Note:** Unsigned operations all wrap around; they cannot lead to over- or underflow errors.
+
+
+### Signed overflow
+
+Signed arithmetic wraps around like unsigned arithmetic does: when the
+mathematical result of `+`, `-`, `*` or unary `-` on a signed integer type
+`T` does not fit `T`, the result is that value modulo `2^bits` in two's
+complement. `127'i8 + 1'i8` is `-128'i8`. There is no overflow error, and the
+C backend compiles with `-fwrapv` so that the C compiler does not assume
+otherwise.
+
+The contract prover (`staticContracts`) reads a signed operation as the
+mathematical one only where it can prove that it stays inside its type, just
+as it does for unsigned arithmetic. `if a >= 0 and b >= 0: s[a + b]` keeps its
+bounds check: `a + b` may be negative.
+
+Inside a `{.keepOverflowFlag.}` block `overflowFlag()` reports whether the
+last signed `+`, `-` or `*` overflowed:
+
+  ```nim
+  proc checkedAdd(a, b: int): (int, bool) =
+    {.keepOverflowFlag.}:
+      let r = a + b
+      result = (r, overflowFlag())
+  ```
+
+A constant expression that overflows its type, such as
+`const X = 127'i8 + 1'i8`, is a compile-time error.
+
+An integer `div` or `mod`, signed or unsigned (so `/%` and `%%` too), requires
+a divisor that is not zero. The contract prover judges this obligation like an
+array index: a divisor it proves non-zero (a non-zero constant, a `sizeof`, or
+a location the facts on the path bound away from zero, such as `b` inside
+`if b > 0:`) needs no check; a divisor that is zero at compile time, such as
+`1 div 0` or a `const` zero, is a compile-time error, like a literal index
+outside its array; any other divisor is checked at run time, and division by
+zero then writes `division by zero` to stderr and terminates the program, like
+a failed index check. Under
+`{.feature: "staticContracts".}` a divisor the prover cannot show non-zero is
+a compile-time error, and `{.feature: "runtimeContracts".}` leaves every
+divisor to the run-time check. `-d:danger` removes the run-time check, and
+division by zero is then undefined.
+
+The length of a `string`, `seq` or `openArray` is always below `high(int)`: no
+container fits that many elements beside its header. `len` states this in
+its postcondition, so `i + 1` cannot wrap where `i < s.len`.
 
 
 `Automatic type conversion`:idx: is performed in expressions where different
@@ -276,7 +323,7 @@ The `&` operator concatenates strings.
 The `cstring` type meaning `compatible string` is the native representation
 of a string for the compilation backend. For the C backend the `cstring` type
 represents a pointer to a zero-terminated char array
-compatible with the type `char*` in ANSI C. Its primary purpose lies in easy
+compatible with the type `unsigned char*` in ANSI C. Its primary purpose lies in easy
 interfacing with C. The index operation `s[i]` means the i-th *char* of
 `s`; however no bounds checking for `cstring` is performed making the
 index operation unsafe.
@@ -305,6 +352,19 @@ it can be modified:
   var s: cstring = cstring(x)
   s[0] = 'u' # This is ok
   ```
+
+A string literal or a `const` string converts to `cstring` implicitly. The
+conversion happens at compile time, so the `cstring` points to read-only
+memory that lives as long as the program does:
+
+  ```nim
+  const Greeting = "hello"
+  proc puts(s: cstring) {.importc, header: "<stdio.h>".}
+  puts "literal"
+  puts Greeting
+  ```
+
+A `string` held in a `var` or `let` does not convert implicitly.
 
 `cstring` values may also be used in case statements like strings.
 
@@ -391,6 +451,43 @@ to open arrays without any explicit operation:
   testOpenArray([1,2,3])  # array[]
   testOpenArray(@[1,2,3]) # seq[]
   ```
+
+An `openArray` is read-only: `x[i]` is a `lent T` and there is no `[]=`. It does
+not matter whether the variable or the field that holds it is mutable:
+
+  ```nim
+  var view = s.toOpenArray()
+  view[0] = 'X'                # Error: there is no `[]=` for `openArray`
+  ```
+
+So every contiguous container converts to an `openArray`, a `string` included,
+whose buffer is copy-on-write and can be shared with other strings.
+
+
+### MutOpenArray
+
+A `MutOpenArray[T]` is a slice whose elements can be written. `var openArray[T]`
+is another spelling of it:
+
+  ```nim
+  proc fill(dest: var openArray[int]; x: int) =   # dest: MutOpenArray[int]
+    for i in 0 ..< dest.len: dest[i] = x
+
+  var a = [1, 2, 3]
+  fill(a, 0)
+  fill(toMutOpenArray(a, 1, 2), 7)
+  ```
+
+The rewrite is purely syntactic: it applies where `var openArray[...]` is
+written literally. A `var T` where `T` happens to be an `openArray` is not
+affected.
+
+Only a mutable `seq` or `array` converts to a `MutOpenArray`. A `string` does
+not, as a write through the slice would skip the copy its buffer needs. A
+`MutOpenArray` converts to an `openArray`, but not the other way round.
+`toMutOpenArray(x, first, last)` is the mutable counterpart of
+`toOpenArray(x, first, last)`.
+
 
 ## Unchecked arrays
 The `UncheckedArray[T]` type is a special kind of `array` where its bounds
@@ -1034,6 +1131,49 @@ base type and vice versa are allowed.
 A distinct type is an ordinal type if its base type is an ordinal type.
 
 
+## Type positions
+
+Not every type can be used everywhere. The position a type is written in
+decides which types it may be:
+
+| Type | Allowed as |
+|---|---|
+| `var T` | a parameter or a return type |
+| `out T`, `sink T` | a parameter |
+| `lent T` | a return type |
+| `varargs[T]` | a parameter |
+| `typedesc[T]` | a parameter or a return type |
+| `untyped`, `typed` | a parameter or return type of a template or macro |
+| `void` | a return type, a generic argument, or a parameter of a template or macro |
+| a type class (`SomeInteger`, `int or float`, a concept, bare `typedesc`) | a generic constraint, or a parameter or return type of a template or macro |
+
+None of `var`, `out`, `lent` and `sink` can be nested in another type, such as
+`seq[var int]` or `ptr var int`. The one exception is a returned tuple, which
+may hold `var` and `lent` fields, so that an iterator can hand out a location
+together with its index:
+
+  ```nim
+  iterator mpairs[T](a: MutOpenArray[T]): (int, var T)
+  ```
+
+A generic argument is never one of these types either, neither written
+explicitly (`seq[var int]`, `g[var int](x)`) nor inferred (see "Generic
+inference restrictions"). A generic instance whose field would have the type
+`void` is an error, too: `when T isnot void` leaves such a field out.
+
+The element type of a `static` parameter (`N: static[T]`, `x: static[T]`)
+cannot be a `set`, nor a tuple or array that holds one. Its value is part of a
+type's identity and values are compared as written, so `R[{A, B}]` and
+`R[{B, A}]` would be different types:
+
+  ```nim
+  type
+    R[M: static set[E]] = object  # Error: invalid type 'set[E]' for a `static` parameter
+  ```
+
+A routine with a `magic` pragma is implemented by the compiler and is exempt
+from these rules.
+
 
 ## Type relations
 
@@ -1094,6 +1234,7 @@ algorithm returns true:
     of cstring, ptr:
       result = b == pointer
     of string:
+      # only for a string literal or a `const` string:
       result = b == cstring
     of proc:
       result = typeEquals(a, b) or compatibleParametersAndEffects(a, b)
@@ -1132,20 +1273,33 @@ algorithm returns true:
   ```
 
 The convertible relation can be relaxed by a user-defined type
-`converter`:idx:.
+`converter`:idx:. A converter is attached to the type it returns, which
+must be a nominal type such as an object, enum or distinct type:
 
   ```nim
+  type
+    Celsius = object
+      degrees: float
+
+  converter toCelsius(x: float): Celsius = Celsius(degrees: x)
+
+  proc show(c: Celsius) = echo c.degrees
+
+  show(21.5)            # implicit conversion
+  show(toCelsius(3.0))  # one can use the explicit form too
+  ```
+
+A converter to a builtin type such as `int` is rejected ("cannot attach
+converter to type"), unless the module enables
+`{.feature: "lenientConverters".}`:
+
+  ```nim
+  {.feature: "lenientConverters".}
   converter toInt(x: char): int = result = ord(x)
 
-  var
-    x: int
-    chr: char = 'a'
-
-  # implicit conversion magic happens here
-  x = chr
-  echo x # => 97
-  # one can use the explicit form too
-  x = chr.toInt
+  var x: int
+  let c = 'a'
+  x = c
   echo x # => 97
   ```
 
@@ -1232,6 +1386,43 @@ Note that shadowing and ambiguity are decided in that order: a declaration
 that shadows removes candidates before any of this runs, so a `let` in an
 inner scope can never be ambiguous against anything outside it.
 
+### Routines attached to argument types
+
+A call also considers the routines that come with its argument types,
+whether or not they are visible in the calling scope. For every argument
+whose type is a nominal type `T` declared in another module (for a generic
+instance `G[A]`, the module that declares `G`), the exported toplevel
+routines of that module with the call's name and a parameter of type `T`
+are added to the candidates. `T` may appear behind `var`, `sink`, `lent`,
+`out`, `ref` or `ptr`. These candidates take part in overload resolution
+like routines imported from that module. This is similar to C++'s
+argument-dependent lookup.
+
+  ```nim
+  # module counters:
+  type Counter* = object
+    n: int
+  proc initCounter*(): Counter = Counter(n: 0)
+  proc inc*(c: var Counter) = c.n = c.n + 1
+  proc value*(c: Counter): int = c.n
+
+  # caller:
+  from counters import nil
+  var c = counters.initCounter()
+  c.inc()          # counters.inc: attached to `Counter`
+  echo value(c)    # counters.value
+  ```
+
+So a module can be imported with `from m import nil` or `from m import T`,
+and the operations of its types still work. The same rule lets a generic
+reach the operations of the types it is instantiated with: `echo x` finds a
+`write` for `x`'s type in the module that declares the type, even if the
+module that instantiates `echo` does not import it.
+
+Routines that do not mention `T` are not added, nor are routines that are
+not exported. Types declared in `system`, and builtin types such as `int`,
+`string` or `cstring`, have no routines attached this way.
+
 
 ## Overload resolution
 
@@ -1258,7 +1449,8 @@ Let `f` be the formal parameter's type and `a` the type of the argument.
    instance `a` is `int` and `f` is a generic (constrained) parameter
    type (like in `[T]` or `[T: int|char]`).
 4. Subrange or subtype match: `a` is a `range[T]` and `T`
-   matches `f` exactly. Or: `a` is a subtype of `f`.
+   matches `f` exactly. Or: `f` is a constrained generic parameter whose
+   constraint `range[T]` does not satisfy but `T` does. Or: `a` is a subtype of `f`.
 5. Integral conversion match: `a` is convertible to `f` and `f` and `a`
    is some integer or floating-point type.
 6. Conversion match: `a` is convertible to `f`, possibly via a user
@@ -1368,6 +1560,11 @@ No new ranking category is introduced; the existing rules do the work:
 ### Second Trial: Structural type comparisons
 
 The "nesting" of a type's generic parameters is used in order to form a relation between two types. A type `G[A[T]]` is more specific than a type `G[T]` as it has more information about the type `T`. Thus for overload resolution the more specific type is preferred.
+
+A routine is more specific than another one if it is at least as specific in every
+parameter and more specific in at least one. If neither routine is more specific, or
+if the types of a parameter cannot be compared, the call is ambiguous. The order of
+the declarations never matters.
 
 
 ### Some Examples
@@ -1696,7 +1893,7 @@ in `{|  |}` in the following example:
 Example:
 
   ```nim
-  let line = readline(stdin)
+  let line = readLine(stdin)
   case line
   of "delete-everything", "restart-computer":
     echo "permission denied"
@@ -1810,6 +2007,9 @@ exceptions:
 * The statements that belong to the expression that evaluated to true are
   translated by the compiler, the other statements are not checked for
   semantics! However, each condition is checked for semantics.
+
+In a checked generic, a `when` whose condition depends on a generic parameter
+follows different rules; see [Generics](#generics).
 
 The `when` statement enables conditional compilation techniques.
 
@@ -2189,6 +2389,43 @@ Calling a proc can be done in many ways:
 A proc may call itself recursively.
 
 
+### Forward declarations
+
+A routine can be used before the point where it is declared, so mutually
+recursive routines need no extra declaration. Forward declarations, a
+routine declared without a body (`proc p(x: int): int`) and implemented later
+in the same module, are supported **only for backwards compatibility** with
+existing Nim code. New code should not use them.
+
+A forward declaration inside another routine is not supported and is a
+compile-time error.
+
+A forward declaration must eventually be implemented: a forward declaration
+that has no implementation in the same module is a compile-time error.
+This does not apply to routines that have no body by design, such as
+`importc`, `importcpp`, `importjs`, `magic`, `error`, `borrow` or `plugin`
+routines. If an `importc`, `importcpp` or `importjs` routine is written with a
+body, such as a doc comment, the body is ignored, unless the routine is
+`.inline`.
+
+A forward declaration and its implementation are matched by **tokens**, not
+by types: the generic parameters, the parameters (including their names and
+default values) and the return type must be written with the same tokens.
+Pragmas need not be repeated. It is not possible to obfuscate a forward
+declaration by spelling a type through an alias in one place and not in the
+other:
+
+  ```nim
+  type MyInt = int
+
+  proc p(x: MyInt): int
+  proc p(x: int): int = x + 1  # not the implementation of the forward
+                               # declaration above, but a new overload
+
+  # Error: forward declaration of 'p' has no implementation
+  ```
+
+
 ## Operators
 
 Operators are routines with a special operator symbol as identifier:
@@ -2330,20 +2567,19 @@ A proc, converter, or iterator may return a `var` type which means that the
 returned value is an l-value and can be modified by the caller:
 
   ```nim
-  var g = 0
+  proc first(s: var seq[int]): var int =
+    result = s[0]
 
-  proc writeAccessToG(): var int =
-    result = g
-
-  writeAccessToG() = 6
-  assert g == 6
+  var x = @[1, 2]
+  first(x) = 6
+  assert x[0] == 6
   ```
 
 It is a static error if the implicitly introduced pointer could be
 used to access a location beyond its lifetime:
 
   ```nim
-  proc writeAccessToG(): var int =
+  proc first(s: var seq[int]): var int =
     var g = 0
     result = g # Error!
   ```
@@ -2361,9 +2597,7 @@ starts with the prefix `m` per convention.
 
 
 Memory safety for returning by `var T` is ensured by a simple borrowing
-rule: If `result` does not refer to a location pointing to the heap
-(that is in `result = X` the `X` involves a `ptr` or `ref` access)
-then it has to be derived from the routine's first parameter:
+rule: `result` has to be derived from the routine's first parameter:
 
   ```nim
   proc forward[T](x: var T): var T =
@@ -2381,6 +2615,80 @@ then it has to be derived from the routine's first parameter:
 In other words, the lifetime of what `result` points to is attached to the
 lifetime of the first parameter and that is enough knowledge to verify
 memory safety at the call site.
+
+A `ptr` or `ref` dereference keeps the compiler from enforcing this rule: when
+in `result = X` the `X` involves a `ptr` or `ref` access, the compiler cannot
+tell where the location lives and accepts it. Returning a location that is not
+derived from the first parameter this way is not officially supported, the
+caller still assumes that its lifetime is that of the first argument.
+
+A `var T` or `lent T` return type of a proc or converter implicitly makes
+the first parameter pass-by-reference, so the location the routine returns
+is the caller's storage even when that parameter is not a `var` parameter:
+
+  ```nim
+  proc first(s: seq[int]): var int = s[0] # ok, `s` is the caller's seq
+
+  var x = @[1, 2]
+  first(x) = 5
+  assert x[0] == 5
+  ```
+
+A `var T` result cannot be derived from a first parameter that is a plain
+value: a type that holds no `ptr`, `ref`, `seq`, `string` or view, such as
+`int`, a `float`, an `enum`, a `set`, or an array, tuple, `distinct` or
+parentless object made only of such types. There is nothing to borrow from,
+and the caller could not tell a location in its argument from one on the
+heap, so such a signature is a static error, whatever the body returns:
+
+  ```nim
+  proc item(i: int): var int = ...           # Error: 'int' is a plain value
+  proc first(a: array[1, int]): var int = ... # Error
+  ```
+
+The [`establishesBorrow` pragma](#establishesborrow-pragma) lifts this
+restriction: it states that the result does lie in the argument:
+
+  ```nim
+  proc first(a: array[1, int]): var int {.establishesBorrow.} = a[0] # ok
+
+  var x = [1]
+  first(x) = 5
+  assert x[0] == 5
+  ```
+
+A first parameter of a view type is the exception: it stays the classical
+pass-by-object-size that is used for all value parameters (by value or by
+reference depending on the object's size). The existing view-result
+exemptions for `sink`, `ptr`, `ref` and `varargs` first parameters are kept.
+
+
+### View types
+
+A *view type* is a type marked with the `view` pragma, such as `openArray`, or
+an alias of one. A `var` of a view type is the view itself, not a pointer to
+it: the locations it refers to can be written through it, but the view itself
+cannot be replaced or resized.
+
+An `object` or `distinct` type that holds a view by value (through its fields,
+base object, tuple and array elements or its distinct base, but not behind a
+`ptr`, `ref` or `seq`) borrows like a view does, and so does a tuple or an
+array that holds one, but it needs no pragma and is no view type: a `var` of
+it is an ordinary pointer, so its other fields can be written:
+
+  ```nim
+  type
+    Reader = object
+      data: openArray[byte]
+      pos: int
+
+  proc next(r: var Reader): byte =
+    result = r.data[r.pos]
+    inc r.pos # visible to the caller
+  ```
+
+This holds for an instance of a generic type, too: `Box[openArray[int]]`
+borrows like a view.
 
 
 ### Future directions
@@ -2452,6 +2760,21 @@ Disjoint fields of the same object are fine:
   swap(o.x, o.y)   # OK: disjoint fields
   ```
 
+An argument that is a location inside a container, such as `s[0]`, or a view of
+one stays borrowed until the call it is passed to has read it. The evaluation of
+a later argument cannot mutate that container either:
+
+  ```nim
+  proc clear(s: var seq[string]): int =
+    s.shrink 0
+    result = 0
+
+  show(s[0], clear(s))  # Error: 's' is borrowed and cannot be mutated
+
+  let first = s[0]
+  show(first, clear(s)) # OK: `first` is a copy
+  ```
+
 ### Mutation of borrowed paths
 
 When iterating over a collection, the compiler borrows from the underlying path.
@@ -2484,11 +2807,37 @@ Other fields at the same level (siblings) remain accessible:
     # c.elements.add(x)    # Error: 'c.elements' is borrowed
   ```
 
+### Borrows carried by views
+
+A view keeps borrowing what it was made from for as long as it lives, and so
+does every value that holds one: an object, tuple or array that stores it, or a
+conversion of it. A call whose result is a view or holds one borrows its
+**first argument**, the rule `var T` results follow:
+
+  ```nim
+  type
+    Reader = object
+      data: openArray[int]
+      pos: int
+
+  func reader(data: openArray[int]): Reader = Reader(data: data, pos: 0)
+
+  var s = @[1, 2, 3]
+  let r = reader(s)            # borrows 's'
+  let t = (1, toOpenArray(s))  # borrows 's' too
+  s.add 4                      # Error: 's' is borrowed and cannot be mutated
+  echo r.data[0], t[1][0]
+  ```
+
+A first argument that is a `ptr`, `ref`, `pointer` or `cstring` is not
+borrowed: the view refers to what it points to, which the pointer variable
+does not own.
+
 ### `establishesBorrow` pragma
 
 A routine marked `establishesBorrow`:idx: declares that its result keeps aliasing
-its **first parameter** after the call returns. The borrow then lasts as long as
-whatever the result was bound to:
+its **first parameter** after the call returns, whatever the types involved.
+The borrow then lasts as long as whatever the result was bound to:
 
   ```nim
   var s = @[1, 2, 3]
@@ -2497,19 +2846,26 @@ whatever the result was bound to:
   echo view[0]
   ```
 
-The annotation is required because the borrow checker cannot see the aliasing
-otherwise. A view constructor stores a raw pointer into its result, and a raw
-pointer is exactly where a path it can follow ends. The declaration is what
-carries the information across the call boundary:
+For a routine that returns a view this is what the rule above gives anyway.
+The annotation matters where that rule does not apply. A view constructor
+stores a raw pointer into its result, and a raw pointer is exactly where a path
+the borrow checker can follow ends. The declaration is what carries the
+information across the call boundary:
 
   ```nim
   converter toOpenArray*[T](s: seq[T]): openArray[T] {.inline, establishesBorrow.} =
     openArray[T](a: rawData(s), len: s.len)
   ```
 
-Because the pragma names an aliasing relationship rather than a property of the
-type, overloads that build a view out of something with no owner do not carry it
-— borrowing from a raw pointer would be meaningless:
+It is also what allows a `var T` result for a first parameter that is a plain
+value, such as an array of `int` (see [Var return type](#var-return-type)). The
+body is still checked: the result has to be derived from the first parameter.
+The compiler does not check that an argument converted to the parameter's type,
+such as a `range[0..5]` passed as an `int`, keeps to its own range when it is
+written through the result.
+
+Overloads that build a view out of something with no owner do not carry it —
+borrowing from a raw pointer would be meaningless:
 
   ```nim
   func toOpenArray*[T](x: ptr UncheckedArray[T]; first, last: int): openArray[T] =
@@ -2538,12 +2894,21 @@ parameter — is rejected when the source is a local:
     g = toOpenArray(a)   # Error: borrow of 'a' escapes the proc
   ```
 
-Borrowing from a parameter or from a global is fine, because those outlive the
-call:
+A view the routine *returns* follows the rule `var T` results follow: it may
+borrow from the routine's **first parameter**, and from nothing else. The first
+parameter of a routine that returns a view is passed by reference (unless it
+is a view itself, see "Var return type"), so the view points into the caller's
+storage; any other parameter may be the callee's own
+copy (a short `string` keeps its characters inline), and a view of it would
+dangle:
 
   ```nim
   proc slice(s: seq[int]): openArray[int] =
     result = toOpenArray(s)   # OK: the caller owns 's'
+
+  proc head(i: int; s: string): openArray[char] =
+    result = s.toOpenArray(0, 1)  # Error: a returned view can only borrow
+                                  # from the first parameter
   ```
 
 The same holds for scopes within a proc. Assigning a view rebinds what it
@@ -2911,8 +3276,8 @@ that declared it, so its lifetime is the lifetime of the closure. The
 environment is a traced `ref` and is destroyed by the ordinary memory
 management once the last closure referring to it is gone.
 
-A proc that is not a closure converts implicitly to a `.closure.` proc type; it
-is then paired with an empty environment:
+A routine that is not a closure converts implicitly to a `.closure.` proc type;
+it is then paired with an empty environment:
 
 ```nim
 proc double(x: int): int = x * 2
@@ -2920,6 +3285,16 @@ proc double(x: int): int = x * 2
 proc apply(f: proc(x: int): int {.closure.}; v: int): int = f(v)
 
 echo apply(double, 21) # 42
+```
+
+Only a routine (a proc literal included) converts implicitly. A proc *value* of
+a non-closure type, such as a variable, a parameter or a field, does not; wrap
+it in a proc literal that calls it:
+
+```nim
+let p: proc(x: int): int = double
+echo apply(p, 21)                              # Error
+echo apply(proc (x: int): int = p(x), 21)      # 42
 ```
 
 ### The autoclosures feature
@@ -2997,7 +3372,7 @@ A `func` is a `proc` that is treated as `noSideEffect` by default. Likewise, `it
 
 A routine is **side-effect free** when it does not access global or thread-local variables, does not call any routine that has side effects and does not mutate memory through a `ref` or `ptr`.
 
-The last rule covers every way a location can be mutated: an assignment to it and passing it to a `var` or `out` parameter. A location is "behind a `ref`/`ptr`" when its access path contains a dereference — `p[]`, `r.field` for a `ref`/`ptr` typed `r`, or `p[i]` for a `ptr UncheckedArray`. The mutation is nonetheless allowed when the head of the access path is already of a `var` type: a `var`/`out` parameter or a call that returns `var T`. The caller handed that state over for mutation explicitly.
+The last rule covers every way a location can be mutated: an assignment to it and passing it to a `var` or `out` parameter. A location is "behind a `ref`/`ptr`" when its access path contains a dereference — `p[]`, `r.field` for a `ref`/`ptr` typed `r`, or `p[i]` for a `ptr UncheckedArray`. A `var`/`out` parameter at the head of the access path does not change that: a `func` may write the own storage of its `var` parameter — the variable the caller named — but not what that variable points to. For the same reason a `func` cannot return a location behind a `ref`/`ptr` as its `var T` result. So a call to a `func` writes exactly the variables it is handed as `var`, which is what lets the compiler reason about `s.add x` or `inc i` precisely (see [Aliasing](#aliasing)). `var T` means "this variable may be assigned", not "everything reachable from it is mutable": a `var ref T` parameter lets a `func` make the variable refer to another object, and neither it nor a `ref T` parameter lets a `func` change the object.
 
 ```nim
 type
@@ -3013,18 +3388,21 @@ func badLocal(h: Holder) =
   var copy = h
   copy.r.x = 5     # Error: `copy` is a local, its `r` still aliases `h.r`
 
-func fine(h: var Holder) =
-  inc h.r.x        # the head `h` is `var Holder`
+func alsoBad(h: var Holder) =
+  inc h.r.x        # Error: `h` is `var`, but `h.r.x` is behind the `ref`
+
+func fine(h: var Holder; n: Node) =
+  h.r = n          # the own storage of the `var` parameter
 ```
 
 `result` is not of a `var` type either, so a `func` that returns a fresh `ref` builds it with an object constructor — `Node(x: 5)` — rather than filling in its fields afterwards.
 
-Low-level code that writes through a pointer that is not rooted at a `var` parameter — a freshly allocated block, say — states that the mutation is invisible to the outside world with `{.cast(noSideEffect).}`:
+Low-level code that writes through a pointer — the block a container owns, say — states that the mutation is invisible to the outside world, or part of the value of its `var` parameter, with `{.cast(noSideEffect).}`:
 
 ```nim
 func add*[T](s: var seq[T]; elem: sink T) =
   ...
-  let impl = s.p     # a plain `ptr`, no longer rooted at the `var` parameter
+  let impl = s.p     # the block `s` owns
   {.cast(noSideEffect).}:
     impl.data[impl.len] = elem
 ```
@@ -3106,6 +3484,39 @@ Two module pragmas move the default:
 * `{.feature: "runtimeContracts".}` — no call site in this module is judged at
   all, and the run-time guard is the only check. It wins if both are given.
 
+A third one is for modules proven by an external verifier, which reads the
+module's Shoggoth IR (`.s.nif`) and proves every contract itself; `std/leanspec`
+provides specification functions for it:
+
+* `{.feature: "externalProofs".}` — an `ensures`, `{.invariant.}` or
+  `{.assert.}` that the compiler leaves undecided is no error, but an
+  obligation for the verifier. A violated one is still an error.
+
+A postcondition, stated with `ensures`, is judged in the routine itself, at
+every exit, and a caller takes it without looking. No run-time check backs it,
+so an `ensures` the compiler cannot prove is an error in every mode, like an
+undecided `{.assert.}`:
+
+```nim
+proc clampLow(x: int): int {.ensures: result >= 0.} =
+  if x < 0: return 0
+  return x                  # proven: the guard bounds `x`
+
+proc pass(x: int): int {.ensures: result >= 0.} =
+  result = x                # Error: cannot prove postcondition: 0 <= result
+```
+
+A field of an object held by value is a location like any other: a
+constructor `T(f: v)` states what `f` holds, and a copy `x = y` states that
+`x.f` is `y.f`. An `ensures` about `result.f` is proven that way:
+
+```nim
+proc pick(i: int; miss: bool): Hit {.requires: i >= 0 and i < 3,
+    ensures: result.thing >= -1 and result.thing < 3.} =
+  if miss: return Hit(thing: -1)
+  result = Hit(thing: i)    # proven from the `requires`
+```
+
 ### Assertions and assumptions
 
 Inside a body, two statements take part in the same reasoning:
@@ -3126,6 +3537,8 @@ proc get(s: seq[int]; i: int): int =
   if i >= 0 and i < s.len:
     {.assert: i + 1 <= s.len.}   # proven from the guard
     result = s[i]
+  else:
+    result = -1
 
 proc first(s: seq[int]): int =
   {.assume: s.len > 0.}          # the caller's word; nothing checks it
@@ -3138,6 +3551,103 @@ run-time check for debugging, compiled out by `-d:noAssertions` and
 other, but an obligation that only it discharges stops being provable once it
 is switched off — the build then fails rather than losing a check. State such a
 claim with `{.assert.}`.
+
+### Loop invariants
+
+A location the body of a loop writes is not known to keep any bound at the
+head of the loop, except for a counter the body only moves one way. So an
+`{.assert.}` at the top of the body cannot be proven from what the loop
+does: it asks about what the head has already forgotten.
+
+`{.invariant: cond.}` states that `cond` holds at the head of **every**
+iteration. It is proven by induction:
+
+* on entry to the loop, from what is known before it;
+* at the end of every iteration, the end of the body and every `continue`,
+  from what the body did.
+
+Then `cond` is known at the head: at the start of the body, and after the
+loop, which is left from the head. Like an assertion, an invariant is a
+compile-time claim only, and one that is not proven is an error, whatever the
+module's contract features say.
+
+```nim
+proc nearest(n: int): Hit {.ensures: result.thing >= -1 and result.thing < 3.} =
+  var best = Hit(thing: -1)
+  for i in 0 ..< n:
+    {.invariant: best.thing >= -1 and best.thing < 3.}
+    let h = probe(i)          # ensures: -1 <= result.thing < 3
+    if h.thing != -1: best = h
+  result = best               # proven: the invariant holds after the loop
+```
+
+An invariant is written as the first statement of a `while` or `for` body,
+comments aside, and nowhere else: anywhere else it would read as a claim about
+that point, which is what `{.assert.}` is for. Several may follow each other.
+It is a claim about the head, before the iteration starts, so it cannot depend
+on the variable of a `for` loop: that variable is bound by the iteration, and
+what it holds is stated by the iterator's own `ensures`. A nested loop has its
+own invariants, and the `continue` of the nested loop judges only those.
+
+### Aliasing
+
+The prover reasons about values. A variable stands for a value only while
+nothing can change it except a write that names it:
+
+- An **owned** variable is a local, `result`, or a parameter that is not
+  `var`, `out` or `lent`, whose address is not taken and that no nested
+  routine names. What is known about it holds until a write that names it.
+  Passing it as `var` is such a write; afterwards what the callee's `ensures`
+  states about it holds.
+- Every other variable is **shared**: a `var`, `out` or `lent` parameter, a
+  global, a variable whose address is taken, a local that a nested routine
+  names. What is known about it holds until the next *barrier* that does not
+  name it.
+
+A parameter that is not `var`, `out` or `lent` is read-only: the prover
+assumes it does not change while the routine runs, whether the compiler
+passes it by copy or by reference.
+
+A **barrier** is anything that can write a location without naming it:
+
+- a call to a `proc`, a method or a routine value;
+- a store whose target is not an owned variable: through a `ptr`, a `ref` or
+  a view, to a global, or to a `var` parameter.
+
+A `func` writes nothing but the variables it is handed as `var` (see
+[Func](#func)), so a call to one is a write to those variables and nothing
+else: `inc i` and `s.add x` for an owned `i` and `s` are no barriers at all,
+and neither are `len` and `[]`. Only when the variable handed over is itself
+shared is the call a barrier, as any other write to it is. A barrier spares
+the variable it names: `s[i] = x` and `s.add x` are writes to `s`, which the
+prover accounts for.
+
+A fact is only ever about a variable, its fields, and pure accessors of them
+such as `len`; never about what lies behind a pointer or a `ref`, and never
+about an element.
+
+```nim
+var gLen = 0
+proc f(s: seq[int]) =
+  if gLen < s.len:
+    log("x")          # a barrier: `gLen` is shared
+    echo s[gLen]      # checked at run time
+  let n = gLen        # an owned copy keeps the fact
+  if n < s.len:
+    log("x")
+    echo s[n]         # proven
+```
+
+To keep a fact about a shared variable across a barrier, copy the value into
+a local.
+
+A `var` or `out` parameter is borrowed for the call and no longer. Its
+location may leave the routine as the routine's `var T` result (see
+[Var return type](#var-return-type)): the caller then knows that a write
+through the result is a write to the first argument. The prover does not
+follow pointers: `addr` is unsafe, and a routine that keeps the address of its
+`var` parameter past the call is as unsafe as one that keeps the address of a
+local.
 
 ## Lifetime-tracking hooks
 
@@ -3287,14 +3797,65 @@ Usually some nullable pointer field inside the object is set to `nil`:
     x.field = nil  # field is of a `nil ptr` type
   ```
 
+A type that has a custom `=destroy` must also have a custom `=wasMoved`. The
+compiler cannot know which fields `=destroy` checks, so it reports an error
+when the `=wasMoved` is missing.
+
+After `=wasMoved(x)`:
+
+- `=destroy(x)` must do nothing.
+- Every other hook must still work with `x`: `=copy`, `=sink` and `=dup`,
+  with `x` as the source or the destination, `=wasMoved` itself, and `=trace`.
+
+This is the complete contract that `=wasMoved` has with the language.
+The moved-from state does **not** have to be `default(T)`. The `=wasMoved`
+that the compiler generates when no custom hook is provided only resets what
+the type's other generated hooks look at: it sets `ref` fields to `nil` and
+calls the `=wasMoved` of fields that have one. Fields of types without hooks,
+like `int`, `float` or `nil ptr T`, are left as they are, and for a type made
+only of such fields `=wasMoved` does nothing at all. A custom hook can
+likewise do less than a reset. A typical example is a fixed-capacity
+sequence, where a "watermark" protects the remaining slots so that they do
+not have to be cleared:
+
+  ```nim
+  type
+    FixedSeq[N: static int; T] = object
+      len: int
+      data: array[N, T]
+
+  proc `=wasMoved`[N: static int; T](x: var FixedSeq[N, T]) =
+    x.len = 0 # data[0 ..< len] is all that `=destroy` and `=copy` look at
+  ```
+
+Requiring `default(T)` would also be impossible for types that have no default
+value, like `ref X` (a `ref` that is not `nil ref`).
+
+Which operations *other than the hooks* are valid on a moved-from object is
+part of the type's API, not of the language. 
+A moved-from object is not undefined behavior: its state is whatever
+the type's `=wasMoved` produced. To reuse it, generic code can always assign a
+new value (`x = initTable()`), because assignments are implemented by the
+hooks. Code that needs a known value without assigning one uses `system.move`,
+which resets its source to `default(T)` (see [move versus `=wasMoved`]).
+Type authors should still give the moved-from object a reasonable state.
+For a deque, `=wasMoved` should set `len = 0` and `cap = 0`, not only
+`data = nil`, so that the moved-from object behaves like an empty deque.
+
+A cheaper `=wasMoved` pushes some complexity into the type itself. Because
+`FixedSeq`'s `=wasMoved` does not reset `data[len ..< N]`, the elements in
+that range are in an unspecified state: `FixedSeq`'s `add` must not call
+`=sink` or `=copy` for a slot beyond `len`. It has to store into the slot
+without running hooks, see [nodestroy pragma]. This is the type author's
+choice, so it is the type's implementation that has to deal with it.
+
 
 ### `=sink` hook
 
 A `=sink` hook moves an object around, the resources are stolen from the source
 and passed to the destination. It is ensured that the source's destructor does
-not free the resources afterward by setting the object to its default value
-(the value the object's state started in). Setting an object `x` back to its
-default value is written as `wasMoved(x)`. When not provided the compiler
+not free the resources afterward by calling `=wasMoved` on the source; see
+[`=wasMoved` hook] for the state this leaves the source in. When not provided the compiler
 is using a combination of `=destroy` and `copyMem` instead. This is efficient
 hence users rarely need to implement their own `=sink` operator, it is enough to
 provide `=destroy` and `=copy`, the compiler will take care of the rest.
@@ -3311,7 +3872,7 @@ The general pattern in `=sink` looks like:
 
   proc `=sink`(dest: var T; source: T) =
     `=destroy`(dest)
-    wasMoved(dest)
+    `=wasMoved`(dest)
     dest.field = source.field
   ```
 
@@ -3338,9 +3899,14 @@ The general pattern in `=copy` looks like:
     # protect against self-assignments:
     if dest.field != source.field:
       `=destroy`(dest)
-      wasMoved(dest)
+      `=wasMoved`(dest)
       dest.field = duplicateResource(source.field)
   ```
+
+The check is needed even though the compiler removes simple self-assignments
+like `x = x` (see [Self assignments]): it cannot see all aliasing, for example
+`a[i] = a[j]` with `i == j` at runtime, or `var` parameters that refer to the
+same location.
 
 The `=copy` proc can be marked with the `{.error.}` pragma. Then any assignment
 that otherwise would lead to a copy is prevented at compile-time. This looks like:
@@ -3355,7 +3921,7 @@ by the compiler. Notice that there is no `=` before the `{.error.}` pragma.
 
 ### `=dup` hook
 
-A `=dup` hook duplicates an object. `=dup(x)` can be regarded as an optimization replacing a `wasMoved(dest); =copy(dest, x)` operation.
+A `=dup` hook duplicates an object. `=dup(x)` can be regarded as an optimization replacing a `=wasMoved(dest); =copy(dest, x)` operation.
 
 The prototype of this hook for a type `T` needs to be:
 
@@ -3405,9 +3971,10 @@ used afterward. This property is computed by a static control flow analysis
 but can also be enforced by using `system.move` explicitly.
 
 One can query if the analysis is able to perform a move with `system.ensureMove`.
-`move` enforces a move operation and calls `=wasMoved` whereas `ensureMove` is
-an annotation that implies no runtime operation. An `ensureMove` annotation leads to a static error
-if the compiler cannot prove that a move would be safe.
+`move` enforces a move operation and resets its source to `default(T)`, whereas
+`ensureMove` is an annotation that implies no runtime operation. An
+`ensureMove` annotation leads to a static error if the compiler cannot prove
+that a move would be safe.
 
 For example:
 
@@ -3421,6 +3988,41 @@ For example:
     # valid:
     let alsoValid = ensureMove sinkParam
   ```
+
+
+#### move versus `=wasMoved`
+
+There are three ways to leave a location after its value was taken out:
+
+1. A move that the compiler inserts for `lastReadOf(x)` runs `=wasMoved(x)`.
+   `x` is never read again, so the cheapest state that `=destroy` accepts is
+   enough.
+2. `=wasMoved(x)`, called explicitly, gives the same moved-from state. Only the
+   hooks are guaranteed to work with it, see [`=wasMoved` hook]. This is
+   the tool for code that overwrites or destroys `x` next anyway, such as a
+   container that moves an element out of a slot it then forgets.
+3. `system.move(x)` returns the value and resets `x` to `default(T)`. `x` stays
+   usable like a freshly declared variable:
+
+   ```nim
+   var a = @[1, 2, 3]
+   let b = move(a)
+   assert a.len == 0 # `a` is `default(seq[int])`, i.e. `@[]`
+   var i = 5
+   let j = move(i)
+   assert i == 0     # `=wasMoved` would have left `i` at 5
+   ```
+
+Because it needs a default value, `move` is declared as
+`func move*[T: HasDefault](x: var T): T`. A generic routine that calls `move`
+on a value of type `T` must constrain `T` to `HasDefault` as well. Types
+without a default, like `ref X` or an object with a `ref X` field, cannot be
+moved out with `move`.
+
+`=wasMoved` is a no-op for every type that has no hooks, `int`, `float`,
+`char`, enums and `nil ptr T` among them, as well as for objects, tuples and
+arrays made only of such types. `move` still resets those: it is a
+statement about the value of `x`, not about its resources.
 
 
 #### Swap
@@ -3486,6 +4088,12 @@ optimizations (and the current implementation does not).
 
 **Note**: Resources are destroyed at the scope exit.
 
+The rules are not independent: when more than one rule matches, the first one
+listed wins. In particular (self-assignment-removal) must take precedence
+over (move-optimization). An assignment overwrites its destination, so in
+`x = x` the right-hand side *is* `lastReadOf x`, and `=sink(x, x)` would
+destroy its own source.
+
 
     var x: T; stmts
     ---------------             (destroy-var)
@@ -3507,15 +4115,15 @@ optimizations (and the current implementation does not).
     `=sink`(x, f(...))
 
 
-    x = lastReadOf z
+    v = v
+    ------------------          (self-assignment-removal)
+    discard "nop"
+
+
+    x = lastReadOf z            # x and z are different locations
     ------------------          (move-optimization)
     `=sink`(x, z)
     `=wasMoved`(z)
-
-
-    v = v
-    ------------------   (self-assignment-removal)
-    discard "nop"
 
 
     x = y
@@ -3540,6 +4148,19 @@ optimizations (and the current implementation does not).
     `=wasMoved`(y)
 
 
+    f_sink(lastReadOf y)        # as part of a larger expression
+    -----------------------     (move-to-sink-arg)
+    f_sink((let blitTmp = y;
+    `=wasMoved`(y);
+    blitTmp))
+
+(move-to-sink) is only valid when the call is a statement of its own. If the
+call is part of a larger expression, `=wasMoved(y)` must run *before* the
+call. Otherwise, in `x = select(cond, x, y)`, the `=sink(x, ...)` that follows
+the call would destroy the very resource `select` returned. The general form is
+(move-to-sink-arg); see [Self assignments] for a worked example.
+
+
 #### Object and array construction
 
 Object and array construction is treated as a function call where the
@@ -3549,9 +4170,11 @@ function has `sink` parameters.
 #### Destructor elision
 
 `=wasMoved(x)` followed by a `=destroy(x)` operation cancel each other
-out. An implementation is encouraged to exploit this in order to improve
-efficiency and code sizes. The current implementation does perform this
-optimization.
+out, provided that `x` is not used afterward, which is the case at the end of
+`x`'s scope. An implementation is encouraged to exploit this in order to
+improve efficiency and code sizes. The current implementation does perform
+this optimization.
+
 
 
 #### Self assignments
@@ -3706,6 +4329,29 @@ used to specialize the object traversal in order to avoid deep recursions:
 As can be seen from the example, this solution is hardly sufficient and
 should eventually be replaced by a better solution.
 
+`.nodestroy` means "inject no hooks": inside such a routine, no `=destroy`,
+`=copy`, `=sink` or `=wasMoved` calls are injected, and assignments are
+bitwise copies. It is not a calling convention: call sites of a `.nodestroy`
+routine are processed as usual, so passing an argument to a `sink` parameter
+still moves it (including the `=wasMoved` of the source) or copies it.
+
+This makes `.nodestroy` the tool for moving values in and out of container
+slots without overhead:
+
+  ```nim
+  proc add[T](d: var Deque[T]; v: sink T) {.nodestroy.} =
+    d.data[d.tail] = v   # bitwise copy: no `=destroy` of the old slot contents
+    inc d.tail
+
+  proc popLast[T](d: var Deque[T]): T {.nodestroy.} =
+    dec d.tail
+    result = d.data[d.tail] # bitwise copy: the slot is now dead, no `=wasMoved`
+  ```
+
+Unlike `move`, this needs no `HasDefault` constraint, and it takes about as
+much care as calling `=wasMoved` by hand. `system.move` itself is written this
+way: `result = x; x = default(T)` in a `.nodestroy` routine.
+
 
 #### Copy on write
 
@@ -3831,6 +4477,9 @@ In the example the constructors `newLit` and `newPlus` are procs
 because they should use static binding, but `eval` is a method because it
 requires dynamic binding.
 
+An override of a `.noSideEffect` method must be `.noSideEffect` itself: a call
+is checked against the method it resolves to statically.
+
 
 ### Inhibit dynamic method resolution via procCall
 
@@ -3922,6 +4571,8 @@ implicit converter chaining is not supported: If there is a converter from
 type A to type B and from type B to type C, the implicit conversion from A to C
 is not provided.
 
+Converters do not apply to the arguments of a `varargs` parameter.
+
 
 ## Error handling
 
@@ -3949,7 +4600,10 @@ except ErrorCode as e:
 ### Raises types
 
 `{.raises.}` means `{.raises: ErrorCode.}`. The only other type a routine may
-raise is a `ref` object type, usually one inheriting from `Exception`:
+raise is a `ref` object type with runtime type information, usually one
+inheriting from `Exception`. An object type without an ancestor is final and
+has no such information, and neither has a `pure` root, so `.raises`, `except`
+and `raise` reject a `ref` to one:
 
 ```nim
 type ParseError = ref object of Exception
@@ -4104,6 +4758,11 @@ type definitions. A type definition binds a type to a name. Type definitions
 can be recursive or even mutually recursive. Nominal types like `objects`
 or `enums` can only be defined in a `type` section.
 
+A type must not contain itself by value, through object fields, base objects,
+tuple or array elements or a `distinct` base type: `type O = object x: O`
+and `type D = distinct D` are invalid. The recursion has to pass through an
+indirection such as `ref`, `ptr` or `seq`.
+
 
 
 ## Concepts
@@ -4128,13 +4787,14 @@ A type `A` satisfies a concept when every requirement, read as a call, resolves 
 
 Some consequences of this rule:
 
-- `int8` satisfies `Stringable` even though `$` is only declared for `int64`: the call `$(x)` widens the argument.
+- An argument may widen to meet a requirement: if only `proc f(x: int64)` is visible, `int8` still satisfies a concept that requires `f(x: Self)`.
 - A `var Self` parameter is only met by a candidate that takes a `var` parameter, and a plain `Self` parameter cannot be passed to a `var` parameter.
 - A `func` requirement is met by a `func`, by a `proc` marked `noSideEffect`, or by a `template`; a `proc` requirement is met by any of these plus a `proc`.
 - An `iterator` requirement is only met by an iterator.
 - If several candidates match the call, the requirement is satisfied; whether the call is ambiguous is decided at instantiation. (This leniency applies only while **checking** that a type satisfies a concept. A call inside an instantiated generic body uses ordinary overload resolution, including the `ConceptScope` preference described under [Module-of-origin](#module-of-origin).)
 - A candidate whose own constraint is the concept being checked, such as `proc <=[T: Orderable](x, y: T)` while checking `Orderable`, does not count: a type satisfies a concept only through a derivation that does not assume the conclusion.
 - Candidates are looked up by name where a call would find them: in the module that declares the concept, in the module that declares the checked type (operations are attached to their type by living in its module), and in every module visible where the check happens.
+- Inside a checked generic, the checked type may name the generic's own type parameters, as `Box[T]` does in `proc f[T](x: Box[T])`. Each of them stands for one fixed, unknown type: the check never infers it, and a container concept's parameter may be inferred to be it.
 
 A concept that inherits with `concept of` adds its parents' requirements to its own; all of them are checked the same way. "The module that declares the concept" is then the module declaring the concept the requirement is written in, not the one being checked: an inherited requirement resolves where its own concept lives, exactly as it would for a direct check of that parent.
 
@@ -4249,6 +4909,19 @@ echo find(myCollection, 3) # 2
 ```
 
 These form of generics are called "checked generics" because the typing rules are checked at the point of definition and also at the point of instantiation.
+
+In a checked generic, a `when` whose condition depends on a generic parameter cannot be decided at the point of definition. It is checked like an `if` with a constant condition. Every branch is checked, against the constraints of the generic parameters, and every branch is its own scope. So a name declared in such a branch is not visible after the `when`:
+
+```nim
+proc f[T](x: T) =
+  when T is int:
+    var y = 1
+  else:
+    var y = "a"
+  echo y # Error: undeclared identifier: y
+```
+
+Declare the name before the `when`, or use an untyped generic, where `when` keeps the rules of the [When statement](#when-statement).
 
 
 ### Untyped generics
@@ -4777,6 +5450,8 @@ of the individual feature, not in the pragma syntax. This means a feature changi
 never requires renaming the pragma in source code.
 
 Features are scoped to the module they appear in and do not propagate to importers.
+A `.feature` pragma must therefore be written at module top level, not inside a
+routine body.
 
 The following features are available:
 
@@ -4787,7 +5462,6 @@ The following features are available:
 | `"canraise"` | Allows procs without a `raises` annotation to raise exceptions. |
 | `"lenientconverters"` | Allows the definition of converters for basic types such as `int`. For compatibility with Nim 2. |
 | `"untyped"` | Treats templates and generic procs as `.untyped` by default. For compatibility with Nim 2. |
-| `"earlymagics"` | Resolves magic procs before overload resolution. For compatibility with Nim 2. |
 | `"ignoreStyle"` | Be compatible with Nim 2's style insensitivity rules. |
 | `"varToverloads"` | Allow for overloading via `var T`. For compatibility with Nim 2. |
 | `"lenientFloats"` | Allows implicit narrowing of float *values* (named constants and arbitrary expressions, not just literals) to a smaller float type. Off by default because the narrowing can lose precision. For compatibility with Nim 2. |
@@ -4803,6 +5477,13 @@ The following features are available:
 
 ### noreturn pragma
 The `noreturn` pragma is used to mark a proc that never returns.
+
+The claim is checked: it is a compile-time error if the proc's body can reach
+its end or a `return` statement. Every path has to end in a `raise`, an
+endless loop, or a call of another `noreturn` proc such as `quit`. Callers rely
+on this: code after a call to a `noreturn` proc counts as unreachable, so
+a guard like `if i >= a.len: fail()` proves that the index `a[i]` that
+follows is in bounds.
 
 
 
@@ -4847,6 +5528,22 @@ objects that inherit from an existing object (via the `object of SuperType`
 syntax) or that have been marked as `inheritable`.
 
 
+### global pragma
+A `var` or `let` with the `global` pragma inside a routine is a global
+variable whose scope is the routine: every call of the routine sees the same
+location. Its initializer runs once, before the module's toplevel statements,
+so it cannot refer to the routine's parameters or locals. Each instance of a
+generic routine has a global of its own.
+
+```nim
+proc counter(): int =
+  var calls {.global.}: int
+  inc calls
+  result = calls
+
+echo counter(), counter() # 12
+```
+
 
 ### error pragma
 
@@ -4884,6 +5581,12 @@ and instead, the generated code should contain an `#include`:c:\:
     PFile {.importc: "FILE*", header: "<stdio.h>".} = ptr object
       # import C's FILE* type; Nim will treat it as a new pointer type
   ```
+
+On a `ptr object` or `ref object` the pragma names the C type the pointer
+points to; a trailing `*` is optional and is dropped. Only an inline `object`
+is accepted there: `ptr cint` or `ptr SomeNamedObject` cannot be imported this
+way. A C typedef that is itself a pointer (`typedef struct S* H;`) is imported
+as `H {.importc.} = pointer`.
 
 The `header` pragma always expects a string constant. The string constant
 contains the header file: As usual for C, a system header file is enclosed
@@ -5200,7 +5903,7 @@ Module plugins can also be attached to a nominal type (or a generic type that be
 
 ```nim
 type
-  Matrix {.plugin: "avoidtemps".} = object
+  Matrix {.plugin: "std/deps/avoidtemps".} = object
     a: array[4, array[4, float]]
 
 proc `*=`(x: var Matrix; y: Matrix) = ...
@@ -5226,7 +5929,20 @@ e -= d
 
 Avoiding the creation of temporary matrices entirely.
 
-While the code for the avoidtemps plugin is beyond the scope of this document, this is a classical compiler transformation.
+The plugin ships as `std/deps/avoidtemps`; `std/vectors` uses it for its `Vec`
+type. Attaching it is a promise by the type's author that for the operators
+`+ - * /`, `x op y` with `x` of the type returns the type and means
+`(var t = x; t op= y; t)`. The plugin rewrites `let`/`var` declarations of
+the type, and only when the chain starts at an operand that is known to be of
+the type (a local, parameter or global declared with it, or an object
+constructor of it). A right operand that is itself a chain gets one temporary:
+`let e = a - (b*c + d)` becomes `var e = a; var t = b; t *= c; t += d; e -= t`.
+
+It also rewrites an assignment `x = y*z` to a local `x` of the type into
+`x = y; x *= z` when the right-hand side does not mention `x`. Assignments to
+globals and `var` parameters are left alone: a parameter on the right-hand
+side could alias them and would then be read after the first in-place step
+has already overwritten the target.
 
 
 ### Import plugins

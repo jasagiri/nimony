@@ -14,6 +14,8 @@ const
   isMainModule* {.magic: "IsMainModule".}: bool = false
   Inf* {.magic: "Inf".}: float64 = 0.0
     ## Contains the IEEE floating point value of positive infinity.
+  NegInf* {.magic: "NegInf".}: float64 = 0.0
+    ## Contains the IEEE floating point value of negative infinity.
   NaN* {.magic: "NaN".}: float64 = 0.0
     ## Contains an IEEE floating point value of *Not A Number*.
     ##
@@ -23,12 +25,17 @@ const
 
 func `[]`*[T: tuple](x: T, i: int): untyped {.magic: "TupAt".}
 func `[]`*[I, T](x: array[I, T], i: I): var T {.magic: "ArrAt".}
+func `[]`*[I, T; J: SomeInteger](x: array[I, T], i: J): var T {.magic: "ArrAt".}
+  ## Any integer indexes an array by ordinal value, relative to the array's own
+  ## index range; never via the 0-based openArray `[]` (nim-lang/nimony#2750).
 func `[]`*(x: cstring, i: int): var char {.magic: "Pat".}
 func `[]`*[T](x: ptr UncheckedArray[T], i: int): var T {.magic: "Pat".}
 func `[]`*[T](x: UncheckedArray[T], i: int): var T {.magic: "Pat".}
 template `[]=`*[T: tuple](x: T, i: int, elem: typed) =
   (x[i]) = elem
 template `[]=`*[I, T](x: array[I, T], i: I; elem: T) =
+  (x[i]) = elem
+template `[]=`*[I, T; J: SomeInteger](x: array[I, T], i: J; elem: T) =
   (x[i]) = elem
 template `[]=`*(x: cstring, i: int; elem: char) =
   (x[i]) = elem
@@ -115,11 +122,6 @@ func `=trace`*[T](x: var T; env: pointer) {.magic: "Trace", noSideEffect.}
 func ensureMove*[T](x: T): T {.magic: "EnsureMove", noSideEffect.}
   ## Hint for the compiler to treat `x` as a moved-from value where applicable.
 
-func move*[T](x: var T): T {.nodestroy, inline, noSideEffect.} =
-  ## Moves `x` out: returns its value and leaves `x` in a moved-from state.
-  result = x
-  `=wasMoved`(x)
-
 template len*[I, T](x: typedesc[array[I, T]]): int =
   ## Returns the length of an array type.
   ## This is roughly the same as `high(T)-low(T)+1`.
@@ -149,15 +151,31 @@ template `isnot`*(x, y: untyped): untyped =
 include "system/iterators"
 include "system/defaults"
 
+func move*[T: HasDefault](x: var T): T {.nodestroy, inline, noSideEffect.} =
+  ## Moves `x` out: returns its value and resets `x` to `default(T)`.
+  ##
+  ## Unlike the moves the compiler inserts for a last use, which only run
+  ## `=wasMoved` and so leave `x` in whatever state its type's `=wasMoved`
+  ## produces, `move` gives `x` a known value: after `let y = move(x)`, `x`
+  ## can be used like a freshly declared variable. Code that does not need
+  ## that, because it overwrites or discards `x` anyway, can write
+  ## `result = x; =wasMoved(x)` in a `.nodestroy` routine instead.
+  result = x
+  x = default(T)
+
 include "system/countbits_impl"
 include "system/setops"
 
 include "system/ctypes"
 
 when defined(embedded):
-  # The console of a bare-metal image, and its `exit`. Included BEFORE `exits`,
-  # which uses it, and only on the target that has no OS to ask instead.
-  include "system/semihosting"
+  # The console of a bare-metal image, and its `exit`. Included before `exits`,
+  # which uses it, and only on the target that has no OS to ask instead. x86 has
+  # no semihosting; QEMU's debug devices give it the same two primitives.
+  when defined(nimOsModule): include "$OS"   # `--os:PATH` names it
+  elif defined(amd64): include "system/x86debug"
+  else:
+    include "system/semihosting"
 
 include "system/exits"
 include "system/atomintrin"
@@ -166,9 +184,17 @@ include "system/memory"
 template linear*() {.pragma.}
   ## Marks an indexed accessor (`[]=`, or a `var T`-returning `[]`) as *linear*:
   ## for distinct keys it yields distinct, non-aliasing, stable locations and
-  ## never invalidates a previously obtained location. `std/parfor`'s `||` uses
+  ## never invalidates a previously obtained location. `std/parfor`'s `||<` uses
   ## this to allow parallel `c[i] = …` writes. `seq`/array indexing is linear;
   ## `Table` indexing is not (it may rehash and relocate other slots).
+
+const MaxContainerLen* = high(int) div 2
+  ## No seq, string or openArray is longer than this: the allocator refuses
+  ## to grow one past it, and an openArray view that would be longer is empty.
+  ## It is what makes `i + n.len` provably wrap-free for an index `i < s.len`:
+  ## the sum of two such lengths is at most `high(int) - 1`. It costs nothing
+  ## real — a 64-bit address space holds far less, a 32-bit one no single
+  ## 2 GiB block.
 
 include "system/seqimpl"
 include "system/stringimpl"
@@ -219,8 +245,18 @@ type
     func `-`(x: Self): Self
 
 func abs*[T: ComparableAndNegatable](x: T): T {.inline.} =
-  ## Returns the absolute value of `x`.
-  if x < 0: -x else: x
+  ## Returns the absolute value of `x`. Signed arithmetic wraps, so
+  ## `abs(low(T)) == low(T)`: the result is not `>= 0` for every `x`, and
+  ## `abs` states no `ensures`.
+  result = if x < 0: -x else: x
+
+func abs*(x: float64): float64 {.inline.} =
+  ## Clears the sign bit, as C's fabs: abs(-0.0) is +0.0 (the generic `x < 0` test keeps -0.0).
+  cast[float64](cast[uint64](x) and 0x7fff_ffff_ffff_ffff'u64)
+
+func abs*(x: float32): float32 {.inline.} =
+  ## Clears the sign bit, as C's fabsf.
+  cast[float32](cast[uint32](x) and 0x7fff_ffff'u32)
 
 template isNil*(s: cstring): bool = s == nil
 
@@ -256,8 +292,8 @@ func delay*(x: typed): Continuation {.magic: "Delay".}
   ## this call. Think of it as a `toTask` builtin.
 
 proc suspend*() {.magic: "Suspend".}
-  ## Parks the current coroutine. In CPS, this inserts
-  ## `return Continuation(fn: nil, env: this)`.
+  ## Ends the current step. After a `delay()` it parks the coroutine (`return Continuation(fn: nil, env: this)`).
+  ## Without one nothing could resume the coroutine, so it does not wait but goes on with the next state.
 
 proc trivialTick(c: Continuation): Continuation =
   result = c.fn(c.env)
@@ -281,33 +317,42 @@ proc advance*(c: Continuation): Continuation =
 
 type
   Join = object of CoroutineBase
-    ## The side that waits for a coroutine: a regular proc's `complete`, or a
-    ## `for` loop over a `.passive` iterator. It is the coroutine's `caller`,
-    ## so the coroutine runs it when it finishes — on whichever thread resumed
-    ## it — and at every `yield`, which also leaves its resume point in
-    ## `resume`. Running it marks it `done` and continues at its own `caller`:
-    ## nothing for a regular proc, the loop's next state in a `.passive` one.
+    ## The side that waits for a coroutine, and its `caller`: a regular proc's
+    ## `complete`, a `for` loop over an iterator, or a `.closure` iterator value,
+    ## which all loops over the value share. The coroutine runs it when it
+    ## finishes and at every `yield`, on whichever thread resumed it, and a
+    ## `yield` leaves its resume point in `resume`. Running it marks it `done`
+    ## and continues at its own `caller`: nothing for a regular proc, the loop's
+    ## next state in a `.passive` one.
     done: int
-      ## 0 while the coroutine runs, 1 once it ran `j`. -1 while it runs
-      ## cancelled: `=destroy` runs an abandoned iterator to its end, and every
-      ## `yield` of a `.passive` iterator is followed by an `iterCancelled`
-      ## check that returns, so the iterator's own exit path destroys its locals.
+      ## 0 before `attach` and while `iterRun` waits, 1 once the coroutine ran
+      ## `j`. `Restarted`, `Cancelled` or `Dropped` while an iterator runs that
+      ## was resumed for that reason.
     resume: Continuation
+    captured: ref RootObj ## the environment of a capturing `.closure` iterator
+    shared: bool ## an iterator value's: no loop is left when it goes away
 
-proc joined(coro: ptr CoroutineBase): Continuation {.nimcall.} =
+const
+  Restarted = 2 ## another loop over the iterator value has new arguments
+  Cancelled = -1 ## the iterator only returns: every `yield` is followed by an
+    ## `iterCancelled` check, so its own exit path destroys its locals
+  Dropped = -2 ## as `Cancelled`, and not even its `finally` sections run
+
+proc joined(coro: ptr CoroutineBase): Continuation {.nimcall, inline.} =
   let j = cast[ptr Join](coro)
   result = j.caller # before `done`: after it the waiter may reuse `j`
   atomicStoreN(addr j.done, 1, ATOMIC_RELEASE)
 
-proc attach(j: ptr Join; c: Continuation) =
+proc attach(j: ptr Join; c: Continuation) {.inline.} =
   ## Used by the compiler: `c`, fresh from `delay(call)` or an iterator's init,
-  ## reports to `j` from now on.
-  # field by field: a whole-object store would `=destroy` the old value first
-  j.caller = Continuation(fn: nil, env: nil)
-  j.done = 0
+  ## reports to `j` from now on. An iterator value that has finished, or is
+  ## running, runs no loop: the new frame is cancelled, which destroys its
+  ## arguments.
+  if j.resume.env != nil: j.done = Restarted
+  elif j.done != 0: j.done = Cancelled
+  else: j.done = 1
   j.resume = c
-  if c.env != nil:
-    c.env.caller = Continuation(fn: joined, env: cast[ptr CoroutineBase](j))
+  c.env.caller = Continuation(fn: joined, env: cast[ptr CoroutineBase](j))
 
 var passiveWaitHook: proc () {.nimcall.} = nil
 
@@ -317,19 +362,28 @@ proc setPassiveWaitHook*(hook: proc () {.nimcall.}) {.inline.} =
   ## cannot starve the pool of the very worker that would resume it.
   passiveWaitHook = hook
 
-proc builtinCpuRelax() {.intrinsic: "CpuRelax".}
+func builtinCpuRelax() {.intrinsic: "CpuRelax".}
 
-proc run(j: ptr Join) =
-  ## Runs `j.resume` until the coroutine has run `j`: trampoline on this
-  ## thread, and if it parked, wait for whoever resumes it.
+proc iterStep(j: ptr Join) =
+  ## Used by the compiler: runs `j.resume` until the coroutine stops. For a
+  ## `.closure` iterator, which cannot park, that is one step of its loop.
   var c = j.resume
   j.resume = Continuation(fn: nil, env: nil)
-  if j.done != -1: j.done = 0 # a cancelled run stays cancelled
   while not stopping(c):
     c = scheduler(c)
+
+proc wait(j: ptr Join) =
+  ## Until the coroutine has run `j`: if it parked, whoever resumes it does.
   while atomicLoadN(addr j.done, ATOMIC_ACQUIRE) <= 0:
     if passiveWaitHook != nil: passiveWaitHook()
     else: builtinCpuRelax()
+
+proc iterRun(j: ptr Join) =
+  ## Used by the compiler: runs `j.resume` until the coroutine has run `j`,
+  ## parks included.
+  j.done = 0
+  iterStep(j)
+  wait(j)
 
 proc complete*(c: Continuation) =
   ## Runs `c`, fresh from `delay(call)`, to completion — parks included, like a
@@ -340,24 +394,19 @@ proc complete*(c: Continuation) =
       panic "complete: the coroutine already has a caller"
     var j = Join()
     attach(addr j, c)
-    run(addr j)
+    iterRun(addr j)
 
-proc iterYield(caller, resume: Continuation): Continuation =
-  ## Used by the compiler: a `.passive` iterator's `yield` — record where it
-  ## continues, then hand control to the loop.
+proc iterYield(caller, resume: Continuation): Continuation {.inline.} =
+  ## Used by the compiler: an iterator's `yield` — record where it continues,
+  ## then hand control to the loop.
   cast[ptr Join](caller.env).resume = resume
-  result = caller
+  result = joined(caller.env)
 
-proc iterNext(j: ptr Join): bool =
-  ## Used by the compiler: one step of a `for` loop in a regular proc, parks
-  ## included. Answers whether the iterator yielded.
-  run(j)
-  result = j.resume.fn != nil
-
-proc iterAdvance(j: ptr Join) {.passive.} =
-  ## Used by the compiler: one step of a `for` loop in a `.passive` routine. A
-  ## suspension point the CPS transform lowers itself (`iterSwitch`), so this
-  ## body never runs.
+func iterAdvance(j: ptr Join) {.passive.} =
+  ## Used by the compiler: one step of a `for` loop over a `.passive` iterator.
+  ## The CPS transform lowers the call itself, to `iterRun` in a regular proc and
+  ## to a suspension point (`iterSwitch`) in a `.passive` one, so this body never
+  ## runs.
   discard
 
 proc iterSwitch(j: ptr Join; next: Continuation): Continuation =
@@ -367,71 +416,92 @@ proc iterSwitch(j: ptr Join; next: Continuation): Continuation =
   result = j.resume
   j.resume = Continuation(fn: nil, env: nil)
 
-proc iterFinished(j: ptr Join): bool {.inline.} =
+func iterFinished(j: ptr Join): bool {.inline.} =
   ## Used by the compiler: did the step just taken end the iterator?
   result = j.resume.fn == nil
 
-proc iterCancelled(coro: ptr CoroutineBase): bool {.inline.} =
-  ## Used by the compiler: right after a `.passive` iterator's `yield`, is the
-  ## loop gone? The iterator's `caller` is its loop's `Join` (`attach`).
-  result = cast[ptr Join](coro.caller.env).done == -1
+func iterJoin(coro: ptr CoroutineBase): ptr Join {.inline.} =
+  cast[ptr Join](coro.caller.env)
 
-proc `=destroy`(j: Join) =
+func iterCancelled(coro: ptr CoroutineBase): bool {.inline.} =
+  ## Used by the compiler: at an iterator's start and after its `yield`s, does it
+  ## run only to return?
+  result = iterJoin(coro).done < 0
+
+func iterDropped(coro: ptr CoroutineBase): bool {.inline.} =
+  ## Used by the compiler: after a `yield`, does the iterator end because its
+  ## value went away? Then no loop is left whose variable it could yield into.
+  result = iterJoin(coro).done == Dropped
+
+func iterRestarted(coro: ptr CoroutineBase): bool {.inline.} =
+  ## Used by the compiler: after a `yield`, are there new arguments to take?
+  result = iterJoin(coro).done == Restarted
+
+func iterCaptured(coro: ptr CoroutineBase): ptr (ref RootObj) =
+  ## Used by the compiler: a capturing iterator's environment.
+  result = addr iterJoin(coro).captured
+
+func iterFrame(caller: Continuation): ptr CoroutineBase {.inline.} =
+  ## Used by the compiler: the frame a call of a `.closure` iterator resumes,
+  ## nil when it starts a new one.
+  result = if caller.env != nil: cast[ptr Join](caller.env).resume.env else: nil
+
+func iterResumed(coro: ptr CoroutineBase): Continuation =
+  ## Used by the compiler: where the parked iterator `coro` continues.
+  result = iterJoin(coro).resume
+
+func newJoin(captured: ref RootObj): Join {.inline.} =
+  ## Used by the compiler: the `Join` of a `for` loop.
+  result = Join(captured: captured)
+
+func newIterValue(captured: ref RootObj): ref RootObj =
+  ## Used by the compiler: the second half of a `.closure` iterator value.
+  result = (ref Join)(captured: captured, shared: true)
+
+proc close(j: ptr Join) =
+  ## The iterator is parked at a `yield`: resumed as cancelled it returns from
+  ## there, destroying its locals and freeing its frame like any other return.
+  j.caller = Continuation(fn: nil, env: nil) # not the loop's next state
+  while j.resume.env != nil: # a `yield` on the way out parks it again
+    j.done = if j.shared: Dropped else: Cancelled
+    var c = j.resume
+    j.resume = Continuation(fn: nil, env: nil)
+    while not stopping(c):
+      c = c.fn(c.env) # not the scheduler's to drop: the locals would leak
+    wait(j)
+
+proc `=destroy`(j: Join) {.inline.} =
   ## A `for` loop left before its iterator finished, by whatever way out of
-  ## the loop's scope. The iterator is parked at a `yield`: resume it with
-  ## `done = -1`, and it returns from there, destroying its locals and
-  ## freeing its frame like any other return.
+  ## the loop's scope, or an iterator value that nothing refers to anymore.
   if j.resume.env != nil:
     # the frame's `caller` is `j` itself, addressable unlike the parameter
-    let jp = cast[ptr Join](j.resume.env.caller.env)
-    jp.caller = Continuation(fn: nil, env: nil) # not the loop's next state
-    while jp.resume.env != nil: # a `yield` on the way out parks it again
-      jp.done = -1 # `joined` set it to 1 at that `yield`
-      run(jp)
+    close(iterJoin(j.resume.env))
+  `=destroy`(j.captured)
+
+func `=wasMoved`(j: var Join) {.nodestroy, inline.} =
+  ## No parked iterator to finish: `=destroy` has nothing to resume.
+  j.resume = Continuation(fn: nil, env: nil)
+  `=wasMoved`(j.captured)
 
 proc `=copy`(dest: var Join; src: Join) {.error.}
 
-proc parked*(c: Continuation): bool {.inline.} =
+func parked*(c: Continuation): bool {.inline.} =
   ## True when a coroutine has parked via `suspend()` and not yet been
   ## resumed. The `env` field identifies the coroutine frame.
   c.fn == nil and c.env != nil
 
-proc stopping*(c: Continuation): bool {.inline.} =
+func stopping*(c: Continuation): bool {.inline.} =
   ## True when a coroutine has no next step: either finished or parked.
   c.fn == nil
 
-proc finished*(c: Continuation): bool {.inline.} =
+func finished*(c: Continuation): bool {.inline.} =
   ## True once a coroutine has run to completion. Compatible with
   ## Nim's `finished` builtin: returns `true` when there are no more values
-  ## to produce. Used by the closure-iterator trampoline that the compiler
-  ## emits for `for x in closureIter(...)` loops.
+  ## to produce.
   ##
   ## Parked continuations (`suspend`) are not finished: they have
   ## `fn == nil` but a non-nil `env`.
   c.fn == nil and c.env == nil
-
-proc finalizeCoroutine*(c: var Continuation) =
-  ## Cancels and deallocates a coroutine frame that is still live (i.e.
-  ## the loop exited via `break`/`return`/exception before the iterator
-  ## completed, or the coroutine is parked). A no-op once the coroutine
-  ## has run to completion since its terminating state already freed the
-  ## frame. Called from the `finally` clause of the closure-iterator
-  ## trampoline.
-  ##
-  ## For iter-VALUE-owned frames (the iter-value tuple's env slot owns
-  ## the frame as a `ref CoroType`), we run `cancel` but skip
-  ## `deallocFrame` — the ref's destructor frees the memory later when
-  ## the iter-value goes out of scope. The ownership marker is
-  ## `frame.caller.env`: nil ⇒ wrapper-allocated, non-nil ⇒ value-owned.
-  if c.env != nil:
-    cancel(c.env)
-    if c.env.caller.env == nil:
-      # the iterator's locals are fields of its frame; `=destroy` dispatches
-      # to the frame type's hook, as for a value-owned frame's `ref`
-      `=destroy`(c.env[])
-      deallocFrame(c.env)
-    c.fn = nil
-    c.env = nil
 
 func `==`*[T: tuple|object](x, y: T): bool =
   ## Return true only if each fields of `x` and `y` are equal.
@@ -442,13 +512,13 @@ func `==`*[T: tuple|object](x, y: T): bool =
 func `==`*[T: Equatable](x, y: seq[T]): bool =
   ## Generic equals operator for sequences: relies on a equals operator for
   ## the element type `T`.
-  if y.rawData == x.rawData:
-    return true
-
   if x.len != y.len:
     return false
 
-  for i in 0..x.len-1:
+  if y.rawData == x.rawData:
+    return true
+
+  for i in 0 ..< x.len:
     if x[i] != y[i]:
       return false
 
@@ -599,14 +669,34 @@ type
 template `^`*(x: int): BackwardsIndex = BackwardsIndex(x)
   ## Builtin `roof`:idx: operator. `a[^x]` is a shortcut for `a[a.len - x]`.
 
-template `[]`*[T](s: seq[T]; i: BackwardsIndex): var T =
-  s[s.len - int(i)]
+# Read the field directly: the optimizer keeps the address of a nested `s[k]` in the loop.
+func `[]`*[T](s: seq[T]; i: BackwardsIndex): var T {.requires: (int(i) <= s.len and int(i) >= 1), inline.} =
+  {.cast(noSideEffect).}: result = s.data[s.len - int(i)]
 
-template `[]`*[T](s: openArray[T]; i: BackwardsIndex): var T =
-  s[s.len - int(i)]
+func `[]`*[T](s: openArray[T]; i: BackwardsIndex): lent T {.requires: (int(i) <= s.len and int(i) >= 1), inline.} =
+  result = s.a[s.len - int(i)]
 
-template `[]`*(s: string; i: BackwardsIndex): var char =
-  s[s.len - int(i)]
+func `[]`*[T](s: MutOpenArray[T]; i: BackwardsIndex): var T {.requires: (int(i) <= s.len and int(i) >= 1), inline.} =
+  {.cast(noSideEffect).}: result = s.a[s.len - int(i)]
+
+func `[]`*[I, T](x: array[I, T]; i: BackwardsIndex): var T {.requires: (int(i) <= x.len and int(i) >= 1), inline, establishesBorrow.} =
+  {.cast(noSideEffect).}: result = cast[ptr UncheckedArray[T]](addr x)[x.len - int(i)]
+
+func `[]`*(s: string; i: BackwardsIndex): char {.requires: (int(i) <= s.len and int(i) >= 1), alwaysInline.} =
+  let k = s.len - int(i)
+  {.assume: k >= 0 and k < s.len.}
+  result = s[k]
+
+func `[]=`*[T](s: var openArray[T]; i: BackwardsIndex; x: sink T) {.requires: (int(i) <= s.len and int(i) >= 1), inline.} =
+  let k = s.len - int(i)
+  {.assume: k >= 0 and k < s.len.}
+  s[k] = x
+
+func `[]=`*(s: var string; i: BackwardsIndex; x: char) {.requires: (int(i) <= s.len and int(i) >= 1),
+    ensures: s.len == old(s.len), inline.} =
+  let k = s.len - int(i)
+  {.assume: k >= 0 and k < s.len.}
+  s[k] = x
 
 template `..^`*(a, b: untyped): untyped =
   ## A shortcut for `a .. ^b`. Note that `a .. ^b` would be tokenized as
@@ -634,25 +724,72 @@ func `[]`*[T](s: seq[T]; x: HSlice[int, int]): seq[T] {.nodestroy.} =
   let a = max(x.a, 0)
   let b = min(x.b, s.len - 1)
   let n = if b >= a: (b - a) + 1 else: 0
+  {.assume: n >= 0.} # `0 <= a <= b < s.len`, or 0
   result = newSeqUninit[T](n)
+  # `result.len`, not `n`: it is 0 when the allocation was refused.
   var i = 0
-  while i < n:
-    (result.rawData[i]) = `=dup`(s.rawData[a+i])
+  while i < result.len:
+    {.cast(noSideEffect).}:
+      (result.rawData[i]) = `=dup`(s.rawData[a+i])
     inc i
 
 func `[]`*[T](s: seq[T]; x: HSlice[int, BackwardsIndex]): seq[T] {.inline.} =
   ## Slice indexing with a backwards upper bound, e.g. `s[a .. ^1]`.
   result = s[x.a .. (s.len - int(x.b))]
 
+func splice(s: var string; first, last: int; b: string) =
+  # Like the slice `[]`, an out-of-range bound is clamped: `a .. e - 1` is the replaced range.
+  let a = min(max(first, 0), s.len)
+  let e = if last < a or s.len == 0: a else: max(min(last, s.len - 1) + 1, a)
+  var r = substr(s, 0, a - 1)
+  r.add b
+  r.add substr(s, e, s.len - 1)
+  s = r
+
+func `[]=`*(s: var string; x: HSlice[int, int]; b: string) {.inline.} =
+  ## Slice assignment: replaces the inclusive range `x.a .. x.b` by `b`; when
+  ## `b.len` differs from the range's length the string grows or shrinks.
+  splice(s, x.a, x.b, b)
+
+func `[]=`*(s: var string; x: HSlice[int, BackwardsIndex]; b: string) {.inline.} =
+  ## Slice assignment with a backwards upper bound, e.g. `s[a .. ^2] = b`.
+  splice(s, x.a, s.len - int(x.b), b)
+
+func splice[T](s: var seq[T]; first, last: int; b: openArray[T]) =
+  let a = min(max(first, 0), s.len)
+  let e = if last < a or s.len == 0: a else: max(min(last, s.len - 1) + 1, a)
+  var r = s[0 ..< a]
+  var i = 0
+  while i < b.len:
+    r.add b[i]
+    inc i
+  # `e >= a >= 0` by the clamps above
+  {.assume: 0 <= e.}
+  i = e
+  while i < s.len:
+    r.add s[i]
+    inc i
+  s = r
+
+func `[]=`*[T](s: var seq[T]; x: HSlice[int, int]; b: openArray[T]) {.inline.} =
+  ## Slice assignment: replaces the elements of the inclusive range
+  ## `x.a .. x.b` by `b`; when `b.len` differs from the range's length the
+  ## sequence grows or shrinks.
+  splice(s, x.a, x.b, b)
+
+func `[]=`*[T](s: var seq[T]; x: HSlice[int, BackwardsIndex]; b: openArray[T]) {.inline.} =
+  ## Slice assignment with a backwards upper bound, e.g. `s[a .. ^2] = b`.
+  splice(s, x.a, s.len - int(x.b), b)
+
 type
   TypeOfMode* = enum ## Possible modes of `typeof`.
     typeOfProc,      ## Prefer the interpretation that means `x` is a proc call.
     typeOfIter       ## Prefer the interpretation that means `x` is an iterator call.
 
-proc typeof*(x: untyped; mode = typeOfIter): typedesc {.magic: TypeOf.}
+func typeof*(x: untyped; mode = typeOfIter): typedesc {.magic: TypeOf.}
   ## Builtin `typeof` operation for accessing the type of an expression.
 
-proc allocFrame*(size: int): ptr CoroutineBase =
+func allocFrame*(size: int): ptr CoroutineBase =
   ## Allocates a new coroutine frame of the given size on the heap.
   ##
   ## ZEROED, and that is load-bearing rather than tidy. A frame holds the
@@ -674,7 +811,7 @@ proc allocFrame*(size: int): ptr CoroutineBase =
   ## for this being correct: it would make the memset redundant, not necessary.
   result = cast[ptr CoroutineBase](alloc0(size))
 
-proc deallocFrame*(frame: ptr CoroutineBase) =
+func deallocFrame*(frame: ptr CoroutineBase) =
   ## Frees a coroutine frame previously allocated by `allocFrame`.
   if frame.callee != nil:
     dealloc(frame)
@@ -691,7 +828,7 @@ proc newException*[T](exceptn: typedesc[T]; message: string): ref T {.inline, un
   new(result)
   result.msg = message
 
-proc instantiationInfo*(): tuple[filename: string, line: int, column: int] {.magic: "InstantiationInfo".}
+func instantiationInfo*(): tuple[filename: string, line: int, column: int] {.magic: "InstantiationInfo".}
   ## The source position of the call. Inside a template body it is the
   ## position of the template's call site, so a template can report where it
   ## was invoked. `filename` is the file name without directories.
@@ -711,3 +848,5 @@ template uncheckedBorrow*(x: untyped): untyped =
   ## of its location for the loop and back in afterwards; neither needs such
   ## a promise.
   addr(x)[]
+
+include "system/dollars"

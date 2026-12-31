@@ -2,7 +2,7 @@
 
 # Hardcoded Linux/arm64 ABI: the kernel's asm-generic `struct stat`
 # (include/uapi/asm-generic/stat.h), 128 bytes, also used by riscv64 and
-# loongarch64. Note the field ORDER differs from amd64 (mode before nlink,
+# loongarch64. Note the field order differs from amd64 (mode before nlink,
 # both 32-bit) and the trailing padding is two u32s.
 type
   Mode* = uint32   ## mode_t
@@ -15,8 +15,8 @@ type
     st_ino*: Ino              # 8
     st_mode*: Mode            # 16
     st_nlink: uint32          # 20
-    st_uid: uint32            # 24
-    st_gid: uint32            # 28
+    st_uid*: Uid              # 24
+    st_gid*: Gid              # 28
     st_rdev: Dev              # 32
     pad1: uint64              # 40
     st_size*: Off             # 48

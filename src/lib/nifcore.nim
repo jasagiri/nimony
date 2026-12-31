@@ -84,7 +84,7 @@ type
     # ── reader-level lexical kinds ────────────────────────────────────────
     # Produced only by the textual NIF reader (nifreader.ExpandedToken.tk);
     # they never occur in a binary token stream, where parens are implicit
-    # (TagLit + jump) and EOF is `not hasMore`. Sharing ONE enum keeps every
+    # (TagLit + jump) and EOF is `not hasMore`. Sharing one enum keeps every
     # token-kind consumer (including external ones like Nim's ast2nif.nim)
     # on a single type. The 16 members exactly fill the 4-bit kind field.
     UnknownToken      # lexical error / unclassified byte sequence
@@ -107,9 +107,9 @@ func hash*(x: TagId): Hash {.borrow.}
 func hash*(x: StrId): Hash {.borrow.}
 func hash*(x: SymId): Hash {.borrow.}
 
-proc `$`*(x: TagId): string {.borrow.}
-proc `$`*(x: StrId): string {.borrow.}
-proc `$`*(x: SymId): string {.borrow.}
+func `$`*(x: TagId): string {.borrow.}
+func `$`*(x: StrId): string {.borrow.}
+func `$`*(x: SymId): string {.borrow.}
 
 # ── bit-packing constants ────────────────────────────────────────────────
 
@@ -127,8 +127,8 @@ const
   JumpBits*    = 32'u32 - JumpShift                 # 19
   InlineJumpCap* = (1'u32 shl JumpBits) - 1'u32     # 524287
 
-proc kind*(n: NifToken): NifKind {.inline.} = NifKind(uint32(n) and KindMask)
-  ## A `proc` (not a `template`) so downstream `export … except kind` can drop
+func kind*(n: NifToken): NifKind {.inline.} = NifKind(uint32(n) and KindMask)
+  ## A `func` (not a `template`) so downstream `export … except kind` can drop
   ## it — nimony's `except` cannot filter a name that has a template overload.
 template uoperand*(n: NifToken): uint32 = uint32(n) shr KindBits
 template soperand*(n: NifToken): int32 =
@@ -140,28 +140,28 @@ template toX(k: NifKind; operand: uint32): uint32 =
 
 # ── atom constructors ────────────────────────────────────────────────────
 
-proc dotToken*(): NifToken {.inline.} = NifToken(uint32(DotToken))
+func dotToken*(): NifToken {.inline.} = NifToken(uint32(DotToken))
 
 # ── assertion failure helpers ────────────────────────────────────────────
 #
-# An `assert` whose message is COMPUTED (`"… " & $n.kind`) puts the string
+# An `assert` whose message is computed (`"… " & $n.kind`) puts the string
 # building in the proc's body. The build is cold — `assert` only runs it on
-# failure — but its mere presence makes the proc a NON-LEAF, and arkham then
+# failure — but its mere presence makes the proc a non-leaf, and arkham then
 # homes locals in callee-saved registers and pushes them on every call. Measured:
 # `tagLitToken`, a shift and an or, made two calls and pushed all six
 # callee-saved registers for 35 instructions per call.
 #
-# Hoisting the message into a `{.noinline, noreturn.}` proc fixes it without
+# Hoisting the message into a `{.noinline, noreturn.}` func fixes it without
 # losing a single diagnostic: arkham does not treat a `noreturn` callee as a call
 # point (see `analyser.noReturnCallees`), so the caller stays a leaf. The `when
 # assertionsEnabled` keeps `-d:danger` / `-d:noAssertions` behaviour identical to
 # the `assert` it replaces.
 
-proc failKind(what: string; k: NifKind) {.noinline, noreturn.} =
-  raiseAssert(what & $k)
+func failKind(what: string; k: NifKind) {.noinline, noreturn.} =
+  failedAssertImpl(what & $k)
 
-proc failVal(what: string; v: uint32; tail: string) {.noinline, noreturn.} =
-  raiseAssert(what & $v & tail)
+func failVal(what: string; v: uint32; tail: string) {.noinline, noreturn.} =
+  failedAssertImpl(what & $v & tail)
 
 template checkKind(cond: bool; what: string; k: NifKind) =
   when assertionsEnabled:
@@ -171,36 +171,36 @@ template checkVal(cond: bool; what: string; v: uint32; tail: string) =
   when assertionsEnabled:
     if not cond: failVal(what, v, tail)
 
-proc tagLitToken*(t: TagId; jump: uint32 = 0): NifToken {.inline.} =
+func tagLitToken*(t: TagId; jump: uint32 = 0): NifToken {.inline.} =
   let tagBits = uint32(t) and TagMask
   checkVal uint32(t) == tagBits, "tag id ", uint32(t), " exceeds 9 bits"
   assert jump <= InlineJumpCap, "use ExtendedSuffix for jump > InlineJumpCap"
   NifToken(uint32(TagLit) or (tagBits shl TagShift) or (jump shl JumpShift))
 
-proc charToken*(ch: char): NifToken {.inline.} =
+func charToken*(ch: char): NifToken {.inline.} =
   NifToken(toX(CharLit, uint32(ch)))
 
-# Raw pool-ref constructors. They do NOT apply the writer's inline rule (see
+# Raw pool-ref constructors. They do not apply the writer's inline rule (see
 # "String/sym layout" below), so a name of at most `StrInlineMaxLen` bytes gets
 # an encoding the builders would never produce. Reach for `internedSymToken` /
 # the `add*` builders unless you own both ends of the encoding. The `IdPayloadMax`
 # bound is `PayloadMask shr 1` because one bit goes to the inline/pool-ref flag,
 # so a larger id would overflow the payload instead of widening into an
 # `ExtendedSuffix` (which a single token cannot express).
-proc strLitToken*(id: StrId): NifToken {.inline.} =
+func strLitToken*(id: StrId): NifToken {.inline.} =
   assert uint32(id) <= IdPayloadMax
   NifToken(toX(StrLit, uint32(id) shl 1))    # bit 0 = 0 ⇒ pool ref
-proc symToken*(id: SymId): NifToken {.inline.} =
+func symToken*(id: SymId): NifToken {.inline.} =
   assert uint32(id) <= IdPayloadMax
   NifToken(toX(Symbol, uint32(id) shl 1))
-proc symdefToken*(id: SymId): NifToken {.inline.} =
+func symdefToken*(id: SymId): NifToken {.inline.} =
   assert uint32(id) <= IdPayloadMax
   NifToken(toX(SymbolDef, uint32(id) shl 1))
-proc identToken*(id: StrId): NifToken {.inline.} =
+func identToken*(id: StrId): NifToken {.inline.} =
   assert uint32(id) <= IdPayloadMax
   NifToken(toX(Ident, uint32(id) shl 1))
 
-proc extendedSuffixToken*(high28: uint32): NifToken {.inline.} =
+func extendedSuffixToken*(high28: uint32): NifToken {.inline.} =
   assert high28 <= PayloadMask
   NifToken(toX(ExtendedSuffix, high28))
 
@@ -221,7 +221,7 @@ proc extendedSuffixToken*(high28: uint32): NifToken {.inline.} =
 #
 # An optional `#comment#` decoration (a `StrId` into `pool.strings`) rides as
 # one further `ExtendedSuffix` after the position word. To keep the layout
-# selectable structurally (still no flag bit), a comment ALWAYS forces the
+# selectable structurally (still no flag bit), a comment always forces the
 # overflow position layout, so the count `k` of `ExtendedSuffix` words trailing
 # the `LineInfoLit` decodes unambiguously:
 #   k == 0  →  common position, no comment
@@ -257,7 +257,7 @@ const
   NoNifLineInfo* = NifLineInfo(file: NoFile, line: 0'i32, col: 0'i32,
                                comment: StrId(0))
 
-proc isValid*(x: NifLineInfo): bool {.inline.} = x.file.isValid
+func isValid*(x: NifLineInfo): bool {.inline.} = x.file.isValid
 
 func `==`*(a, b: NifLineInfo): bool {.inline.} =
   ## Explicit because Nimony does not synthesize structural `==`/`hash` for
@@ -269,37 +269,37 @@ func hash*(x: NifLineInfo): Hash {.inline.} =
   hash((uint64(uint32(x.file)) shl 32) xor (uint64(cast[uint32](x.line)) shl 16) xor
        (uint64(cast[uint32](x.col)) shl 8) xor uint64(uint32(x.comment)))
 
-proc fitsCommonLineInfo(file: FileId; line, col: int32): bool {.inline.} =
+func fitsCommonLineInfo(file: FileId; line, col: int32): bool {.inline.} =
   uint32(file) <= LiFileMaxC and uint32(col) <= LiColMaxC and
     uint32(line) <= LiLineMaxC
 
-proc encodeLineInfoCommon(file: FileId; line, col: int32): uint32 {.inline.} =
+func encodeLineInfoCommon(file: FileId; line, col: int32): uint32 {.inline.} =
   (uint32(col) and LiColMaxC) or
   ((uint32(file) and LiFileMaxC) shl LiColBitsC) or
   ((uint32(line) and LiLineMaxC) shl (LiColBitsC + LiFileBitsC))
 
-proc encodeLineInfoWide(file: FileId; line, col: int32): uint64 {.inline.} =
+func encodeLineInfoWide(file: FileId; line, col: int32): uint64 {.inline.} =
   (uint64(col) and LiColMaskX) or
   ((uint64(file) and LiFileMaskX) shl LiColBitsX) or
   ((uint64(line) and LiLineMaskX) shl (LiColBitsX + LiFileBitsX))
 
 # ── TagLit field accessors (raw — don't consult the suffix) ──────────────
 
-proc rawJump(n: NifToken): uint32 {.inline.} =
+func rawJump(n: NifToken): uint32 {.inline.} =
   checkKind n.kind == TagLit, "rawJump on ", n.kind
   uint32(n) shr JumpShift
 
-proc rawTag(n: NifToken): TagId {.inline.} =
+func rawTag(n: NifToken): TagId {.inline.} =
   checkKind n.kind == TagLit, "rawTag on ", n.kind
   TagId((uint32(n) shr TagShift) and TagMask)
 
-proc setJump*(n: var NifToken; j: uint32) {.inline.} =
+func setJump*(n: var NifToken; j: uint32) {.inline.} =
   checkKind n.kind == TagLit, "setJump on ", n.kind
   checkVal j <= InlineJumpCap, "jump ", j, " exceeds 19 bits"
   let preserved = uint32(n) and ((1'u32 shl JumpShift) - 1'u32)  # kind+tag
   n = NifToken(preserved or (j shl JumpShift))
 
-proc setTag*(n: var NifToken; t: TagId) {.inline.} =
+func setTag*(n: var NifToken; t: TagId) {.inline.} =
   checkKind n.kind == TagLit, "setTag on ", n.kind
   let tagBits = uint32(t) and TagMask
   checkVal uint32(t) == tagBits, "tag id ", uint32(t), " exceeds 9 bits"
@@ -323,7 +323,7 @@ proc setTag*(n: var NifToken; t: TagId) {.inline.} =
 #
 # A NIF symbol is `<name>.<disamb>`, `<name>.<disamb>.<module>` or
 # `<name>.<disamb>.<dedup>.<module>`, and the rest of the compiler used to take
-# that apart again at every question it asked. The pool STORES the taken-apart
+# that apart again at every question it asked. The pool stores the taken-apart
 # form, so every question below is a field read and nothing re-derives anything.
 
 type
@@ -334,7 +334,7 @@ type
     ## "same module?" must not mean building two strings and comparing them.
     name*: StrId
     disamb*: int32
-      ## `NoDisamb` when the spelling has none that is a NUMBER -- then `name`
+      ## `NoDisamb` when the spelling has none that is a number -- then `name`
       ## holds everything up to the module suffix, and the symbol round-trips
       ## unchanged. That covers an atom that is not a symbol at all (`[]=`) and
       ## the reserved disambiguators older artifacts still carry
@@ -345,11 +345,11 @@ type
 const
   NoDisamb* = -1'i32
 
-proc `==`*(a, b: NifSymbol): bool {.inline.} =
+func `==`*(a, b: NifSymbol): bool {.inline.} =
   a.name == b.name and a.disamb == b.disamb and
   a.dedup == b.dedup and a.module == b.module
 
-proc hash*(s: NifSymbol): Hash =
+func hash*(s: NifSymbol): Hash =
   ## Four ids mixed, not a string walked: this is what the pool hashes on every
   ## intern, and the reason interning a symbol stopped costing a string hash.
   var h = uint64(uint32(s.name)) * 0x9E3779B97F4A7C15'u64
@@ -373,7 +373,7 @@ type
 
   TagPool* = ref object
     tags*: BiTable[TagId, string]
-      ## Tag spelling ⇔ id, and NOT bounded by the 9-bit tag field: ids past
+      ## Tag spelling ⇔ id, not bounded by the 9-bit tag field: ids past
       ## `TagMask` are perfectly legal, they just cost a second token to spell
       ## (see `escapeTag`).
     escapeTag*: TagId
@@ -391,16 +391,16 @@ type
       ## unchanged, the binary token format is unchanged, and the pool is
       ## effectively unbounded. Only the ids past `TagMask` pay the extra token.
       ##
-      ## What an adapter DOES have to know is that an escaped node's id is not
+      ## What an adapter has to know is that an escaped node's id is not
       ## `cursorTagId` (ask `resolvedTagId`) and that its operands start one
       ## token later.
 
-proc newPool*(): Pool =
+func newPool*(): Pool =
   Pool(strings:   initBiTable[StrId, string](),
        symbols:   initBiTable[SymId, NifSymbol](),
        filenames: initBiTable[FileId, string]())
 
-proc newTagPool*(): TagPool =
+func newTagPool*(): TagPool =
   ## All BiTable ids start at 1 (id 0 is the "not used" sentinel).
   ## Adapters whose enum has ordinal 0 as the first real value bridge
   ## the gap with a `+/- 1` shim in their `tagId` / `myKind` helpers
@@ -443,14 +443,14 @@ template poolStr*(p: Pool; s: StrId): lent string = p.strings[s]
 
 # ── Asking a symbol what it is ───────────────────────────────────────────
 
-proc sym*(p: Pool; id: SymId): NifSymbol {.inline.} =
+func sym*(p: Pool; id: SymId): NifSymbol {.inline.} =
   ## The symbol `id`, taken apart. A field read.
   p.symbols[id]
 
-proc strOrEmpty(p: Pool; s: StrId): string {.inline.} =
+func strOrEmpty(p: Pool; s: StrId): string {.inline.} =
   if s == StrId(0): "" else: p.strings[s]
 
-proc symBasename*(p: Pool; id: SymId): string =
+func symBasename*(p: Pool; id: SymId): string =
   ## The identifier of `id`, without disambiguator, key or module suffix:
   ## `abc.12.Ikey.mod` gives `abc`. A name may contain dots itself
   ## (`Pool.Obj.0` gives `Pool.Obj`), and an atom that is not a symbol at all
@@ -458,13 +458,13 @@ proc symBasename*(p: Pool; id: SymId): string =
   let s = p.symbols[id]
   if s.disamb == NoDisamb: "" else: p.strings[s.name]
 
-proc symNameId*(p: Pool; id: SymId): StrId {.inline.} =
+func symNameId*(p: Pool; id: SymId): StrId {.inline.} =
   ## `symBasename` as an id -- the one to compare identifiers by.
   p.symbols[id].name
 
-proc symVersionedBasename*(p: Pool; id: SymId): string =
-  ## The identifier AND its disambiguator, without key or module suffix:
-  ## `abc.12.Ikey.mod` gives `abc.12`. That is a name for the ROUTINE, not for
+func symVersionedBasename*(p: Pool; id: SymId): string =
+  ## The identifier with its disambiguator, without key or module suffix:
+  ## `abc.12.Ikey.mod` gives `abc.12`. That is a name for the routine, not for
   ## one instantiation of it -- `symWithoutModule` is the one that keeps the
   ## key. An atom that is not a symbol gives `""`.
   let s = p.symbols[id]
@@ -475,13 +475,13 @@ proc symVersionedBasename*(p: Pool; id: SymId): string =
     result.add '.'
     result.addInt s.disamb
 
-proc symIsInstantiation*(p: Pool; id: SymId): bool =
+func symIsInstantiation*(p: Pool; id: SymId): bool =
   ## Whether `id` carries a deduplication key -- the `Ikey` of
   ## `abc.12.Ikey.mod`, which every module needing that instantiation derives
   ## the same way. That is what makes `symWithoutModule` a cross-module
   ## identity for it and only for it.
   ##
-  ## ONE key, spelled the way nimony spells one: a name with two of them
+  ## A single key, spelled the way nimony spells one: a name with two of them
   ## (`foo.0.Ia.Ib.mod`) is not an instantiation of anything this toolchain
   ## minted, and nifasm merges symbols by this answer -- it once hand-rolled
   ## its own and merged such a name wrongly.
@@ -493,7 +493,7 @@ proc symIsInstantiation*(p: Pool; id: SymId): bool =
     if c == '.': return false
   result = true
 
-proc symWithoutModule*(p: Pool; id: SymId): string =
+func symWithoutModule*(p: Pool; id: SymId): string =
   ## `id` minus its module suffix: `abc.12.Ikey.mod` gives `abc.12.Ikey`, and a
   ## local symbol gives itself. For an instantiation this is the name every
   ## module that needs it arrives at independently, so it is the key to merge
@@ -508,8 +508,8 @@ proc symWithoutModule*(p: Pool; id: SymId): string =
     result.add '.'
     result.add p.strings[s.dedup]
 
-proc symSameEntity*(p: Pool; a, b: SymId): bool =
-  ## Whether two DIFFERENT symbols name the same entity seen from two modules:
+func symSameEntity*(p: Pool; a, b: SymId): bool =
+  ## Whether two distinct symbols name the same entity seen from two modules:
   ## both are instantiations and everything but the module suffix matches.
   if a == b: return true
   let sa = p.symbols[a]
@@ -517,31 +517,31 @@ proc symSameEntity*(p: Pool; a, b: SymId): bool =
   result = sa.dedup != StrId(0) and sa.dedup == sb.dedup and
            sa.name == sb.name and sa.disamb == sb.disamb
 
-proc symModule*(p: Pool; id: SymId): string {.inline.} =
+func symModule*(p: Pool; id: SymId): string {.inline.} =
   ## The module suffix of `id`, `""` when it is local. For the places that need
   ## the suffix as a string -- a table key, a file name, a `(strlit)` -- while
-  ## `sym(p, id).module` is what a COMPARISON should use.
+  ## `sym(p, id).module` is what a comparison should use.
   strOrEmpty(p, p.symbols[id].module)
 
-proc symIsLocal*(p: Pool; id: SymId): bool {.inline.} =
+func symIsLocal*(p: Pool; id: SymId): bool {.inline.} =
   ## Whether `id` has no module suffix. A question about the module, never
   ## about how many dots the spelling has: real names contain dots
   ## (`Pool.Obj`, `dollar`.CaseMode`, `..<`).
   p.symbols[id].module == StrId(0)
 
-proc symModuleIs*(p: Pool; id: SymId; suffix: string): bool =
+func symModuleIs*(p: Pool; id: SymId; suffix: string): bool =
   ## Whether `id` comes from the module `suffix`. Builds nothing.
   let m = p.symbols[id].module
   result = m != StrId(0) and p.strings[m] == suffix
 
-proc digitCount(x: int32): int {.inline.} =
+func digitCount(x: int32): int {.inline.} =
   result = 1
   var v = x div 10
   while v > 0:
     inc result
     v = v div 10
 
-proc symSpellingLen*(p: Pool; id: SymId): int =
+func symSpellingLen*(p: Pool; id: SymId): int =
   ## How long `symString` would be, without building it. The token writers ask
   ## only to decide whether the name fits inside the token itself.
   let s = p.symbols[id]
@@ -550,7 +550,7 @@ proc symSpellingLen*(p: Pool; id: SymId): int =
   if s.dedup != StrId(0): result += 1 + p.strings[s.dedup].len
   if s.module != StrId(0): result += 1 + p.strings[s.module].len
 
-proc symString*(p: Pool; s: NifSymbol): string =
+func symString*(p: Pool; s: NifSymbol): string =
   ## The spelling `s` would be interned under.
   result = p.strings[s.name]
   if s.disamb != NoDisamb:
@@ -563,7 +563,7 @@ proc symString*(p: Pool; s: NifSymbol): string =
     result.add '.'
     result.add p.strings[s.module]
 
-proc symString*(p: Pool; id: SymId): string {.inline.} =
+func symString*(p: Pool; id: SymId): string {.inline.} =
   ## The whole spelling of `id`. Builds a string, so it is for the places that
   ## genuinely need one -- the C mangler, error messages, serialization -- and
   ## never for asking a question the accessors above answer.
@@ -573,16 +573,16 @@ const
   DisambMax* = int(high(int32))
     ## Largest disambiguator `NifSymbol.disamb` can hold.
 
-proc parseDisamb*(s: string; start, len: int): int =
+func parseDisamb*(s: string; start, len: int): int =
   ## The value of the disambiguator spelled by `s[start ..< start+len]`, or -1
   ## when that is not how NIF spells a number:
   ##
   ## * digits only -- `p.0h107` names no `p` with a disambiguator;
-  ## * no leading zero -- `d.00` is a NAME, and deliberately so: no user symbol
+  ## * no leading zero -- `d.00` is a name, and deliberately so: no user symbol
   ##   can collide with a field the compiler injects (`typenav.DataField`);
   ## * small enough to fit the field.
   ##
-  ## A spelling that fails any of these keeps its tail inside the NAME, which is
+  ## A spelling that fails any of these keeps its tail inside the name, which is
   ## what lets every symbol round-trip through the pool unchanged. The reader's
   ## split-symbol path asks this too, so the two agree about the same bytes.
   if len == 0: return -1
@@ -603,8 +603,8 @@ type
     dedupStart, dedupLen: int
     moduleStart, moduleLen: int
 
-proc splitSpelling(s: string): Spelling =
-  ## The module is the LAST dot-separated component -- unless it STARTS with a
+func splitSpelling(s: string): Spelling =
+  ## The module is the last dot-separated component -- unless it starts with a
   ## digit, which makes it the disambiguator and the symbol local. `p.0h107` is
   ## a local whose disambiguator an inliner minted, not a symbol from a module
   ## called `0h107`.
@@ -649,7 +649,7 @@ proc splitSpelling(s: string): Spelling =
 proc symRecord*(p: Pool; s: string): NifSymbol =
   ## Take a spelling apart into the record the pool stores, interning each
   ## component. Every spelling round-trips: one whose disambiguator is not a
-  ## NUMBER keeps it inside the name (`NoDisamb`), so the reserved forms older
+  ## number keeps it inside the name (`NoDisamb`), so the reserved forms older
   ## artifacts carry (`_exit.sys.mod`, `p.0h107`) come back out unchanged.
   assert s.len == 0 or s[s.len-1] != '.',
     "a symbol reaches the pool with its module suffix expanded, never as `" & s & "`"
@@ -665,7 +665,7 @@ proc symRecord*(p: Pool; s: string): NifSymbol =
 
 proc symId*(p: Pool; s: string): SymId {.inline.} =
   ## Intern a symbol given its whole spelling. This is what the reader and the
-  ## deserializers have; code that MINTS a symbol should say what its parts are
+  ## deserializers have; code that mints a symbol should say what its parts are
   ## instead (the overload below).
   p.symbols.getOrIncl(symRecord(p, s))
 
@@ -680,7 +680,7 @@ proc symId*(p: Pool; name: string; disamb: int; module = ""; dedup = ""): SymId 
 proc symId*(p: Pool; s: NifSymbol): SymId {.inline.} =
   p.symbols.getOrIncl(s)
 
-proc isLocal*(s: NifSymbol): bool {.inline.} = s.module == StrId(0)
+func isLocal*(s: NifSymbol): bool {.inline.} = s.module == StrId(0)
 
 # ── The classic string-shaped view of the symbol pool ────────────────────
 #
@@ -688,12 +688,12 @@ proc isLocal*(s: NifSymbol): bool {.inline.} = s.module == StrId(0)
 # `BiTable[SymId, string]`, and ask it exactly four things:
 # `pool.syms.getOrIncl(name)`, `pool.syms[id]`, `pool.syms.getKeyId(name)` and
 # `poolSym(pool, id)`. That is the surface `lib/nifstreams.nim` exists to keep
-# working, and it must keep working THROUGH the flip (#2457): the pool stores
+# working, and it must keep working across the flip (#2457): the pool stores
 # `NifSymbol` records now, so `syms` is a view answering those questions with
 # `symId` / `symString`.
 #
 # Twelve files in `nim/compiler` import this library, and CI is the only place
-# they are COMPILED against it: its setup symlinks `nim/dist/nimony` to the
+# they are compiled against it: its setup symlinks `nim/dist/nimony` to the
 # nimony checkout, while a local Nim has a copy of its own. So a change to the
 # names below builds green here and red there -- keep them, or fix Nim first.
 #
@@ -702,8 +702,8 @@ proc isLocal*(s: NifSymbol): bool {.inline.} = s.module == StrId(0)
 
 type
   SymPool* = object
-    # NOT named `p`: the constructor below is written inside a template whose
-    # parameter would then substitute the FIELD name too, and the expansion
+    # Not named `p`: the constructor below is written inside a template whose
+    # parameter would then substitute the field name too, and the expansion
     # stops parsing.
     pool: Pool
 
@@ -719,15 +719,15 @@ template poolSym*(p: Pool; s: SymId): string = symString(p, s)
 proc getOrIncl*(s: SymPool; name: string): SymId {.inline.} =
   symId(s.pool, name)
 
-proc `[]`*(s: SymPool; id: SymId): string {.inline.} =
+func `[]`*(s: SymPool; id: SymId): string {.inline.} =
   symString(s.pool, id)
 
-proc len*(s: SymPool): int {.inline.} =
+func len*(s: SymPool): int {.inline.} =
   s.pool.symbols.len
 
 proc getKeyId*(s: SymPool; name: string): SymId =
   ## The id `name` already has, or `SymId(0)` when the pool does not hold it.
-  ## Looks up without interning ANYTHING: a component this pool never saw is
+  ## Looks up without interning anything: a component this pool never saw is
   ## proof the symbol is not in it, which is the answer the caller wanted.
   ensureIndexed s.pool.strings
   ensureIndexed s.pool.symbols
@@ -769,7 +769,7 @@ type
     bodyLen: int
 
 proc decRcAndFree(owner: CursorOwner) =
-  ## A proc, NOT a template and deliberately NOT `.inline`: this is the cold
+  ## A proc, not a template, and deliberately not `.inline`: this is the cold
   ## free path behind every `=destroy`/`=dup` hook. As a template it was
   ## expanded into the hooks' bodies, so the (correctly) `.inline` hooks
   ## dragged the whole ORC free machinery into every splice site — the single
@@ -789,7 +789,7 @@ proc decRcAndFree(owner: CursorOwner) =
 when defined(nimonyPlugin):
   # ── The plugin build's process-wide pools ──────────────────────────────
   #
-  # A nimony PLUGIN is an executable that transforms one tree in one tag
+  # A nimony plugin is an executable that transforms one tree in one tag
   # namespace, and `plugins.NifBuilder` is a plain alias for `TokenBuf`, so a
   # plugin author can hand the API a builder `createTree` never minted: an
   # object field, a `default(...)`, a `seq` slot. That API is public and stays
@@ -813,6 +813,9 @@ else:
   template defaultPool(): Pool = nil
   template defaultTags(): TagPool = nil
 
+# Deliberately procs: under `-d:nimonyPlugin` these consult the plugin's
+# fallback pools, which are module-level state. Keep them explicit until the
+# plugin-state design replaces the fallback globals.
 proc pool*(c: Cursor): Pool {.inline.} =
   ## Literals pool the cursor's underlying buffer was built against, or the
   ## plugin build's default (`nil` everywhere else) when it carries none.
@@ -831,7 +834,7 @@ proc escapeTagOf*(c: Cursor): TagId {.inline.} =
   ## also what a cursor with no tag pool at all answers, since "no escape space"
   ## is exactly what `TagId(0)` means.
   ##
-  ## Exists to be read WITHOUT `tags`. `tags` returns the pool BY VALUE, and a
+  ## Exists to be read without `tags`. `tags` returns the pool by value, and a
   ## `ref` returned by value is an owned temporary: ARC pairs every call with an
   ## incRef and a decRef, and the decRef has to carry the pool's whole destructor
   ## behind it — a `BiTable` of strings — so the one-line accessor lowers to
@@ -846,7 +849,7 @@ proc escapeTagOf*(c: Cursor): TagId {.inline.} =
     when defined(nimonyPlugin):
       if fallbackTags != nil: result = fallbackTags.escapeTag
 
-proc toUniqueId*(c: Cursor): int {.inline.} =
+func toUniqueId*(c: Cursor): int {.inline.} =
   ## A stable identity for the cursor's *position*: two cursors over the same
   ## buffer at the same token share it, distinct positions differ. Suitable as a
   ## `HashSet[int]`/`IntSet` key (e.g. type-traversal dedup). Not stable across
@@ -860,7 +863,7 @@ else:
   proc `=destroy`*(c: var Cursor) {.inline.} =
     if c.owner != nil: decRcAndFree(c.owner)
 
-proc `=wasMoved`*(c: var Cursor) {.inline.} =
+func `=wasMoved`*(c: var Cursor) {.inline.} =
   c.owner = nil
   c.p = nil
   c.rem = 0
@@ -881,18 +884,18 @@ proc `=dup`*(src: Cursor): Cursor {.nodestroy, inline.} =
 
 const nifcoreChecks* = defined(nifcoreChecks)
   ## Internal cursor invariants (`load`, `kind`) are checked only when this is
-  ## explicitly requested, NOT under plain `-d:release`.
+  ## explicitly requested, not under plain `-d:release`.
   ##
   ## `load` is the single most executed routine in the whole toolchain — every
   ## `kind`, `tokenWidth`, `combinedPayload` and literal decode bottoms out in
   ## it. Its two-condition assert was more than the check: it made `load`'s NIFC
-  ## body 131 tokens, over the inliner's 100-token bound, so `load` AND its
+  ## body 131 tokens, over the inliner's 100-token bound, so `load` and its
   ## callers stayed real calls — 28 instructions for `kind`, whose body is two.
   ## The invariant it guards (a cursor is non-nil and has tokens left) is an
   ## internal one: a violation is a nifcore bug, and every walk re-establishes it
   ## structurally. Build with `-d:nifcoreChecks` to get it back.
 
-proc load*(c: Cursor): NifToken {.inline.} =
+func load*(c: Cursor): NifToken {.inline.} =
   when nifcoreChecks:
     assert c.p != nil and c.rem > 0
   c.p[]
@@ -910,39 +913,39 @@ template advanceBy(c: var Cursor; n: int) =
   if c.rem > 0:
     c.rem = if c.rem >= advance: c.rem - advance else: 0
 
-proc cursorIsNil*(c: Cursor): bool {.inline.} = c.p == nil
+func cursorIsNil*(c: Cursor): bool {.inline.} = c.p == nil
 
-proc kind*(c: Cursor): NifKind {.inline.} =
+func kind*(c: Cursor): NifKind {.inline.} =
   ## Effective kind of the value at the cursor. Always one load + one
   ## mask — the cursor lands on the kinded token; any `ExtendedSuffix`
   ## sits *after* it and is only consulted when extended bits are needed.
   c.load.kind
 
-proc tokenWidth*(c: Cursor): int {.alwaysInline.} =
+func tokenWidth*(c: Cursor): int {.alwaysInline.} =
   ## Tokens occupied by the head of the current value — the kinded
   ## token plus any consecutive `ExtendedSuffix` tokens chained behind
-  ## it. NOT including a TagLit's body.
+  ## it. A TagLit's body is not included.
   ##
   ## Chains are unbounded in principle; in practice the writers in
   ## nifcore emit at most 2 suffixes (enough to cover int64/float64 /
   ## 47-bit jumps / 55-bit pool ids). The hot path — no suffix at all
   ## — is one peek + one branch.
   ##
-  ## Written as NESTED `if`s ending in `break`s rather than a `while` over a
-  ## conjunction, and deliberately WITHOUT a `noinline` slow-path helper.
+  ## Written as nested `if`s ending in `break`s rather than a `while` over a
+  ## conjunction, and deliberately without a `noinline` slow-path helper.
   ##
-  ## Do NOT give this one the hot/cold treatment `combinedPayload` gets, even
+  ## Do not give this one the hot/cold treatment `combinedPayload` gets, even
   ## though the two look alike. Measured on nifbench: splitting `combinedPayload`
-  ## is −0.68 % instructions, splitting THIS is **+6.5 M (a loss)**, and doing
+  ## is −0.68 % instructions, splitting this is **+6.5 M (a loss)**, and doing
   ## both is only −0.46 % — the loss here eats a third of the win there. The hot
   ## path returns a *constant*, so the call it saves is already the cheapest kind
   ## while the wrapper still costs a branch at all 10 M call sites. Reasons:
   ##  * a conjunction whose second operand contains a call cannot be handed to
   ##    the backend as branches, so it materialises a bool in an if/else
   ##    diamond — 9 x86 instructions and ~90 NIFC tokens for two compares;
-  ##  * factoring the chain walk into a helper made this routine a NON-LEAF,
+  ##  * factoring the chain walk into a helper made this routine a non-leaf,
   ##    and arkham then homes its locals in callee-saved registers and pushes
-  ##    them in the prologue on EVERY call, including the overwhelmingly common
+  ##    them in the prologue on every call, including the overwhelmingly common
   ##    no-suffix path. That cost more than the loop it removed (`parse` +8%).
   ##
   ## `{.alwaysInline.}` is load-bearing for the native backend. Hexer's
@@ -959,7 +962,7 @@ proc tokenWidth*(c: Cursor): int {.alwaysInline.} =
   ## on nimsem (128-invocation `check`, `-d:danger`): 55.320 G → 55.035 G Ir,
   ## **−0.51 %**, for +4 KB of image.
   ##
-  ## The two neighbours that looked like the same shape on nifbench do NOT
+  ## The two neighbours that looked like the same shape on nifbench do not
   ## survive this measurement — do not annotate them: `inc` on top of this one is
   ## −0.36 % (i.e. it gives back a third of the win, while nifbench said it added
   ## to it), and `rawLineInfo` is **+0.22 %, a loss** — it returns an aggregate
@@ -973,7 +976,7 @@ proc tokenWidth*(c: Cursor): int {.alwaysInline.} =
         if peekAhead(c, result).kind < ExtendedSuffix: break
         inc result
 
-proc combinedPayloadSlow(c: Cursor): uint64 {.noinline.} =
+func combinedPayloadSlow(c: Cursor): uint64 {.noinline.} =
   ## The suffix chain walk — see `tokenWidthSlow` for why it is `.noinline`.
   result = uint64(c.load.uoperand)
   var i = 1
@@ -988,11 +991,11 @@ proc combinedPayloadSlow(c: Cursor): uint64 {.noinline.} =
   assert not (c.rem > i and peekAhead(c, i).kind == ExtendedSuffix),
          "too many ExtendedSuffix tokens!"
 
-proc combinedPayload*(c: Cursor): uint64 {.alwaysInline.} =
+func combinedPayload*(c: Cursor): uint64 {.alwaysInline.} =
   ## Combine the kinded token's 28-bit payload with any chained
   ## ExtendedSuffix tokens. Each suffix supplies the next 28 high bits.
   ##
-  ## HOT PATH INLINE, COLD PATH OUT OF LINE. 7.3 M calls per nifbench run at 29
+  ## Hot path inline, cold path out of line. 7.3 M calls per nifbench run at 29
   ## instructions each, for a common case that is one load and one branch — 12
   ## of those 29 were callee-saved pushes and pops for registers only the chain
   ## walk uses. `{.alwaysInline.}` because the wrapper is 269 NIFC tokens once
@@ -1001,7 +1004,7 @@ proc combinedPayload*(c: Cursor): uint64 {.alwaysInline.} =
   ## wrapper stops being worth inlining. **Both pragmas are load-bearing.**
   ## nifbench −0.68 % instructions, self-hosted compiler unchanged.
   ##
-  ## `tokenWidth` looks like the same shape but must NOT get the same treatment
+  ## `tokenWidth` looks like the same shape but must not get the same treatment
   ## — see the measurement in its doc comment.
   if c.rem > 1 and peekAhead(c, 1).kind == ExtendedSuffix:
     result = combinedPayloadSlow(c)
@@ -1031,21 +1034,21 @@ const
   StrDataShift* = 3'u32                  ## bits 3..26 hold up to 3 bytes
   StrInlineMaxLen* = 3                   ## bytes that fit inline
 
-proc isInlineLit*(c: Cursor): bool {.inline.} =
+func isInlineLit*(c: Cursor): bool {.inline.} =
   ## True if a StrLit/Ident/Symbol/SymbolDef stores its bytes inline.
   (c.load.uoperand and StrInlineFlag) != 0'u32
 
-proc inlineStrLen(payload: uint32): int {.inline.} =
+func inlineStrLen(payload: uint32): int {.inline.} =
   int((payload shr StrLengthShift) and StrLengthMask)
 
-proc readInlineStr(payload: uint32): string =
+func readInlineStr(payload: uint32): string =
   let length = inlineStrLen(payload)
   result = newString(length)
   let chars = payload shr StrDataShift
   for i in 0 ..< length:
     result[i] = char((chars shr (uint32(i) * 8)) and 0xFF)
 
-proc strVal*(c: Cursor; pool: Pool): string =
+func strVal*(c: Cursor; pool: Pool): string =
   ## Decode a StrLit/Ident at the cursor into a `string`. Handles the
   ## inline-short path (no pool touch) and the pool-ref path (with or
   ## without an ExtendedSuffix extending the pool id).
@@ -1056,13 +1059,37 @@ proc strVal*(c: Cursor; pool: Pool): string =
   else:
     pool.strings[StrId(combinedPayload(c) shr 1)]
 
+func encodeInlineStrView(s: openArray[char]): uint32 {.inline.} =
+  result = StrInlineFlag or (uint32(s.len) shl StrLengthShift)
+  for i in 0 ..< s.len:
+    result = result or (uint32(byte(s[i])) shl (StrDataShift + uint32(i) * 8))
+
+func sameChars(a, b: openArray[char]): bool =
+  if a.len != b.len: return false
+  for i in 0 ..< a.len:
+    if a[i] != b[i]: return false
+  result = true
+
+func strEquals*(c: Cursor; pool: Pool; s: openArray[char]): bool {.inline.} =
+  ## The StrLit/Ident at `c` equals `s`. Compared in place: an inline literal
+  ## as its packed payload, a pooled one against the borrowed pool entry, so
+  ## no `string` is built.
+  checkKind c.kind in {StrLit, Ident}, "strEquals on ", c.kind
+  let payload = c.load.uoperand
+  if (payload and StrInlineFlag) != 0'u32:
+    result = inlineStrLen(payload) == s.len and payload == encodeInlineStrView(s)
+  else:
+    result = sameChars(pool.strings[StrId(combinedPayload(c) shr 1)], s)
+
 # The one-argument accessors below spell the pool lookup out rather than calling
-# `pool(c)`. `pool` returns the pool BY VALUE, and a `ref` returned by value is an
+# `pool(c)`. `pool` returns the pool by value, and a `ref` returned by value is an
 # owned temporary — ARC pairs the call with an incRef and a decRef, and the decRef
 # carries the `Pool`'s whole destructor (three `BiTable`s) behind it, for a pool
-# that outlives the program. Passed as an ARGUMENT the same field is borrowed and
+# that outlives the program. Passed as an argument the same field is borrowed and
 # costs nothing, so the branch is written here where the value is consumed
 # immediately. Same reasoning as `escapeTagOf`; measured together on nifbench.
+# Deliberately procs: under `-d:nimonyPlugin` they fall back to the module-level
+# pool globals, which the effect model cannot see.
 proc strVal*(c: Cursor): string {.inline.} =
   when defined(nimonyPlugin):
     if c.owner != nil and c.owner.pool != nil: strVal(c, c.owner.pool)
@@ -1071,6 +1098,15 @@ proc strVal*(c: Cursor): string {.inline.} =
     assert c.owner != nil and c.owner.pool != nil,
       "strVal on a cursor with no literals pool"
     strVal(c, c.owner.pool)
+
+proc strEquals*(c: Cursor; s: openArray[char]): bool {.inline.} =
+  when defined(nimonyPlugin):
+    if c.owner != nil and c.owner.pool != nil: strEquals(c, c.owner.pool, s)
+    else: strEquals(c, fallbackPool, s)
+  else:
+    assert c.owner != nil and c.owner.pool != nil,
+      "strEquals on a cursor with no literals pool"
+    strEquals(c, c.owner.pool, s)
 
 proc strId*(c: Cursor; pool: Pool): StrId =
   ## Stable pool id of the StrLit/Ident at `c` — the inverse of `strVal`.
@@ -1093,7 +1129,7 @@ proc strId*(c: Cursor): StrId {.inline.} =
       "strId on a cursor with no literals pool"
     strId(c, c.owner.pool)
 
-proc symName*(c: Cursor; pool: Pool): string =
+func symName*(c: Cursor; pool: Pool): string =
   checkKind c.kind in {Symbol, SymbolDef}, "symName on ", c.kind
   let payload = c.load.uoperand
   if (payload and StrInlineFlag) != 0'u32:
@@ -1142,17 +1178,24 @@ proc symId*(c: Cursor): SymId {.inline.} =
 # are gone. The reader's per-call cost is the same as before in the
 # common case (no suffix → one peek + one branch).
 
-proc valueWidth*(c: Cursor): int {.inline.} =
+func valueWidth*(c: Cursor): int {.inline.} =
   ## Tokens carrying value bits — the kinded token plus consecutive
   ## `ExtendedSuffix` tokens. Excludes trailing LineInfoLit (which
   ## `tokenWidth` does include for advance-past purposes). This is the
   ## width sign-extension wants for IntLit; it lines up exactly with
-  ## what `combinedPayload` chooses to OR together.
+  ## what `combinedPayload` chooses to `or` together.
   result = 1
   while c.rem > result and peekAhead(c, result).kind == ExtendedSuffix:
     inc result
 
-proc intVal*(c: Cursor): int64 {.inline.} =
+func sameAtom*(a, b: Cursor): bool {.inline.} =
+  ## Whether two atoms of the same pool are equal. A literal beyond 28 bits
+  ## spans several tokens, so comparing `load` alone is not enough: 268435457
+  ## and 1 start with the same token.
+  a.load == b.load and valueWidth(a) == valueWidth(b) and
+    combinedPayload(a) == combinedPayload(b)
+
+func intVal*(c: Cursor): int64 {.inline.} =
   assert c.kind == IntLit
   let width = uint32(valueWidth(c)) * PayloadBits      # 28, 56, or 84
   let combined = combinedPayload(c)
@@ -1162,26 +1205,26 @@ proc intVal*(c: Cursor): int64 {.inline.} =
     let shift = uint64(64'u32 - width)
     cast[int64](combined shl shift) shr shift          # sign-extend
 
-proc uintVal*(c: Cursor): uint64 {.inline.} =
+func uintVal*(c: Cursor): uint64 {.inline.} =
   assert c.kind == UIntLit
   combinedPayload(c)                                   # no sign extension
 
-proc floatVal*(c: Cursor): float64 {.inline.} =
+func floatVal*(c: Cursor): float64 {.inline.} =
   assert c.kind == FloatLit
   cast[float64](combinedPayload(c))
 
-proc charLit*(c: Cursor): char {.inline.} =
+func charLit*(c: Cursor): char {.inline.} =
   ## Returns the character stored in the `CharLit` at `c`.
   assert c.kind == CharLit
   char(c.load.uoperand)
 
 # TagLit accessors — the tag is always in the kinded token; the jump
 # extends via the suffix when present.
-proc cursorTagId*(c: Cursor): TagId {.inline.} =
+func cursorTagId*(c: Cursor): TagId {.inline.} =
   assert c.kind == TagLit
   c.load.rawTag
 
-proc cursorJump*(c: Cursor): uint64 {.alwaysInline.} =
+func cursorJump*(c: Cursor): uint64 {.alwaysInline.} =
   ## Body tokens following this TagLit. 19 bits if unsuffixed; with one
   ## ExtendedSuffix the field widens to 47 bits (further chaining would
   ## extend it further, but no plausible jump needs that). The unified
@@ -1192,7 +1235,7 @@ proc cursorJump*(c: Cursor): uint64 {.alwaysInline.} =
 
 # ── Line info reader ─────────────────────────────────────────────────────
 
-proc rawLineInfo*(c: Cursor): NifLineInfo =
+func rawLineInfo*(c: Cursor): NifLineInfo =
   ## Decode the `LineInfoLit` trailing the value at `c`, if present, returning
   ## a `FileId` (resolve against `pool.filenames`) plus line/col, and an
   ## optional `comment` `StrId` (a NIF `#…#` decoration; `StrId(0)` = none).
@@ -1244,14 +1287,14 @@ proc lineInfoFile*(c: Cursor): string =
 
 # ── inc / skip / into ────────────────────────────────────────────────────
 
-proc inc*(c: var Cursor) {.inline, nifAdvance.} =
+func inc*(c: var Cursor) {.inline, nifAdvance.} =
   ## Advance past the *head* of the current value (kinded token plus its
   ## suffix, if any). For a TagLit this lands at the first body token;
   ## use `skip` to jump past the whole subtree.
   assert c.rem != 0, "advancing past end of scope"
   advanceBy(c, tokenWidth(c))
 
-proc skip*(c: var Cursor) {.nifAdvance.} =
+func skip*(c: var Cursor) {.nifAdvance.} =
   ## Advance past the current value, including all descendants of a TagLit.
   if c.kind == TagLit:
     let span = int(tokenWidth(c).uint64 + c.cursorJump)
@@ -1264,7 +1307,7 @@ template hasMore*(c: Cursor): bool =
   ## sentinel: `rem` does all the work.
   c.rem > 0
 
-proc enterScope*(c: var Cursor): CursorScope =
+func enterScope*(c: var Cursor): CursorScope =
   ## Enters the current `TagLit` body and returns its saved outer bounds.
   ## Pair with `leaveScope` after consuming every child.
   assert c.load.kind == TagLit, "into requires cursor at TagLit"
@@ -1275,7 +1318,7 @@ proc enterScope*(c: var Cursor): CursorScope =
                            uint(headWidth) * sizeof(NifToken).uint)
   c.rem = result.bodyLen
 
-proc leaveScope*(c: var Cursor; scope: CursorScope) =
+func leaveScope*(c: var Cursor; scope: CursorScope) =
   ## Leaves a scope opened by `enterScope`.
   ## The cursor must have consumed the complete bounded body.
   assert c.rem == 0, "into: body did not consume all " & $scope.bodyLen &
@@ -1287,7 +1330,7 @@ proc leaveScope*(c: var Cursor; scope: CursorScope) =
           else:
             0
 
-proc sub*(c: Cursor): Cursor =
+func sub*(c: Cursor): Cursor =
   ## Read-only descent: returns a bounded cursor over the children of the
   ## `TagLit` at `c`, leaving `c` itself untouched. Use it for a throwaway
   ## walk of a node's body (`while result.hasMore: …`) where there is no dest
@@ -1297,15 +1340,15 @@ proc sub*(c: Cursor): Cursor =
   result = c
   discard enterScope(result)
 
-proc isEscapedBody(c: Cursor): bool {.noinline.} =
+func isEscapedBody(c: Cursor): bool {.noinline.} =
   ## The last conjunct of `isEscapedTag`, out of line. Reached only once the tag
-  ## at `c` IS the adapter's escape tag, which on nifbench is never: an adapter
+  ## at `c` is the adapter's escape tag, which on nifbench is never: an adapter
   ## that declares no escape space answers `TagId(0)` and the first conjunct is
   ## already false. Keeping the `sub` here is what lets the caller be spliced —
   ## `sub` enters a scope, so inlining this half would drag `enterScope` (and the
   ## temp cursor's destructor) into every site, and on AArch64 the call alone
-  ## forces a frame: `bl` delivers the return address in x30, so a proc holding
-  ## one anywhere must spill lr on every entry to reach a branch not taken.
+  ## forces a frame: `bl` delivers the return address in x30, so a routine
+  ## holding one anywhere must spill lr on every entry to reach a branch not taken.
   ##
   ## `c.load.kind == TagLit` is the caller's second conjunct and therefore a
   ## precondition here — it is what `sub`'s own assert wants.
@@ -1348,7 +1391,7 @@ template loopInto*(c: var Cursor; body: untyped) =
   into c:
     while c.hasMore: body
 
-proc leaveScopePartial*(c: var Cursor; scope: CursorScope) =
+func leaveScopePartial*(c: var Cursor; scope: CursorScope) =
   ## Leaves a scope opened by `enterScope` **without** requiring the body to
   ## have been fully consumed: rewinds to the scope head and skips the whole
   ## subtree. The early-out counterpart to `leaveScope`.
@@ -1397,7 +1440,7 @@ type
     tags*: TagPool                # tags (typically per-adapter)
 
 proc `=copy`(dest: var TokenBuf; src: TokenBuf) {.error.}
-proc `=wasMoved`(dest: var TokenBuf) {.nodestroy, inline.} =
+func `=wasMoved`(dest: var TokenBuf) {.nodestroy, inline.} =
   # `nodestroy`: this hook establishes the moved-from state and may run on
   # uninitialized storage (Nimony does not zero-init `result`), so the field
   # writes below must be raw stores — never destroy the prior (garbage) value.
@@ -1413,14 +1456,26 @@ when defined(nimAllowNonVarDestructor) and defined(gcDestructors):
   proc `=destroy`(dest: TokenBuf) {.inline.} =
     if dest.owner != nil: decRcAndFree(dest.owner)
     elif dest.data != nil: dealloc(dest.data)
+    # A custom `=destroy` replaces the field-wise one, so the owned fields
+    # must be released here. The cursor owner holds references of its own on
+    # both pools (`ensureOwner`), so cursors still outlive the buffer.
+    `=destroy`(dest.openTags)
+    `=destroy`(dest.pool)
+    `=destroy`(dest.tags)
 else:
   proc `=destroy`(dest: var TokenBuf) {.inline.} =
     if dest.owner != nil: decRcAndFree(dest.owner)
     elif dest.data != nil: dealloc(dest.data)
+    # A custom `=destroy` replaces the field-wise one, so the owned fields
+    # must be released here. The cursor owner holds references of its own on
+    # both pools (`ensureOwner`), so cursors still outlive the buffer.
+    `=destroy`(dest.openTags)
+    `=destroy`(dest.pool)
+    `=destroy`(dest.tags)
 
 template requirePools*(b: var TokenBuf) =
   ## A buffer the interning builders and the cross-pool copy are about to write
-  ## through must carry both of its pools. They are THREADED in at construction
+  ## through must carry both of its pools. They are threaded in at construction
   ## (`createTokenBuf` / `initTokenBuf`) and never invented here: a literals
   ## pool decides what a token's payload id means and a tag pool is the
   ## buffer's whole kind space, so substituting a fresh one for either silently
@@ -1437,6 +1492,8 @@ template requirePools*(b: var TokenBuf) =
   assert b.pool != nil, "TokenBuf has no literals pool"
   assert b.tags != nil, "TokenBuf has no tag pool"
 
+# Deliberately a proc: the host allocator is a side effect even though
+# Nimony's allocation effect is allowed in a `func`.
 proc createTokenBuf*(cap = 16; sharedPool: Pool = nil;
                      sharedTags: TagPool = nil): TokenBuf =
   ## Mint a new buffer. Pass `sharedPool` to thread a single literals
@@ -1445,8 +1502,8 @@ proc createTokenBuf*(cap = 16; sharedPool: Pool = nil;
   ## tag namespace — adapters typically create their own fresh
   ## `TagPool` per buffer so `cast[Enum](c.cursorTagId.uint32)` lines
   ## up with the adapter's enum ordinals.
-  # `cap == 0` must NOT reach `alloc(0)`: Nim's allocator maps a zero-sized
-  # request to size class 0, which hands the SAME address to every caller and
+  # `cap == 0` must not reach `alloc(0)`: Nim's allocator maps a zero-sized
+  # request to size class 0, which hands the same address to every caller and
   # (on Nim <= 2.2.x) releases the whole page on the first `dealloc` — every
   # other live zero-cap buffer is then a dangling pointer into a recycled page.
   let cap = max(cap, 1)
@@ -1457,25 +1514,25 @@ proc createTokenBuf*(cap = 16; sharedPool: Pool = nil;
     tags: (if sharedTags != nil: sharedTags else: newTagPool())
   )
 
-proc initTokenBuf*(sharedPool: Pool; sharedTags: TagPool): TokenBuf {.inline.} =
-  ## A buffer bound to `sharedPool`/`sharedTags` that owns NO storage yet — the
+func initTokenBuf*(sharedPool: Pool; sharedTags: TagPool): TokenBuf {.inline.} =
+  ## A buffer bound to `sharedPool`/`sharedTags` that owns no storage yet — the
   ## first `add` allocates it. This is what an object field, a `seq` slot or any
   ## other buffer that used to be spelled `default(TokenBuf)` must be
   ## initialized with: the tag pool is a buffer's whole kind space, so it is
-  ## THREADED in at construction and never fallen back to.
+  ## threaded in at construction and never fallen back to.
   TokenBuf(data: nil, len: 0, cap: 0, pool: sharedPool, tags: sharedTags)
 
 proc adoptForeignTokens*(data: pointer; count: int;
                          sharedPool: Pool = nil; sharedTags: TagPool = nil): TokenBuf =
-  ## Build a buffer whose `count` tokens are BORROWED from `data` (e.g. an mmap'd
+  ## Build a buffer whose `count` tokens are borrowed from `data` (e.g. an mmap'd
   ## `.bif` region) rather than copied into a heap allocation — a zero-copy load.
-  ## The buffer reads like any other. It NEVER frees `data`: the block is handed to
-  ## an eagerly-created cursor owner seeded with an EXTRA, permanent reference
+  ## The buffer reads like any other. It never frees `data`: the block is handed to
+  ## an eagerly-created cursor owner seeded with an extra, permanent reference
   ## (`rc = 2` = the buffer's own ref plus one keep-alive), so `decRcAndFree` never
   ## reaches 0 and never `dealloc`s the borrowed storage. A *mutation* still works
   ## unchanged: because the owner is shared (`rc > 1`), `prepareMutation` forks a
   ## private heap copy and abandons the borrowed block — no special-casing anywhere
-  ## else. The buffer does NOT own the mapping's lifetime: `data` must stay valid
+  ## else. The buffer does not own the mapping's lifetime: `data` must stay valid
   ## (and aligned for `NifToken`, 4 bytes) for as long as the buffer or any cursor
   ## over it lives. The caller keeps the backing store resident — typically for the
   ## whole process; an mmap left mapped costs only address space, reclaimed at exit.
@@ -1499,9 +1556,9 @@ proc adoptForeignTokens*(data: pointer; count: int;
   GC_ref(result.owner.tags)
   result.owner.rc = 2
 
-proc len*(b: TokenBuf): int {.inline.} = b.len
+func len*(b: TokenBuf): int {.inline.} = b.len
 
-proc `[]`*(b: TokenBuf; i: int): NifToken {.inline.} =
+func `[]`*(b: TokenBuf; i: int): NifToken {.inline.} =
   assert i >= 0 and i < b.len
   b.data[i]
 
@@ -1527,7 +1584,7 @@ proc prepareMutation*(b: var TokenBuf) {.inline.} =
       b.owner = nil
       b.data = newData
 
-proc expectUnique*(b: var TokenBuf) {.inline.} =
+func expectUnique*(b: var TokenBuf) {.inline.} =
   when defined(debug):
     assert b.owner == nil or b.owner.rc == 1,
       "TokenBuf has live cursors; missing endRead before mutation"
@@ -1562,7 +1619,7 @@ proc shrink*(b: var TokenBuf; newLen: int) =
     b.openTags.setLen b.openTags.len - 1
   b.len = newLen
 
-proc rawTokenPtr*(b: TokenBuf): pointer {.inline.} =
+func rawTokenPtr*(b: TokenBuf): pointer {.inline.} =
   ## Pointer to the first token word; `len(b) * sizeof(NifToken)` bytes follow.
   b.data
 
@@ -1577,7 +1634,7 @@ proc growRawUninit*(b: var TokenBuf; count: int): pointer =
   b.len = count
   b.data
 
-proc subtreeWidth*(c: Cursor): int =
+func subtreeWidth*(c: Cursor): int =
   ## Total tokens occupied by the value at `c` (head + body).
   if c.kind == TagLit:
     int(tokenWidth(c).uint64 + c.cursorJump)
@@ -1610,7 +1667,7 @@ proc replace*(dest: var TokenBuf; by: Cursor; pos: int) =
 
 proc insert*(dest: var TokenBuf; src: TokenBuf; pos: int) =
   ## Splice `src`'s tokens into `dest` at index `pos` (raw). Enclosing sealed
-  ## scopes' jumps are NOT adjusted — the caller must `widenSealed` them.
+  ## scopes' jumps are not adjusted — the caller must `widenSealed` them.
   assert pos >= 0 and pos <= dest.len
   let n = src.len
   if n == 0: return
@@ -1675,7 +1732,7 @@ proc addCharLit*(b: var TokenBuf; c: char) {.inline, nifEmits: "LIT".} =
   ## Appends a character literal.
   b.add charToken(c)
 
-proc encodeInlineStr(s: string): uint32 {.inline.} =
+func encodeInlineStr(s: string): uint32 {.inline.} =
   ## Pack up to 3 bytes of `s` into the inline-string layout.
   result = StrInlineFlag or (uint32(s.len) shl StrLengthShift)
   for i in 0 ..< s.len:
@@ -1696,11 +1753,6 @@ template addStringLike(b: var TokenBuf; kind: NifKind; s: string; pool: untyped)
 proc addStrLit*(b: var TokenBuf; s: string) {.nifEmits: "LIT".} =
   ## Appends a string literal, using inline storage when possible.
   addStringLike(b, StrLit, s, b.pool.strings)
-
-proc encodeInlineStrView(s: openArray[char]): uint32 {.inline.} =
-  result = StrInlineFlag or (uint32(s.len) shl StrLengthShift)
-  for i in 0 ..< s.len:
-    result = result or (uint32(byte(s[i])) shl (StrDataShift + uint32(i) * 8))
 
 proc addStrLit*(b: var TokenBuf; s: openArray[char]) {.nifEmits: "LIT".} =
   ## Appends a string literal taken straight from a byte view. For a parser
@@ -1723,7 +1775,7 @@ proc addIdent*(b: var TokenBuf; s: string) {.nifEmits: "Y".} =
   addStringLike(b, Ident,  s, b.pool.strings)
 
 template addSymLike(b: var TokenBuf; kind: NifKind; s: string) =
-  ## `addStringLike` for the SYMBOL pool, which does not take a spelling: the
+  ## `addStringLike` for the symbol pool, which does not take a spelling: the
   ## pool stores the taken-apart form, so interning goes through `symId`.
   requirePools(b)
   if s.len <= StrInlineMaxLen:
@@ -1753,10 +1805,10 @@ proc addInternedSymbol(b: var TokenBuf; kind: NifKind; id: SymId) =
     b.add NifToken(toX(kind, lowBits(payload)))
     addSuffixIfNeeded(b, payload)
 
-proc internedSymToken*(p: Pool; kind: NifKind; id: SymId): NifToken =
+func internedSymToken*(p: Pool; kind: NifKind; id: SymId): NifToken =
   ## The single token `addSymUse` / `addSymDef` would emit for `id`: inline when
   ## the name fits in `StrInlineMaxLen` bytes, a pool ref otherwise. Patching a
-  ## Symbol/SymbolDef token IN PLACE must go through this — a raw `symToken` for
+  ## Symbol/SymbolDef token in place must go through this — a raw `symToken` for
   ## a short name gives one symbol two different payloads within a tree, which
   ## breaks the same-string ⇒ same-payload invariant the writer rule
   ## establishes (and hence every payload-level equality test).
@@ -1789,14 +1841,14 @@ template emitChained(b: var TokenBuf; kind: NifKind; bits: uint64) =
       b.add extendedSuffixToken(uint32(bits shr (PayloadBits * 2)))
 
 proc addIntLit*(b: var TokenBuf; v: int64) {.nifEmits: "LIT".} =
-  ## Pure inline. Writer picks the shortest carrier whose SIGNED width holds `v`:
+  ## Pure inline. Writer picks the shortest carrier whose signed width holds `v`:
   ##   28-bit (one token)    for v in [-2^27, 2^27),
   ##   56-bit (two tokens)   for v in [-2^55, 2^55),
   ##   84-bit (three tokens) otherwise.
-  ## The token COUNT must follow the chosen *signed* width, not `v`'s unsigned
+  ## The token count must follow the chosen *signed* width, not `v`'s unsigned
   ## magnitude: a positive `v` whose top carrier bit is set (e.g. 2^27 ≤ v < 2^28)
   ## still needs the wider carrier, or the reader's sign-extend-from-width would
-  ## read it back negative. (Hence this does NOT go through `emitChained`, which
+  ## read it back negative. (Hence this does not go through `emitChained`, which
   ## trims by magnitude — correct for unsigned/float, wrong for signed.)
   let bits = cast[uint64](v)
   b.add NifToken(toX(IntLit, uint32(bits and uint64(PayloadMask))))
@@ -1857,6 +1909,62 @@ proc reopenLastTree*(b: var TokenBuf; pos: int) =
   assert b.data[pos].kind == TagLit, "reopenLastTree: no TagLit at pos"
   b.openTags.add pos
 
+proc spliceJumpSuffix(b: var TokenBuf; p: int; count: uint64) =
+  ## The TagLit at `p` has no jump suffix yet but its body `count` is too big
+  ## for the 19-bit jump field. Splice a jump `ExtendedSuffix` immediately
+  ## after the TagLit (before any line-info suffix), shifting the rest right by
+  ## one. The TagLit keeps the low 19 bits of `count`; the suffix carries the
+  ## high bits. `tokenWidth` already counts that spliced suffix as head, so the
+  ## jump still encodes just the body `count` (no +1). Every position past `p`
+  ## moves by one: the head's own line info, and anything a caller recorded
+  ## inside the subtree before this point.
+  let highBits = uint32(count shr JumpBits)
+  let lowBits  = uint32(count and uint64(InlineJumpCap))
+  assert highBits <= PayloadMask,
+         "subtree exceeds 47-bit jump (size " & $count & ")"
+  ensureCap(b)
+  # Shift [p+1 .. b.len-1] right by one to make a hole at p+1.
+  for i in countdown(b.len, p + 2):
+    b.data[i] = b.data[i - 1]
+  inc b.len
+  b.data[p].setJump lowBits
+  b.data[p + 1] = extendedSuffixToken(highBits)
+  # Tags still open past `p` moved with the shift. (`closeTag` has none: the
+  # tag it seals is the innermost open one, its ancestors all sit before `p`.)
+  for k in 0 ..< b.openTags.len:
+    if b.openTags[k] > p: inc b.openTags[k]
+
+func sealedJumpAt*(b: TokenBuf; pos: int): uint64 =
+  ## Body tokens of the sealed TagLit at `pos`, read straight from the buffer
+  ## (no cursor, so a following `setSealedJump` does not copy-on-write).
+  assert b.data[pos].kind == TagLit, "sealedJumpAt: no TagLit at pos"
+  result = uint64(uint32(b.data[pos]) shr JumpShift)
+  if pos + 1 < b.len and b.data[pos + 1].kind == ExtendedSuffix:
+    result = result or (uint64(b.data[pos + 1].uoperand) shl JumpBits)
+
+proc setSealedJump*(b: var TokenBuf; pos: int; jump: uint64): int =
+  ## Rewrite the jump of the sealed TagLit at `pos` to `jump` body tokens,
+  ## whatever its current encoding: inline, or widened by a jump
+  ## `ExtendedSuffix`. Returns the number of tokens spliced into the head
+  ## (0 or 1) — a 1 means every position past `pos` moved, and every sealed
+  ## scope enclosing `pos` grew by one more token.
+  if b.owner != nil: prepareMutation(b)
+  assert b.data[pos].kind == TagLit, "setSealedJump: no TagLit at pos"
+  result = 0
+  if pos + 1 < b.len and b.data[pos + 1].kind == ExtendedSuffix:
+    let highBits = uint32(jump shr JumpBits)
+    assert highBits <= PayloadMask,
+           "subtree exceeds 47-bit jump (size " & $jump & ")"
+    # Keep the suffix even if the high bits drop to zero: removing it would
+    # move positions the other way, and a zero suffix decodes the same.
+    b.data[pos].setJump uint32(jump and uint64(InlineJumpCap))
+    b.data[pos + 1] = extendedSuffixToken(highBits)
+  elif jump <= uint64(InlineJumpCap):
+    b.data[pos].setJump uint32(jump)
+  else:
+    spliceJumpSuffix(b, pos, jump)
+    result = 1
+
 proc closeTag*(b: var TokenBuf) {.nifCloses.} =
   ## Seal the most recently opened tag.
   if b.owner != nil: prepareMutation(b)
@@ -1873,24 +1981,7 @@ proc closeTag*(b: var TokenBuf) {.nifCloses.} =
   if count <= uint64(InlineJumpCap):
     b.data[p].setJump uint32(count)
   else:
-    # Body too big for the 19-bit jump field. Splice a jump `ExtendedSuffix`
-    # immediately after the TagLit (before any line-info suffix), shifting the
-    # rest right by one. The TagLit keeps the low 19 bits of `count`; the
-    # suffix carries the high bits. `tokenWidth` already counts that spliced
-    # suffix as head, so the jump still encodes just the body `count` (no +1).
-    # Still-open outer ancestors have positions < p, so their stored positions
-    # stay valid — they see the extra token in their own count when they close.
-    let highBits = uint32(count shr JumpBits)
-    let lowBits  = uint32(count and uint64(InlineJumpCap))
-    assert highBits <= PayloadMask,
-           "subtree exceeds 47-bit jump (size " & $count & ")"
-    ensureCap(b)
-    # Shift [p+1 .. b.len-1] right by one to make a hole at p+1.
-    for i in countdown(b.len, p + 2):
-      b.data[i] = b.data[i - 1]
-    inc b.len
-    b.data[p].setJump lowBits
-    b.data[p + 1] = extendedSuffixToken(highBits)
+    spliceJumpSuffix(b, p, count)
 
 template buildTree*(b: var TokenBuf; tag: TagId; body: untyped) =
   b.openTag tag
@@ -1912,7 +2003,7 @@ proc ensureOwner(b: var TokenBuf) {.inline.} =
     GC_ref(b.owner.tags)
     b.owner.rc = 1
 
-proc unclosedTagPositions*(b: TokenBuf): seq[int] =
+func unclosedTagPositions*(b: TokenBuf): seq[int] =
   ## Debug helper: build-time stack of still-open TagLit positions.
   b.openTags
 
@@ -1924,7 +2015,7 @@ proc beginRead*(b: var TokenBuf): Cursor =
                   p: addr(b.data[0]),
                   rem: b.len)
 
-proc childCursor*(c: Cursor): Cursor =
+func childCursor*(c: Cursor): Cursor =
   ## Returns a bounded cursor over the children of the `TagLit` at `c`.
   ## The input cursor is not advanced.
   assert c.kind == TagLit, "childCursor requires cursor at TagLit"
@@ -1958,7 +2049,7 @@ proc cursorTailAt*(b: var TokenBuf; i: int): Cursor =
                        uint(i) * sizeof(NifToken).uint),
                   rem: b.len - i)
 
-proc cursorToPosition*(b: TokenBuf; c: Cursor): int {.inline.} =
+func cursorToPosition*(b: TokenBuf; c: Cursor): int {.inline.} =
   ## Token index of `c` within `b` (inverse of `cursorAt`). Stable key for
   ## per-expression tables (e.g. a register allocator's location map).
   (cast[int](c.p) - cast[int](b.data)) div sizeof(NifToken)
@@ -1996,26 +2087,21 @@ proc `+!`*(c: Cursor; diff: int): Cursor {.inline.} =
     inc c.owner.rc
     result.owner = c.owner
 
-proc hasCurrentToken*(c: Cursor): bool {.inline.} =
+func hasCurrentToken*(c: Cursor): bool {.inline.} =
   ## True if `c` points at a readable token (pointer + bound check). Prefer
   ## `hasMore` in regular traversal; this survives malformed input.
   c.p != nil and c.rem > 0
 
-proc unsafeDec*(c: var Cursor) {.inline.} =
+func unsafeDec*(c: var Cursor) {.inline.} =
   ## Move one token backwards (no bounds check). Only valid on a cursor known
   ## to sit past a real token; used by backward scans over a raw buffer.
   c.p = cast[ptr NifToken](cast[uint](c.p) - sizeof(NifToken).uint)
   inc c.rem
 
-proc peekPastEnd*(n: Cursor): Cursor =
-  ## A loosely-bounded cursor at the token following the fully-consumed bounded
-  ## scope `n` (`rem == 0`; the close is implicit). Read-only peek at a sibling
-  ## the caller KNOWS exists.
-  result = n
-  result.rem = high(int)
-
+# Deliberately a proc: under `-d:nimonyPlugin` it compares against the
+# module-level fallback pools when the cursor carries none.
 proc sharesPools*(c: Cursor; p: Pool; t: TagPool): bool {.inline.} =
-  ## `p == c.pool and t == c.tags`, WITHOUT materializing either of the cursor's
+  ## `p == c.pool and t == c.tags`, without materializing either of the cursor's
   ## pools. `pool`/`tags` return a `ref` by value, which is an owned temporary —
   ## an incRef, a decRef, and the pool's whole destructor behind the decRef — so
   ## the fast-path test in `addSubtree`, whose entire job is to compare two
@@ -2055,7 +2141,7 @@ proc addAcrossPools(dest: var TokenBuf; c: var Cursor;
   ## The trailing `LineInfoLit` is part of the head's width (skipped by
   ## `c.inc`), so it is re-emitted explicitly via `appendLineInfo`.
   ##
-  ## The source pools are THREADED, not re-read: they are the same for every node
+  ## The source pools are threaded, not re-read: they are the same for every node
   ## of one subtree, and `let srcPool = c.pool` at each level cost an owned `ref`
   ## — an incRef, a decRef, and the pool's destructor behind the decRef — per
   ## token. The public wrapper below reads them once.
@@ -2087,7 +2173,7 @@ proc addAcrossPools(dest: var TokenBuf; c: var Cursor;
     assert false, "reader-level lexical kind cannot appear in a token buffer"
 
 proc addSubtree*(dest: var TokenBuf; c: Cursor) {.nifEmits: "Any".} =
-  ## Copy the subtree rooted at `c` into `dest`. When both pools AND
+  ## Copy the subtree rooted at `c` into `dest`. When both pools and
   ## both tag pools match, this is a single bulk `copyMem`; otherwise
   ## the source's literals and tag names are re-interned into `dest`'s
   ## pools token-by-token. Callers don't need to know which case applies.
@@ -2101,10 +2187,10 @@ proc addSubtree*(dest: var TokenBuf; c: Cursor) {.nifEmits: "Any".} =
     dest.len += n
   else:
     assert c.pool != nil and c.tags != nil
-    # Read the source pools ONCE for the whole subtree and hand them down; see
+    # Read the source pools once for the whole subtree and hand them down; see
     # `addAcrossPools`. These two are still owned locals — a mutable `c` may not
     # be passed alongside anything read out of it — but that is now one
-    # incRef/decRef pair per SUBTREE where it used to be one per token.
+    # incRef/decRef pair per subtree where it used to be one per token.
     let srcPool = c.pool
     let srcTags = c.tags
     var cc = c
@@ -2422,7 +2508,7 @@ when isMainModule:
     let doc = b.pool.strings.getOrIncl("## a doc comment")
     # comment on a head whose position would fit the common layout → forced wide
     b.addStrLit "x";          b.appendLineInfo f, 10'i32, 4'i32, doc
-    # comment alongside a value that has its OWN ExtendedSuffix chain
+    # comment alongside a value that has its own ExtendedSuffix chain
     b.addIntLit 1'i64 shl 40; b.appendLineInfo f, 11'i32, 2'i32, doc
     # line info without a comment still reports comment 0
     b.addStrLit "y";          b.appendLineInfo f, 12'i32, 1'i32

@@ -13,6 +13,10 @@ proc setup*(filename: string) =
 proc teardown*() =
   close(outp)
 
+proc raised*() =
+  write stderr, "the evaluation raised an exception"
+  quit 1
+
 # all atoms must start with a space, keeps the logic simple
 
 proc writeNifFloat*(f: float) =
@@ -29,11 +33,11 @@ proc writeNifFloat*(f: float) =
       if buf[i] == 'e': buf[i] = 'E'
     write(outp, buf)
 
-proc writeNifInt*(i: int) =
+proc writeNifInt*(i: int64) =
   write(outp, " ")
   write(outp, i)
 
-proc writeNifUInt*(u: uint) =
+proc writeNifUInt*(u: uint64) =
   write(outp, " ")
   write(outp, u)
   write(outp, "u")
@@ -76,10 +80,19 @@ proc writeNifStr*(s: string) =
       write(outp, c)
   write(outp, "\"")
 
+proc writeNifCstr*(s: nil cstring) =
+  ## Writes a `cstring` like the string literal it stands for: the const it
+  ## initializes supplies the type.
+  if s == nil:
+    write(outp, "(nil)")
+  else:
+    writeNifStr($s)
+
 proc writeNifSymbol*(s: string) =
+  write(outp, " ")
   if s.len > 0:
     let c = s[0]
-    if c in {'.', '0'..'9', '+', '-', '~'} or c.needsEscape:
+    if c in {' ', '.', '0'..'9', '+', '-', '~'} or c.needsEscape:
       escape c
     else:
       write(outp, c)
