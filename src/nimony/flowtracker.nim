@@ -256,7 +256,8 @@ func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot]
 func isDescriptorLoan(b: BorrowInfo): bool {.inline.} =
   ## Iterator guards, call effects, allocation identities and borrows
   ## carried in fields have their own lifetimes.
-  b.onCall == NoCallEffect and not b.refOrigin and not b.loopOnly and b.slots.len == 0
+  b.ptrKind == NoPointer and b.onCall == NoCallEffect and not b.refOrigin and
+    not b.loopOnly and b.slots.len == 0
 
 func endViewRead*(x: var Borrows; holder: SymId) =
   for i in countdown(x.s.high, 0):
