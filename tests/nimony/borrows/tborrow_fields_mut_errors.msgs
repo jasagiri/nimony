@@ -1,0 +1,11 @@
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(9, 12) Error: a scoped var field cannot be copied, captured or passed as a holder
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(14, 11) Error: a local borrowed by a var field can only be used through that field
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(15, 3) Error: a local borrowed by a var field can only be used through that field
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(16, 33) Error: a local borrowed by a var field can only be used through that field
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(17, 14) Error: a scoped var field cannot be copied, captured or passed as a holder
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(21, 13) Error: a scoped var field cannot be copied, captured or passed as a holder
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(26, 33) Error: a var field needs a local let with a single scalar field borrowing a local var
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(28, 34) Error: a var field needs a local let with a single scalar field borrowing a local var
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(29, 29) Error: a var field needs a local let with a single scalar field borrowing a local var
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(31, 38) Error: a var field needs a local let with a single scalar field borrowing a local var
+tests/nimony/borrows/tborrow_fields_mut_errors.nim(40, 29) Error: a var field needs a local let with a single scalar field borrowing a local var

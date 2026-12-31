@@ -586,7 +586,7 @@ proc sharesViews*(typ: Cursor): bool =
   ## Two copies of such a value lead to the same object, so a view stored
   ## through one of them is seen through the other.
   var visited = initHashSet[SymId]()
-  result = reachesView(skipModifier(typ), visited, viaRef = true)
+  result = reachesView(skipModifierAndOwned(typ), visited, viaRef = true)
 
 proc ownsViews*(n: Cursor): bool =
   ## A value that owns what it consists of, such as a seq of views or an

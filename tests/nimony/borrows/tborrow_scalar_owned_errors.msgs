@@ -1,0 +1,5 @@
+tests/nimony/borrows/tborrow_scalar_owned_errors.nim(15, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_scalar_owned_errors.nim(18, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_scalar_owned_errors.nim(33, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_scalar_owned_errors.nim(34, 3) Error: 'c' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_scalar_owned_errors.nim(35, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]

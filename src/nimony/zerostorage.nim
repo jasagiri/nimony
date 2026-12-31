@@ -203,6 +203,7 @@ proc zeroedStorage*(moduleTypes: Table[SymId, Cursor]; typ: Cursor; depth = 0): 
         # object is walked branch by branch, which over-reports rather than
         # under-reports -- the branch that is not taken still occupies the
         # storage.
+        if field.typ.typeKind in {LentT, MutT}: return IsNil
         result = zeroedStorage(moduleTypes, field.typ, depth+1)
         if result != IsAValue: return
       else:
