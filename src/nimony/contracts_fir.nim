@@ -6216,6 +6216,9 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
 proc recordRaiseBorrow(c: var FirContext; b: BorrowInfo) =
   ## Only holders outside the protected scope survive into its handlers.
   if b.borrower in c.p.tries[^1].locals: return
+  if b.refOrigin:
+    c.p.tries[^1].raised.incl b
+    return
   let root = locRootSym(c, b.loc)
   if root notin c.p.tries[^1].locals:
     c.p.tries[^1].raised.incl b
@@ -7001,17 +7004,30 @@ func matchingSlots(a, b: openArray[BorrowSlot]): bool =
   result = true
 
 proc refOrigins(c: var FirContext; value: Cursor): seq[Cursor] =
-  ## Keep allocation sites across copies and joins. Separate constructors
-  ## may point into the same array without sharing a mutable descriptor.
+  ## A call can return a new ref or forward its first argument. Keep
+  ## both possibilities. Two calls on the same array still need not
+  ## share a mutable descriptor.
   result = @[]
   var src = value
-  if src.isSymbol and src.symId in c.p.inlineVars:
-    src = c.p.inlineVars.getOrQuit(src.symId)
-  if src.exprKind in {NewobjX, NewrefX}:
-    result.add src
-  elif src.isSymbol:
-    for b in c.p.flow.borrows:
-      if b.refOrigin and b.borrower == src.symId: result.add b.loc
+  for depth in 0 ..< 64:
+    if src.isSymbol:
+      if src.symId in c.p.inlineVars:
+        src = c.p.inlineVars.getOrQuit(src.symId)
+        continue
+      for b in c.p.flow.borrows:
+        if b.refOrigin and b.borrower == src.symId: result.add b.loc
+    elif src.exprKind in CallKinds:
+      result.add src
+      var arg = src.childCursor
+      skip arg
+      if not arg.hasMore: break
+      if arg.exprKind == HaddrX: arg = arg.childCursor
+      if not isViewRef(skipModifier(getType(c.typeCache, arg))): break
+      src = arg
+      continue
+    elif src.exprKind in {NewobjX, NewrefX}:
+      result.add src
+    break
 
 proc rememberRef(c: var FirContext; name: SymId; origins: openArray[Cursor]) =
   for site in origins:
@@ -9339,7 +9355,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
         skip m
       var escaping, closed, saved: seq[BorrowInfo] = @[]
       for b in c.p.flow.borrows:
-        if b.borrower in dying: continue
+        if b.borrower in dying or b.refOrigin: continue
         if b.onCall == CallsOnCall and locRootSym(c, b.loc) in dying:
           saveCapturedCalls(c, b, dying, saved)
           closed.add b
