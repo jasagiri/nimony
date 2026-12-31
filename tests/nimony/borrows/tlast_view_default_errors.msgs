@@ -1,0 +1,1 @@
+tests/nimony/borrows/tlast_view_default_errors.nim(7, 3) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]

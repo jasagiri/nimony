@@ -140,6 +140,7 @@ type
 
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
+    childView*: int    ## reslice call identity, for active mutable parent checks
     loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
     refOrigin*: bool   ## loc is an allocation site this local ref can designate
     onCall*: CallEffect  ## checked only on invoking the holder
@@ -163,7 +164,7 @@ type
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
     a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and
-    a.onCall == b.onCall and a.slots == b.slots
+    a.onCall == b.onCall and a.slots == b.slots and a.childView == b.childView
 
 func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
   result = -1
@@ -239,6 +240,23 @@ func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot]
         borrowRelation(x.s[i].slots, slots) == CoversBorrow:
       x.delAt i
     else: inc i
+
+func isDescriptorLoan(b: BorrowInfo): bool {.inline.} =
+  ## Iterator guards, call effects, allocation identities and borrows
+  ## carried in fields have their own lifetimes.
+  b.onCall == NoCallEffect and not b.refOrigin and not b.loopOnly and b.slots.len == 0
+
+func endViewRead*(x: var Borrows; holder: SymId) =
+  for i in countdown(x.s.high, 0):
+    let b = x.s[i]
+    if b.borrower == holder and b.isDescriptorLoan: x.delAt i
+
+func endDeadViews*(x: var Borrows; candidates, live: HashSet[SymId]) =
+  ## Inspect the active loans only, recording removals for branch rollback.
+  for i in countdown(x.s.high, 0):
+    let b = x.s[i]
+    if b.isDescriptorLoan and b.borrower in candidates and b.borrower notin live:
+      x.delAt i
 
 func checkpoint*(x: Borrows): int {.inline.} = x.journal.len
 
