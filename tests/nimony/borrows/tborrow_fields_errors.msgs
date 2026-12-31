@@ -1,0 +1,6 @@
+tests/nimony/borrows/tborrow_fields_errors.nim(11, 9) Error: borrow of 'local' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_errors.nim(19, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_errors.nim(26, 15) Error: borrow of 'local' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_errors.nim(32, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_errors.nim(39, 5) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_errors.nim(56, 38) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

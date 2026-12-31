@@ -938,7 +938,7 @@ proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool
         slots.add (BorrowSlot(index: index), elem)
     elif isLocal(f.symKind):
       let field = asLocal(f)
-      if borrowsByValue(field.typ): slots.add (BorrowSlot(field: field.name.symId), field.typ)
+      if borrowsFrameParam(field.typ): slots.add (BorrowSlot(field: field.name.symId), field.typ)
     else:
       return false # case or conditional fields
     skip f
@@ -1174,7 +1174,16 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
           dest[i].loc = value
     of OconstrX, NewobjX, TupconstrX, AconstrX:
       for v, slot in constructorItems(value):
-        if canCarryBorrow(c, v):
+        if value.exprKind in {OconstrX, NewobjX} and
+            (v.exprKind == HaddrX or getType(c.typeCache, v).typeKind in {LentT, MutT}):
+          # A lent field stores the actual address, including a hoisted
+          # sequence subscript. The owner must stay live across copies.
+          let address = if v.exprKind == HaddrX: v.childCursor else: v
+          let temp = if address.isSymbol and address.symId in c.p.inlineVars:
+                       address.symId
+                     else: NoSymId
+          dest.add BorrowInfo(borrower: temp, loc: address, info: v.info, slots: @[slot])
+        elif canCarryBorrow(c, v):
           let start = dest.len
           borrowsCarriedBy(c, v, dest)
           for i in start ..< dest.len: dest[i].slots.add slot
@@ -4007,6 +4016,7 @@ proc zeroedStorage(c: var FirContext; typ: Cursor; depth = 0): ZeroedStorage =
         # object is walked branch by branch, which over-reports rather than
         # under-reports -- the branch that is not taken still occupies the
         # storage.
+        if field.typ.typeKind == LentT: return IsNil
         result = zeroedStorage(c, field.typ, depth+1)
         if result != IsAValue: return
       else:
@@ -6766,7 +6776,7 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
     elif base.exprKind in {DdotX, DerefX} and base.childCursor.isSymbol:
       let name = base.childCursor.symId
       let local = getLocalInfo(c.typeCache, name)
-      if local.kind in {LetY, VarY} and local.crossedProc == 0 and isViewRef(local.typ):
+      if local.kind in {LetY, VarY} and local.crossedProc == 0 and isViewRef(skipOwned(local.typ)):
         if base.exprKind == DdotX: slots.add borrowSlot(c, base)
         result = name
 
@@ -7225,14 +7235,24 @@ proc stableRefRoot(c: var FirContext; name: SymId): SymId =
         if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == current:
           return result
     result = current
-    if cursorIsNil(local.val) or not local.val.isSymbol: break
-    current = local.val.symId
+    if cursorIsNil(local.val): break
+    var src = local.val
+    if src.exprKind == HconvX:
+      # Unwrapping owned retains the same cell. Never treat a base
+      # conversion, allocation or call as an identity transfer.
+      src = locInner(c, src, false)
+      if not src.isSymbol: break
+      let typ = getLocalInfo(c.typeCache, src.symId).typ
+      if cursorIsNil(typ) or typ.typeKind != OwnedT or
+          not sameTrees(skipOwned(typ), local.typ): break
+    if not src.isSymbol: break
+    current = src.symId
 
 proc endStoredField(c: var FirContext; holder: SymId; slots: openArray[BorrowSlot]) =
   c.p.flow.borrows.endBorrowsOf(holder, slots)
   if slots.len == 0: return
   let local = getLocalInfo(c.typeCache, holder)
-  if local.kind notin {LetY, VarY} or not isViewRef(local.typ): return
+  if local.kind notin {LetY, VarY} or not isViewRef(skipOwned(local.typ)): return
   let root = stableRefRoot(c, holder)
   for peer in refPeers(c, holder):
     if stableRefRoot(c, peer) == root:
@@ -7244,12 +7264,14 @@ proc includeStoredBorrow(c: var FirContext; b: BorrowInfo) =
   ## A large or incompletely known layout keeps its wildcard.
   if b.slots.len > 0:
     let typ = getLocalInfo(c.typeCache, b.borrower).typ
-    if not cursorIsNil(typ) and isViewRef(typ):
+    if not cursorIsNil(typ) and isViewRef(skipOwned(typ)):
       for peer in refPeers(c, b.borrower):
         var extra = b
         extra.borrower = peer
         # A holder of the ref does not have the same fields.
-        if not sameTrees(getLocalInfo(c.typeCache, peer).typ, typ): extra.slots.setLen 0
+        let other = getLocalInfo(c.typeCache, peer).typ
+        if cursorIsNil(other) or not sameTrees(skipOwned(other), skipOwned(typ)):
+          extra.slots.setLen 0
         c.p.flow.borrows.incl extra
   for slot in b.slots:
     if slot.index >= 0: continue

@@ -523,7 +523,9 @@ proc locationKind(c: var Context; n: Cursor; root: var SymId): LocationKind =
     if n.isSymbol:
       return symLocationKind(c, n.symId, root)
     case n.exprKind
-    of DerefX, DdotX, PatX, HderefX:
+    of DdotX:
+      return if getType(c.typeCache, n).typeKind == LentT: BorrowedLocation else: MutableLocation
+    of DerefX, PatX, HderefX:
       return MutableLocation
     of DotX, TupatX:
       case getType(c.typeCache, n).typeKind
@@ -1515,6 +1517,32 @@ func fieldMode(k: TypeKind; outerE: Expects): Expects {.inline.} =
   else:
     WantT
 
+proc fieldSource(c: var Context; n: Cursor): bool =
+  ## The compiler must be able to pin the storage for the entire life
+  ## of the holder. Follow paths into inline objects and arrays and the
+  ## system sequence subscript, never a pointer, ref or temporary.
+  var part = n
+  while not part.isSymbol:
+    case part.exprKind
+    of DotX, TupatX, ArratX, AtX, ParX:
+      part = part.childCursor
+    of CallKinds:
+      if getType(c.typeCache, part).typeKind notin {MutT, LentT}: return false
+      var arg = part.childCursor
+      if systemInstanceName(getType(c.typeCache, arg)) != "[]": return false
+      skip arg
+      if not arg.hasMore or not isSeqContainer(skipModifier(getType(c.typeCache, arg))):
+        return false
+      part = arg
+    else:
+      return false
+  let local = getLocalInfo(c.typeCache, part.symId)
+  if local.crossedProc > 0: return false
+  case local.kind
+  of LetY, VarY: result = true
+  of ParamY: result = local.typ.typeKind in {MutT, OutT}
+  else: result = false
+
 proc trObjConstr(c: var Context; n: var Cursor; outerE: Expects) =
   takeInto c.dest, n:
     let objType = n
@@ -1535,7 +1563,17 @@ proc trObjConstr(c: var Context; n: var Cursor; outerE: Expects) =
           if not cursorIsNil(fieldType):
             fieldKind = fieldType.typeKind
         takeTree c.dest, n # key
-        tr c, n, fieldMode(fieldKind, outerE), fieldType
+        if fieldKind == LentT:
+          if not fieldSource(c, n) or varIsTheView(fieldType.childCursor):
+            buildLocalErr c.dest, n.info, "a lent field requires a stable location"
+            skip n
+          else:
+            let saved = c.r.resultIsLent
+            c.r.resultIsLent = true
+            tr c, n, WantVarTResult, fieldType
+            c.r.resultIsLent = saved
+        else:
+          tr c, n, fieldMode(fieldKind, outerE), fieldType
         if n.hasMore:
           # optional inheritance
           takeTree c.dest, n
