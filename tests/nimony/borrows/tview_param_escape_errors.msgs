@@ -1,0 +1,5 @@
+tests/nimony/borrows/tview_param_escape_errors.nim(6, 40) Error: borrow of 'a' escapes the proc; a parameter borrow can only escape via the result [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_param_escape_errors.nim(7, 35) Error: borrow of 'b' escapes the proc; a parameter borrow can only escape via the result [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_param_escape_errors.nim(8, 41) Error: borrow of 'a' escapes the proc; a parameter borrow can only escape via the result [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_param_escape_errors.nim(9, 54) Error: borrow of 'a' escapes the proc; a parameter borrow can only escape via the result [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_param_escape_errors.nim(10, 61) Error: borrow of 'a' escapes the proc; a parameter borrow can only escape via the result [pass --verbose for the Final IR]

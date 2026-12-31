@@ -3183,6 +3183,8 @@ proc emitCond*(g: var CodeGen; c: Cursor; toLabel: SymId; whenTrue: bool) =
   ## FUSED branch test — the a64 twin of x64's emitCond.
   if c.kind == TagLit and c.exprKind == OvfC:
     case g.ovfMode
+    of OvfNever:
+      if not whenTrue: g.emBr(BA64, toLabel)
     of OvfSign:
       g.ab.tree CmpA64: (g.emReg g.ovfReg; g.ab.intLit 0)
       g.emBr(if whenTrue: BltA64 else: BgeA64, toLabel)

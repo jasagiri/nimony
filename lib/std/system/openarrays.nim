@@ -21,7 +21,7 @@ func `[]`*[T](x: MutOpenArray[T]; idx: int): var T {.inline, linear, requires: i
   {.cast(noSideEffect).}: result = x.a[idx]
 
 func `[]=`*[T](x: MutOpenArray[T]; i: int; elem: sink T) {.inline, linear, requires: i >= 0 and i < x.len.} =
-  (x[i]) = elem
+  {.cast(noSideEffect).}: (x.a[i]) = elem  # x[i] returns a descriptor by value for a view T
 
 func high*[T](a: openArray[T]): int {.inline.} = len(a) - 1
 func low*[T](a: openArray[T]): int {.inline.} = 0

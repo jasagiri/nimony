@@ -1,0 +1,4 @@
+tests/nimony/borrows/tview_ref_target_errors.nim(7, 16) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_target_errors.nim(14, 16) Error: borrow of 'b' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_target_errors.nim(21, 16) Error: borrow of 'c' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_target_errors.nim(27, 18) Error: borrow of 'd' escapes the proc; it does not live long enough [pass --verbose for the Final IR]

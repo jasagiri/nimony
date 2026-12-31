@@ -487,7 +487,7 @@ proc aggrArgSource(g: var CodeGen; a: Cursor; tcur: Cursor; tn: SymId):
     let sloc = g.plan.locationOfSym(a.symId, cursorToPosition(g.buf[], a))
     if sloc.kind in {NamedStack, StackPtr}:
       # By NAME either way: the readers (`transferAggrWords`, `aggrSrcEnd`,
-      # `emAggrSrcAddr`, `genAggrCopy`) re-ask the home and load the pointer for a
+      # `emAggrSrcAddr`) re-ask the home and load the pointer for a
       # `StackPtr` — this only has to not lose the symbol.
       home = a.symId
     elif sloc.kind == InRegPair:
@@ -1830,7 +1830,9 @@ proc genBaseobj*(g: var CodeGen; c: Cursor; dst: Location) =
     g.varType[dtmp] = derivedTn
     g.genStore(valC, namedStackLoc(dtmp, g.exprSlot(valC)))   # build derived (no held temp)
     let scratch = g.pickStagingSealed("a baseobj prefix copy", AddrSlot)
-    g.genAggrCopy(dst.name, dtmp, baseTy.symId, scratch)         # copy the base prefix
+    # A base field such as openArray can span multiple registers. Both
+    # aggregates are stack slots, with the base at offset zero.
+    g.copyAggr(slotEnd(dst.name), slotEnd(dtmp), aggrByteSize(g.prog, baseTy.symId), scratch)
     g.giveBack scratch
     while cc.hasMore: skip cc
 
@@ -3353,6 +3355,10 @@ proc emitCond*(g: var CodeGen; c: Cursor; toLabel: SymId; whenTrue: bool) =
     if (c.exprKind == TrueC) == whenTrue: g.emJmp(toLabel)   # always taken
     return                                                   # else: never taken
   if c.kind == TagLit and c.exprKind == OvfC:
+    if g.ovfMode == OvfNever:
+      if not whenTrue: g.emJmp(toLabel)
+      g.ovfMode = OvfNone
+      return
     let tag =
       if g.ovfSigned: (if whenTrue: JoX64 else: JnoX64)
       else:           (if whenTrue: JbX64 else: JaeX64)

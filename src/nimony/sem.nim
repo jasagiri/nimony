@@ -4551,6 +4551,8 @@ proc escapingDelayParam(fnType: TypeCursor): Local =
   ## `var`/`out`/`lent` parameter is an alias of a location the caller owns, and
   ## the coroutine frame stores it as a bare pointer — so it dangles as soon as
   ## the caller moves on, with nothing at the use site to say so.
+  ## Copying or sinking a view into the frame does not extend the
+  ## lifetime of its referent. A varargs array also belongs to the call.
   ##
   ## Answers the first such parameter of `f`, or a `Local` whose `name` is nil.
   result = default(Local)
@@ -4562,7 +4564,7 @@ proc escapingDelayParam(fnType: TypeCursor): Local =
                        # raw `inc` would read past an empty (params)
   while params.hasMore:
     let p = asLocal(params)
-    if p.typ.typeKind in {MutT, OutT, LentT}:
+    if borrowsFrameParam(p.typ):
       return p
     skip params
 
@@ -4587,25 +4589,29 @@ proc delayCalleeType(c: var SemContext; fn: Cursor): TypeCursor =
   ## can do, for a routine and a proc variable alike.
   var buf = createTokenBuf(16)
   var callee = Item(n: fn, typ: c.types.autoType)
-  if fn.isSymbol: semExpr c, buf, callee
-  result = callee.typ
+  semExpr c, buf, callee
+  result = skipModifier(callee.typ)
 
 proc delayNonPassiveErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo; fn: Cursor) =
   buildErr c, dest, info,
-    "`delay` requires a `.passive` routine, but `" & asNimCode(fn.symId) & "` is not `.passive`"
+    "`delay` requires a `.passive` routine, but `" & asNimCode(fn) & "` is not `.passive`"
 
 proc delayResultErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
                     fn: Cursor; what: string) =
   buildErr c, dest, info,
-    "`delay` hands `" & asNimCode(fn.symId) & "` to a scheduler, which runs it after this expression is gone; `" &
-      asNimCode(fn.symId) & "` " & what & " there. Handle it inside the task instead"
+    "`delay` hands `" & asNimCode(fn) & "` to a scheduler, which runs it after this expression is gone; `" &
+      asNimCode(fn) & "` " & what & " there. Handle it inside the task instead"
 
 proc delayEscapeErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
                     fn: Cursor; p: Local) =
+  let hint = if borrowsByValue(p.typ):
+               "Pass the owned data instead"
+             else:
+               "Take it as `sink` instead"
   buildErr c, dest, info,
-    "`delay` hands `" & asNimCode(fn.symId) & "` to a scheduler, so its continuation can outlive this frame; parameter `" &
+    "`delay` hands `" & asNimCode(fn) & "` to a scheduler, so its continuation can outlive this frame; parameter `" &
       asNimCode(p.name.symId) & ": " & typeToString(p.typ) &
-      "` would alias a location that is already gone. Take it as `sink` instead"
+      "` would alias a location that is already gone. " & hint
 
 proc semDelay(c: var SemContext; dest: var TokenBuf; it: var Item) =
   # delay() no-arg -> (delay0)
@@ -4627,7 +4633,7 @@ proc semDelay(c: var SemContext; dest: var TokenBuf; it: var Item) =
     let fnType = delayCalleeType(c, fn)
     let escaping = escapingDelayParam(fnType)
     let unreceived = undelayableResult(fnType)
-    if fn.isSymbol and not procHasPragma(fnType, PassiveP):
+    if (fn.isSymbol or fnType.typeKind in RoutineTypes) and not procHasPragma(fnType, PassiveP):
       delayNonPassiveErr c, dest, info, fn
       it.n = delayStart; skip it.n
     elif not cursorIsNil(escaping.name):
@@ -4662,7 +4668,7 @@ proc semDelay(c: var SemContext; dest: var TokenBuf; it: var Item) =
     let fnType = delayCalleeType(c, fn)
     let escaping = escapingDelayParam(fnType)
     let unreceived = undelayableResult(fnType)
-    if fn.isSymbol and not procHasPragma(fnType, PassiveP):
+    if (fn.isSymbol or fnType.typeKind in RoutineTypes) and not procHasPragma(fnType, PassiveP):
       delayNonPassiveErr c, dest, info, fn
     elif not cursorIsNil(escaping.name):
       delayEscapeErr c, dest, info, fn, escaping

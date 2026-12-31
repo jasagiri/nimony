@@ -235,3 +235,20 @@ proc testEmptyLiteral =
   assert Reader(data: @[]).data.len == 0
 
 testEmptyLiteral()
+
+# A slice needs the original storage, not the intermediate descriptor.
+proc tailOf(a: openArray[int]): openArray[int] =
+  let v = a
+  result = v.toOpenArray(1, 1)
+
+proc testRebindAfterSlice =
+  var a = @[1, 2]
+  var b = @[3]
+  var v = toOpenArray(a)
+  let part = v.toOpenArray(1, 1)
+  v = toOpenArray(b)
+  assert v[0] == 3
+  assert part[0] == 2
+  assert tailOf(a)[0] == 2
+
+testRebindAfterSlice()

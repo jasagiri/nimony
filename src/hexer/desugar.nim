@@ -1232,21 +1232,36 @@ proc ownsDelayedArg(c: var Context; typ: Cursor): bool =
   result = typ.typeKind notin TypeModifiers + {VarargsT} and
            hasDestroyHook(c.lifter[], typ)
 
-proc borrowsOwnedArg(c: var Context; r: Routine): bool =
-  ## Does a delayed call of `r` need a wrapper: does `r` borrow a parameter
-  ## the delayed frame has to own?
+proc borrowsOwnedArg(c: var Context; params: Cursor): bool =
+  ## Does the callee borrow a parameter the delayed frame has to own?
   result = false
-  if r.params.substructureKind == ParamsU:
-    var p = sub(r.params)
+  if params.substructureKind == ParamsU:
+    var p = sub(params)
     while p.hasMore and not result:
       result = ownsDelayedArg(c, asLocal(p).typ)
       skip p
 
-proc emitDelayWrapper(c: var Context; fn: SymId; r: Routine; info: NifLineInfo): SymId =
+proc emitDelayParam(c: var Context; typ: Cursor; info: NifLineInfo): SymId =
+  result = pool.symId("`dwp." & $c.counter)
+  inc c.counter
+  copyIntoKind c.pending, ParamU, info:
+    c.pending.addSymDef result, info
+    c.pending.addDotToken() # exported
+    c.pending.addDotToken() # pragmas
+    if ownsDelayedArg(c, typ):
+      copyIntoKind c.pending, SinkT, info:
+        c.pending.copyTree typ
+    else:
+      c.pending.copyTree typ
+    c.pending.addDotToken() # default value
+
+proc emitDelayWrapper(c: var Context; fn: SymId; params: Cursor; info: NifLineInfo;
+                      calleeType = default(Cursor)): SymId =
   ## `proc f`dw(a: sink A; b: B) {.passive.} = f(a, b)` into `c.pending`.
   result = pool.symId("`dw." & $c.counter & "." & c.thisModuleSuffix)
   inc c.counter
   var args: seq[SymId] = @[]
+  var callee = fn
   let start = c.pending.len
   copyIntoKind c.pending, ProcS, info:
     c.pending.addSymDef result, info
@@ -1254,23 +1269,13 @@ proc emitDelayWrapper(c: var Context; fn: SymId; r: Routine; info: NifLineInfo):
     c.pending.addDotToken() # pattern
     c.pending.addDotToken() # typevars
     copyIntoKind c.pending, ParamsU, info:
-      var p = sub(r.params)
-      while p.hasMore:
-        let param = asLocal(p)
-        let a = pool.symId("`dwp." & $c.counter)
-        inc c.counter
-        args.add a
-        copyIntoKind c.pending, ParamU, info:
-          c.pending.addSymDef a, info
-          c.pending.addDotToken() # exported
-          c.pending.addDotToken() # pragmas
-          if ownsDelayedArg(c, param.typ):
-            copyIntoKind c.pending, SinkT, info:
-              c.pending.copyTree param.typ
-          else:
-            c.pending.copyTree param.typ
-          c.pending.addDotToken() # default value
-        skip p
+      if fn == NoSymId:
+        callee = emitDelayParam(c, calleeType, info)
+      if params.substructureKind == ParamsU:
+        var p = sub(params)
+        while p.hasMore:
+          args.add emitDelayParam(c, asLocal(p).typ, info)
+          skip p
     # sem lets `delay` through only for a callee without a result or errors
     c.pending.addDotToken() # return type
     copyIntoKind c.pending, PragmasU, info:
@@ -1278,7 +1283,7 @@ proc emitDelayWrapper(c: var Context; fn: SymId; r: Routine; info: NifLineInfo):
     c.pending.addDotToken() # effects
     copyIntoKind c.pending, StmtsS, info:
       copyIntoKind c.pending, CallX, info:
-        c.pending.addSymUse fn, info
+        c.pending.addSymUse callee, info
         for a in args: c.pending.addSymUse a, info
   programs.publish result, c.pending, start
 
@@ -1290,19 +1295,29 @@ proc delayWrapper(c: var Context; fn: SymId; info: NifLineInfo): SymId =
     let res = tryLoadSym(fn)
     if res.status == LacksNothing and isRoutine(res.decl.symKind):
       let r = asRoutine(res.decl)
-      if borrowsOwnedArg(c, r):
-        result = emitDelayWrapper(c, fn, r, info)
+      if borrowsOwnedArg(c, r.params):
+        result = emitDelayWrapper(c, fn, r.params, info)
         c.delayWrappers[fn] = result
 
 proc trDelay(c: var Context; dest: var TokenBuf; n: var Cursor) =
   let fn = n.childCursor
-  let wrapper = if fn.kind == Symbol: delayWrapper(c, fn.symId, n.info) else: NoSymId
+  let typ = skipModifier(c.typeCache.getType(fn, {SkipAliases}))
+  var wrapper = NoSymId
+  let indirect = typ.typeKind == ProctypeT
+  if indirect:
+    # Evaluate the callee once, before its arguments. The wrapper owns
+    # both its closure environment and any non-trivial value arguments.
+    let params = skipProcTypeToParams(typ)
+    if not fn.isSymbol or isClosureProcType(typ) or borrowsOwnedArg(c, params):
+      wrapper = emitDelayWrapper(c, NoSymId, params, n.info, typ)
+  elif fn.isSymbol:
+    wrapper = delayWrapper(c, fn.symId, n.info)
   if wrapper == NoSymId:
     trSons c, dest, n
   else:
     copyInto dest, n:
       dest.addSymUse wrapper, n.info
-      inc n # the callee, now called by the wrapper
+      if not indirect: inc n # a direct callee is baked into the wrapper
       while n.hasMore:
         tr c, dest, n
 

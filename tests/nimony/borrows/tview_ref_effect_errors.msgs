@@ -1,0 +1,7 @@
+tests/nimony/borrows/tview_ref_effect_errors.nim(16, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_effect_errors.nim(17, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_effect_errors.nim(27, 3) Error: 'x' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_effect_errors.nim(28, 3) Error: 'y' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_effect_errors.nim(46, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_effect_errors.nim(62, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_effect_errors.nim(77, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]

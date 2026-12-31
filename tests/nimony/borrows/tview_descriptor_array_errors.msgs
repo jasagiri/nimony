@@ -1,0 +1,2 @@
+tests/nimony/borrows/tview_descriptor_array_errors.nim(12, 3) Error: 'a' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_descriptor_array_errors.nim(20, 5) Error: 'x' is borrowed and cannot be mutated [pass --verbose for the Final IR]

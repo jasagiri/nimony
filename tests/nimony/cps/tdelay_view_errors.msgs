@@ -1,0 +1,7 @@
+tests/nimony/cps/tdelay_view_errors.nim(8, 16) Error: `delay` hands `f` to a scheduler, so its continuation can outlive this frame; parameter `x: openArray[int64]` would alias a location that is already gone. Pass the owned data instead
+tests/nimony/cps/tdelay_view_errors.nim(10, 16) Error: `delay` hands `save` to a scheduler, so its continuation can outlive this frame; parameter `x: sink seq[openArray[int64]]` would alias a location that is already gone. Pass the owned data instead
+tests/nimony/cps/tdelay_view_errors.nim(12, 16) Error: `delay` hands `many` to a scheduler, so its continuation can outlive this frame; parameter `x: varargs[int64]` would alias a location that is already gone. Pass the owned data instead
+tests/nimony/cps/tdelay_view_errors.nim(34, 16) Error: `delay` hands `h.run` to a scheduler, so its continuation can outlive this frame; parameter `x: openArray[int64]` would alias a location that is already gone. Pass the owned data instead
+tests/nimony/cps/tdelay_view_errors.nim(35, 16) Error: `delay` hands `getReader()` to a scheduler, so its continuation can outlive this frame; parameter `x: openArray[int64]` would alias a location that is already gone. Pass the owned data instead
+tests/nimony/cps/tdelay_view_errors.nim(22, 6) Trace: instantiation from here
+tests/nimony/cps/tdelay_view_errors.nim(18, 16) Error: `delay` hands `generic` to a scheduler, so its continuation can outlive this frame; parameter `x: openArray[int64]` would alias a location that is already gone. Pass the owned data instead

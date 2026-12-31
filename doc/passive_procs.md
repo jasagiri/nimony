@@ -48,10 +48,35 @@ frame; parameter `c: var HttpConnection` would alias a location that is already 
 Take it as `sink` instead
 ```
 
-`sink` is the answer: it moves ownership into the coroutine frame, which is what makes
-the frame's lifetime self-sufficient. The rule is specific to `delay` and `spawn` — an ordinary
-passive call suspends its caller, whose frame is therefore alive for the whole of the
-callee, so `var` parameters stay legal there.
+Use `sink` when the argument owns its data. Moving an `openArray` only
+moves the descriptor. Even a `sink seq[openArray[int]]` would leave the
+elements pointing at storage owned elsewhere. `delay` rejects parameters
+that carry views, including `varargs`. The same restriction applies when
+the callee is selected from a field or returned by another call.
+
+Pass the owner to the scheduled procedure and borrow from it while it runs.
+
+```nim
+proc read(x: openArray[int]) {.passive.} =
+  discard x.len
+
+proc owned(x: sink seq[int]) {.passive.} =
+  read(x)
+
+proc schedule() =
+  var task: Continuation
+  block:
+    var data = @[1, 2, 3]
+    task = delay(owned(data))
+  complete(task)
+
+schedule()
+```
+
+An ordinary passive call suspends its caller until the callee returns, so
+`read(x)` can borrow the sequence held by `owned`. Calling `delay(read(data))`
+would let the view outlive `data`. Capturing a local view in a closure passed
+to `delay` has the same lifetime problem even if the closure takes no arguments.
 
 ## How It Works
 
