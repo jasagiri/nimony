@@ -89,7 +89,7 @@ proc collectViewLocals(r: var ViewReads; n: Cursor) =
     let d = asLocal(n)
     let name = d.name.symId
     if d.val.isSymbol and d.val.symId in r.holders and d.pragmas.isDotToken and
-        n.symKind == LetY and isArrayView(d.typ) and not isMutOpenArray(d.typ):
+        isArrayView(d.typ):
       r.holders.incl name
       r.parents[name] = d.val.symId
       r.safe.incl toUniqueId(d.val)
