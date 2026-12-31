@@ -1,0 +1,14 @@
+tests/nimony/borrows/tborrow_reducer_effects_errors.nim(18, 25) Error: Type mismatch at [position]
+submitBorrowed(toOpenArray(source), pool, 0'i32, noisy, 1)
+[4] `.noSideEffect` mismatch (declared in lib/std/borrowtasks.nim(225, 1))
+tests/nimony/borrows/tborrow_reducer_effects_errors.nim(19, 22) Error: Type mismatch at [position]
+submitOwned(@([1'i32]), pool, 0'i32, inferred, 1)
+[4] `.noSideEffect` mismatch (declared in lib/std/borrowtasks.nim(238, 1))
+tests/nimony/borrows/tborrow_reducer_effects_errors.nim(20, 24) Error: Type mismatch at [position]
+startBorrowed(toOpenArray(source), 0'i32, effect, 1)
+[3] `.noSideEffect` mismatch (declared in lib/std/borrowtasks.nim(172, 1))
+tests/nimony/borrows/tborrow_reducer_effects_errors.nim(21, 45) Error: type mismatch: got: proc (s: openArray[int32], n: int32): int32 but wanted: proc (part: openArray[int32], acc: int32): int32 {.noSideEffect.}
+tests/nimony/borrows/tborrow_reducer_effects_errors.nim(23, 11) Error: cannot cast a side-effecting proc to a `.noSideEffect` callback
+tests/nimony/borrows/tborrow_reducer_effects_errors.nim(25, 9) Error: Type mismatch at [position]
+change(slot)
+[1] `.noSideEffect` mismatch (declared in tests/nimony/borrows/tborrow_reducer_effects_errors.nim(11, 1))
