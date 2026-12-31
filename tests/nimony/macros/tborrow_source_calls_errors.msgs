@@ -1,0 +1,2 @@
+tests/nimony/macros/tborrow_source_calls_errors.nim(7, 3) Error: 'left' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/macros/tborrow_source_calls_errors.nim(8, 3) Error: 'right' is borrowed and cannot be mutated [pass --verbose for the Final IR]

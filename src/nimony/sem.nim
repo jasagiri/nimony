@@ -1116,6 +1116,14 @@ proc semCast(c: var SemContext; dest: var TokenBuf; it: var Item) =
     it.typ = destType
   elif sameTrees(destBase, srcBase):
     commonType c, dest, it, beforeExpr, destType
+  elif (destBase.typeKind == ProctypeT and
+        not cursorIsNil(resultSources(skipProcTypeToParams(destBase)))) or
+       (srcBase.typeKind == ProctypeT and
+        not cursorIsNil(resultSources(skipProcTypeToParams(srcBase)))):
+    # Reinterpretation bypasses signature matching, including conversions
+    # through a raw code pointer. Use an ordinary, checked conversion.
+    dest.shrink beforeExpr
+    c.buildErr dest, info, "cannot cast a proc with explicit result borrow sources"
   elif destBase.typeKind == ProctypeT and srcBase.typeKind == ProctypeT and
       procHasPragma(destBase, NoSideEffectP) and not procHasPragma(srcBase, NoSideEffectP):
     dest.shrink beforeExpr
@@ -5299,6 +5307,8 @@ proc buildObjConstrField(c: var SemContext; dest: var TokenBuf; st: var ObjInitS
     st.fields[fieldSym] = field
   if setFields.hasKey(fieldSym):
     dest.addSubtree setFields.getOrQuit(fieldSym)
+  elif field.typ.typeKind in {LentT, MutT}:
+    c.buildErr dest, info, "borrowed field '" & pool.symBasename(fieldSym) & "' must be initialized"
   elif isUnion:
     # A union has a single active member: filling the unset members with
     # defaults emits sibling designated initializers, and C's

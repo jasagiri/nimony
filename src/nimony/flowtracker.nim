@@ -138,16 +138,23 @@ type
   CallEffect* = enum
     NoCallEffect, WritesOnCall, CallsOnCall, InheritedWrite
 
+  PointerFact* = enum
+    NoPointer, AddressPointer, IndirectPointer, RefCell
+
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
+    childView*: int    ## reslice call identity, for active mutable parent checks
     loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
-    refOrigin*: bool   ## loc is an allocation site this local ref can designate
+    refOrigin*: bool   ## loc is an allocation site reachable via slots
+    refOpaque*: bool   ## the path or allocation is not a unique cell
     onCall*: CallEffect  ## checked only on invoking the holder
     slots*: seq[BorrowSlot]  ## within borrower, innermost first
     loc*: Cursor       ## the borrowed location, as the lowered module writes
                        ## it; `contracts_fir` reads root, fields and indices
                        ## off the tree
     info*: NifLineInfo
+    ptrKind*: PointerFact  ## pointer binding, excluded from active loans
+    pointerView*: Cursor  ## original bounds of a view taken through a pointer
 
   BorrowJEntry = object
     added: bool
@@ -161,9 +168,11 @@ type
     journaling: bool
 
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
+  if a.ptrKind != b.ptrKind or toUniqueId(a.pointerView) != toUniqueId(b.pointerView):
+    return false
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
-    a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and
-    a.onCall == b.onCall and a.slots == b.slots
+    a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and a.refOpaque == b.refOpaque and
+    a.onCall == b.onCall and a.slots == b.slots and a.childView == b.childView
 
 func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
   result = -1
@@ -177,7 +186,7 @@ iterator held*(x: Borrows): BorrowInfo =
   ## Delayed writes follow the same control-flow joins and scope exits,
   ## but naming a closure does not keep its captured storage borrowed.
   for b in x.s:
-    if b.onCall == NoCallEffect and not b.refOrigin: yield b
+    if b.ptrKind == NoPointer and b.onCall == NoCallEffect and not b.refOrigin: yield b
 
 func len*(x: Borrows): int {.inline.} = x.s.len
 
@@ -230,6 +239,13 @@ func projectBorrows*(dest: var seq[BorrowInfo]; first: int;
       inc keep
   dest.setLen keep
 
+func endPointersOf*(x: var Borrows; holder: SymId; slots: openArray[BorrowSlot]) =
+  for i in countdown(x.s.high, 0):
+    let fact = x.s[i]
+    if fact.ptrKind != NoPointer and fact.borrower == holder and
+        borrowRelation(fact.slots, slots) == CoversBorrow:
+      x.delAt i
+
 func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = [];
                    callsOnly = false) =
   ## The holder died or was rebound, possibly just one of its fields.
@@ -239,6 +255,24 @@ func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot]
         borrowRelation(x.s[i].slots, slots) == CoversBorrow:
       x.delAt i
     else: inc i
+
+func isDescriptorLoan(b: BorrowInfo): bool {.inline.} =
+  ## Iterator guards, call effects, allocation identities and borrows
+  ## carried in fields have their own lifetimes.
+  b.ptrKind == NoPointer and b.onCall == NoCallEffect and not b.refOrigin and
+    not b.loopOnly and b.slots.len == 0
+
+func endViewRead*(x: var Borrows; holder: SymId) =
+  for i in countdown(x.s.high, 0):
+    let b = x.s[i]
+    if b.borrower == holder and b.isDescriptorLoan: x.delAt i
+
+func endDeadViews*(x: var Borrows; candidates, live: HashSet[SymId]) =
+  ## Inspect the active loans only, recording removals for branch rollback.
+  for i in countdown(x.s.high, 0):
+    let b = x.s[i]
+    if b.isDescriptorLoan and b.borrower in candidates and b.borrower notin live:
+      x.delAt i
 
 func checkpoint*(x: Borrows): int {.inline.} = x.journal.len
 

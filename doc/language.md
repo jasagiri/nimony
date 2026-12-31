@@ -2729,19 +2729,63 @@ This holds for an instance of a generic type, too: `Box[openArray[int]]`
 borrows like a view.
 
 
-### Future directions
+### Explicit result sources
 
-Later versions of Nim can be more precise about the borrowing rule with
-a syntax like:
+A `proc` or `func` can declare which parameter backs a returned
+location. Place `from` immediately after the return type, before any pragmas.
 
-  ```nim
-  proc foo(other: Y; container: var X): var T from container
-  ```
+```nim
+proc second[T](a, b: var T): var T from b =
+  result = b
 
-Here `var T from container` explicitly exposes that the
-location is derived from the second parameter (called
-'container' in this case).
+var x = 1
+var y = 2
+second(x, y) = 7   # writes y
+```
 
+A `var` result requires one `var` source. A `lent` result can also use
+a `lent` source. The compiler checks each return and each assignment to
+`result`. A routine without a source clause keeps the first-parameter rule.
+
+A read-only `openArray` result accepts one or several read-only
+`openArray` sources. The result can come from any one of them, and the
+caller keeps **all** the named sources borrowed while it holds the result.
+
+```nim
+proc select[T](unused, left, right: openArray[T]; first: bool): openArray[T] from (left, right) =
+  if first: return left
+  result = right
+```
+
+The source clause is part of a proc type. An inferred `let` keeps it.
+When writing a callback type, use that type's own parameter names.
+
+```nim
+type Accessor[T] = proc(left, right: var T): var T from right
+
+proc update(access: Accessor[int]; a, b: var int) =
+  access(a, b) = 9
+
+let access = second[int]
+update(access, x, y)   # writes y
+```
+
+The compiler compares the **set of parameter positions**. Names and the
+order of alternative sources may differ. A plain proc type cannot accept
+a routine with explicit sources, even if the source is the first parameter.
+The reverse conversion and a change of source set are also rejected.
+This check applies to generic instances and imports across modules.
+An indirect call retains all the possible storage owners, just like a
+direct call. No runtime selector or reordering of arguments is needed.
+
+Only non-closure procedures and functions with checked bodies can implement
+the contract. Forward declarations, closures, iterators and foreign
+routines cannot declare sources. A raw pointer cast cannot supply or erase
+a result source contract.
+
+The syntax requires nifler2. The corresponding compiler pragmas
+`{.establishesBorrow: b.}` and `{.establishesBorrow: (left, right).}`
+also work with the older parser.
 
 ## Borrow checking
 
@@ -3039,8 +3083,10 @@ The compiler does not check that an argument converted to the parameter's type,
 such as a `range[0..5]` passed as an `int`, keeps to its own range when it is
 written through the result.
 
-Overloads that build a view out of something with no owner do not carry it —
-borrowing from a raw pointer would be meaningless:
+A raw pointer does not own its pointee. The caller remains responsible for
+its lifetime. If the checker can follow a stored address or a copy, a view
+of the pointee still conflicts with writes through aliases. See
+[Borrow checking through pointer aliases](borrow_pointers.md).
 
   ```nim
   func toOpenArray*[T](x: ptr UncheckedArray[T]; first, last: int): openArray[T] =
@@ -3187,8 +3233,9 @@ that nothing mutates `x` while the loop runs:
     echo key
   ```
 
-`uncheckedBorrow(x)` is `addr(x)[]`: the explicit `addr` is what the borrow
-checker trusts.
+`uncheckedBorrow(x)` uses the immediate expression `addr(x)[]`. Storing
+`addr(x)` in a pointer variable and dereferencing it later keeps the alias
+visible to the borrow checker.
 
 
 ## `out` parameters
@@ -3605,7 +3652,13 @@ func withSideEffect(x: int): int {.sideEffect.} =
   x * x
 ```
 
-
+A callback declared `{.noSideEffect.}` requires a function or procedure
+with that effect. Taking a `func` as a value preserves its default effect,
+including through an inferred `let`. A plain proc type makes no such
+promise. A pure callback may be passed by value to a plain proc parameter.
+Writable callback slots and nested callback signatures must agree on their
+effects. A direct cast from an impure proc to a `noSideEffect` proc is
+rejected as well.
 
 ## Contracts
 

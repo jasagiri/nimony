@@ -471,6 +471,12 @@ proc checkLocalTypeAllowed(c: var SemContext; dest: var TokenBuf; typ: var TypeC
     of FldY, GfldY: PosField
     else: PosLocal
   if pos == PosParam and c.routine.isMagic: return
+  if pos == PosField and BorrowedFieldsFeature in c.features and typ.typeKind in {LentT, MutT}:
+    # The modifier is legal only at the field boundary. Check its target
+    # exactly as for a borrowed result, disallowing nested modifiers.
+    if reportTypeNotAllowed(c, dest, typ, PosReturn, c.routine.kind, typeStart, info):
+      typ = typeToCursor(c, dest, typeStart)
+    return
   if reportTypeNotAllowed(c, dest, typ, pos, c.routine.kind, typeStart, info):
     typ = typeToCursor(c, dest, typeStart)
 
@@ -1838,7 +1844,7 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
                                returnTypeStart, returnTypeInfo):
         returnType = typeToCursor(c, dest, returnTypeStart)
       c.routine.returnType = returnType
-      var crucial = CrucialPragma(sym: symId)
+      var crucial = CrucialPragma(sym: symId, paramsAt: beforeParams)
       let beforePragmas = dest.len
       semPragmas c, dest, it.n, crucial, kind
       if isAnon and kind == IteratorY and AutoClosuresFeature in c.features and
@@ -1886,6 +1892,11 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
           interruptSignatureError(dest, beforeParams)
         elif kind notin {TemplateY, MacroY} and bareVarargsInside(dest, beforeParams):
           BareVarargsErr
+        elif EstablishesBorrowP in crucial.flags:
+          var body = it.n
+          skip body # effects
+          resultSourcesError(c, dest, beforeParams,
+            kind in {ProcY, FuncY} and not body.isDotToken, crucial)
         else:
           ""
       if it.n.isDotToken:
@@ -2311,7 +2322,9 @@ proc componentsHoldByValue(n: Cursor; target: SymId; visited: var HashSet[SymId]
   while not result and n.hasMore:
     let k = n.substructureKind
     if k in {FldU, GfldU}:
-      result = holdsByValue(asLocal(n).typ, target, visited)
+      let typ = asLocal(n).typ
+      result = (target == SymId(0) and typ.typeKind in {LentT, MutT}) or
+        holdsByValue(typ, target, visited)
     elif k in {CaseU, WhenU, StmtsU, ElseU, OfU, ElifU}:
       var branch = sub(n)
       if k in {OfU, ElifU}:
