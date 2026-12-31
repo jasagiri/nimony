@@ -7028,6 +7028,27 @@ proc refPeers(c: var FirContext; name: SymId): seq[SymId] =
       if b.refOrigin and b.borrower != name and toUniqueId(b.loc) == toUniqueId(origin.loc):
         if b.borrower notin result: result.add b.borrower
 
+proc immutableRefRoot(c: var FirContext; name: SymId): SymId =
+  ## Two lets copied from a var need not name the same object. Only
+  ## collapse a chain whose intermediate bindings cannot be changed.
+  result = name
+  for depth in 0 ..< 64:
+    let local = getLocalInfo(c.typeCache, result)
+    if local.kind != LetY or cursorIsNil(local.val) or not local.val.isSymbol: break
+    let source = local.val.symId
+    if getLocalInfo(c.typeCache, source).kind != LetY: break
+    result = source
+
+proc endStoredField(c: var FirContext; holder: SymId; slots: openArray[BorrowSlot]) =
+  c.p.flow.borrows.endBorrowsOf(holder, slots)
+  if slots.len == 0: return
+  let local = getLocalInfo(c.typeCache, holder)
+  if local.kind != LetY or not isViewRef(local.typ): return
+  let root = immutableRefRoot(c, holder)
+  for peer in refPeers(c, holder):
+    if immutableRefRoot(c, peer) == root:
+      c.p.flow.borrows.endBorrowsOf(peer, slots)
+
 proc includeStoredBorrow(c: var FirContext; b: BorrowInfo) =
   ## A dynamic store can land in any matching element. Record each
   ## candidate so that replacing every element later ends the borrow.
@@ -7194,7 +7215,7 @@ proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[Borr
   if holder == NoSymId or outlivesProc(c, holder): return false
   for b in carried:
     if locRootSym(c, b.loc) == holder: return false
-  c.p.flow.borrows.endBorrowsOf(holder, slots)
+  endStoredField(c, holder, slots)
   for b in carried:
     if borrowMode(c, b.loc).isTracked:
       var extra = b
@@ -7379,9 +7400,9 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
           for field in fields:
             var path = @[field.slot]
             for slot in slots: path.add slot
-            c.p.flow.borrows.endBorrowsOf(holder, path)
+            endStoredField(c, holder, path)
       else:
-        c.p.flow.borrows.endBorrowsOf(holder, slots)
+        endStoredField(c, holder, slots)
     # A constructor can both reuse an old view and borrow a new source.
     # Do not drop its other fields just because one came from the holder.
     for b in carried:
