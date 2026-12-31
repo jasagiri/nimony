@@ -2877,9 +2877,11 @@ can switch from one sequence to another.
 
 Slicing a view again keeps borrowing its underlying storage. When a
 branch can leave either of two views in a field, both sources remain
-protected. The same applies to an unknown array index. A `var` call can
-copy a view between fields of its argument. In that case overwriting
-just the original field may leave another copy alive. When the compiler
+protected. The same applies to an unknown array index. A call can copy
+a view between fields of a `var` argument, or of the object that a `ref`
+argument leads to. In that case overwriting just the original field may
+leave another copy alive. A call that is known to only read the object
+does not have this effect. When the compiler
 cannot tell which fields carry a borrow, it can require the whole value
 to be replaced before releasing it.
 
@@ -2889,6 +2891,35 @@ later argument that could consume the storage
 before the view is read. An ordinary assignment or constructor can
 still copy a value. The owner must keep its storage until the borrow
 ends, even when no later expression names the owner directly.
+
+### Views behind a `ref`
+
+Copying a `ref` keeps the object alive, but not the storage its views
+refer to. A `ref` to an object that holds a view therefore borrows like
+the view, and so does a sequence, tuple, array or object that holds such
+a `ref`. A store through one copy of the `ref` is seen through every
+other copy.
+
+  ```nim
+  type
+    Source = ref object
+      data: openArray[int]
+    Job = object
+      source: Source
+
+  proc run =
+    var a = @[1]
+    var job = Job(source: Source(data: []))
+    block:
+      let s = job.source
+      s.data = toOpenArray(a)
+    a.add 2                    # Error: a is borrowed by job
+    echo job.source.data.len
+  ```
+
+The compiler does not record which of the objects inside `job` was
+changed. Such a borrow lasts until `job` as a whole is replaced or goes
+out of scope.
 
 ### Sequences of views and closures
 
