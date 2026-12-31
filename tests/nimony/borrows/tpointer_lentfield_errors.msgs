@@ -1,0 +1,2 @@
+tests/nimony/borrows/tpointer_lentfield_errors.nim(11, 9) Error: 'value' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tpointer_lentfield_errors.nim(18, 9) Error: borrow of 'value' escapes the proc; it does not live long enough [pass --verbose for the Final IR]

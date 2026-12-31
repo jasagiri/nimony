@@ -1,0 +1,2 @@
+tests/nimony/borrows/tpointer_lentfield_unstable_errors.nim(10, 25) Error: a lent field requires a stable location
+tests/nimony/borrows/tpointer_lentfield_unstable_errors.nim(14, 25) Error: a lent field requires a stable location
