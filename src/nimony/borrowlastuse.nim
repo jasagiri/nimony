@@ -26,21 +26,13 @@ proc directRoutine(call: Cursor): Cursor =
   result = default(Cursor)
 
 const
-  BorrowRegionsSuffix = "borgq74s3" # module suffix of lib/std/borrowregions.nim
   ViewScalarTypes = {IntT, UIntT, BoolT, FloatT, CharT}
 
 proc viewOperation(call: Cursor): string =
   let decl = directRoutine(call)
   if cursorIsNil(decl): return ""
   result = systemInstanceName(decl)
-  if result.len == 0:
-    # Treat only the actual std/borrowregions primitives as transparent.
-    # An unrelated proc called 'reborrow' can store its argument anywhere.
-    let origin = asRoutine(decl, SkipInclBody).typevars
-    if origin.typeKind == AtT and origin.childCursor.isSymbol:
-      let s = origin.childCursor.symId
-      if pool.symModule(s) == BorrowRegionsSuffix:
-        result = pool.symBasename(s)
+  if result.len == 0: result = regionOperation(decl)
 
 proc takesScalar(call, value: Cursor): bool =
   # A lent temporary passed to a var, lent or unknown formal must stay live.
