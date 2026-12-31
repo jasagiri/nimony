@@ -21,7 +21,7 @@ examples/borrow/try.sh check
 
 ## 例の一覧
 
-右の列は、その機能を持つ最小のブランチ `borrow/<名>`。`borrow-examples` にはすべて入っている。
+右の列は、その機能を持つ最小のブランチ `borrow/<名>`。14〜18 は `borrow-build/<名>`。`borrow-examples` にはすべて入っている。
 
 まず、貸し出しとは何か、どう移るか:
 

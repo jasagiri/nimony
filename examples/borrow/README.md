@@ -21,7 +21,7 @@ examples/borrow/try.sh check
 
 ## The examples
 
-The last column is the smallest branch that has the feature: `borrow/<name>`. The branch `borrow-examples` has them all.
+The last column is the smallest branch that has the feature: `borrow/<name>`, and for 14 to 18 `borrow-build/<name>`. The branch `borrow-examples` has them all.
 
 First what a loan is, and how it moves:
 
