@@ -1116,6 +1116,10 @@ proc semCast(c: var SemContext; dest: var TokenBuf; it: var Item) =
     it.typ = destType
   elif sameTrees(destBase, srcBase):
     commonType c, dest, it, beforeExpr, destType
+  elif destBase.typeKind == ProctypeT and srcBase.typeKind == ProctypeT and
+      procHasPragma(destBase, NoSideEffectP) and not procHasPragma(srcBase, NoSideEffectP):
+    dest.shrink beforeExpr
+    c.buildErr dest, info, "cannot cast a side-effecting proc to a `.noSideEffect` callback"
   elif destBase.isCastableType and srcBase.isCastableType:
     commonType c, dest, it, beforeExpr, destType
   elif containsGenericParams(srcType) or containsGenericParams(destType) or
@@ -2067,29 +2071,6 @@ proc addImpliedPragma[T: PragmaKind | CallConv](c: var SemContext; dest: var Tok
     dest.insert pragmaBuf, insertPos
     widenSealed(dest, pragmasAt, dest.len - before)
 
-proc hasCallConv(pragmas: Cursor): bool =
-  result = false
-  if pragmas.substructureKind == PragmasU:
-    var n = pragmas
-    n.loopInto:
-      if callConvKind(n) != NoCallConv: result = true
-      skip n
-
-proc addRoutineTypePragmas(dest: var TokenBuf; pragmas: Cursor; info: NifLineInfo) =
-  ## The pragmas of a proc type built from a routine: the routine's own, plus
-  ## `nimcall` when they name no calling convention, as `semLocalTypeImpl`
-  ## writes it into every proc type.
-  if hasCallConv(pragmas):
-    dest.addSubtree pragmas
-  else:
-    dest.addParLe PragmasU, info
-    if pragmas.substructureKind == PragmasU:
-      var n = pragmas
-      n.loopInto:
-        dest.takeTree n
-    dest.addParPair Nimcall, info
-    dest.addParRi()
-
 proc procType(routine: Routine): TypeCursor =
   ## The type of `routine` used as a value.
   # Closure iterators surface as a first-class `itertype` value. Same
@@ -2103,7 +2084,7 @@ proc procType(routine: Routine): TypeCursor =
   buf.addSubtree routine.params
   buf.addSubtree routine.retType
   if isClosureIter: buf.addSubtree routine.pragmas
-  else: addRoutineTypePragmas buf, routine.pragmas, routine.params.info
+  else: addRoutineTypePragmas buf, routine
   buf.addParRi() # end of (proc|iter)type
   result = beginRead(buf)
 
@@ -4782,7 +4763,8 @@ proc semArrayConstrElem(c: var SemContext, dest: var TokenBuf, elem: var Item, i
       arrCtx.hasFirstIdx = true
     semExpr c, dest, elem
 
-proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[SemFlag]) =
+proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[SemFlag];
+                elemHint: Cursor = default(Cursor)) =
   let exprStart = dest.len
   let info = it.n.info
 
@@ -4843,6 +4825,9 @@ proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[
     hasFirstIdx: false
   )
 
+  if not cursorIsNil(elemHint):
+    elem.typ = elemHint
+    freshElemType = false
   semArrayConstrElem(c, dest, elem, it, ctx)
   if freshElemType:
     # do not save modifier in array type unless it was annotated as such

@@ -31,6 +31,10 @@ proc bumpTup(t: var (int, MutOpenArray[int])) =
   inc t[0]
   t[1][0] = t[0]
 
+iterator twice(part: openArray[int]): int =
+  yield part[0]
+  yield part[0]
+
 proc main =
   var s = @[1'u8, 2, 3]
   var rd = reader(s)
@@ -54,6 +58,11 @@ proc main =
   assert t[0] == 11
   assert a[0] == 11
   assert D(a.toOpenArray(0, 1))[0] == 11
+  # Bind the address of an indexed view once for the inlined loop.
+  let views: array[bool, openArray[int]] = [a.toOpenArray(), a.toOpenArray()]
+  var sum = 0
+  for item in twice(views[false]): sum += item
+  doAssert sum == 22
   echo "ok"
 
 main()
