@@ -1,0 +1,3 @@
+tests/nimony/borrows/tregion_reborrow_errors.nim(7, 3) Error: 'parent' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_reborrow_errors.nim(14, 16) Error: 'parent' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_reborrow_errors.nim(22, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]

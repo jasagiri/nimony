@@ -77,6 +77,8 @@ type
       ## the backend folds, from its `--os`/`--cpu`/`--plat` facts; every
       ## branch is checked, like `if`. Picky: only `defined(a) or defined(b) ...`
       ## conditions over platform names, and only inside routine bodies.
+    LastViewReadFeature
+      ## Retire a local read-only view after its last proven scalar read.
     ImplicitGenericsFeature
       ## Nim-2-style implicit generics: a type class as a parameter type,
       ## `proc f(x: SomeInteger)`, declares a generic parameter, as if written
@@ -117,6 +119,7 @@ func parseFeatures*(s: string): set[Feature] =
   of "staticoverloads": {StaticOverloadsFeature}
   of "ownedrefs": {OwnedRefsFeature}
   of "totalwhens": {TotalWhensFeature}
+  of "lastviewread": {LastViewReadFeature}
   of "implicitgenerics": {ImplicitGenericsFeature}
   of "v2": {UntypedFeature, LenientConvertersFeature,
             AutoClosuresFeature, LenientNilsFeature, IgnoreStyleFeature,
