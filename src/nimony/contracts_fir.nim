@@ -5362,7 +5362,7 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor) =
           "' is borrowed and cannot be mutated"
 
 proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
-  ## system.swap exchanges bits without hooks. Two system seq indices
+  ## system.swap exchanges bits without hooks. Two system seq or view indices
   ## designate either disjoint elements or exactly the same element (a
   ## no-op), including Table.del swapping the last element with itself.
   if not isSystemSwap(decl): return false
@@ -5374,8 +5374,9 @@ proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
     var source = init.childCursor
     if not systemInstance(getType(c.typeCache, source), "[]"): return false
     skip source
-    if not source.hasMore or not isSeqContainer(skipModifier(getType(c.typeCache, source))):
-      return false
+    if not source.hasMore: return false
+    let storage = skipModifier(getType(c.typeCache, source))
+    if not isSeqContainer(storage) and not isMutOpenArray(storage): return false
     skip n
   result = true
 
@@ -5390,8 +5391,10 @@ proc indexedArg(c: var FirContext; value: Cursor; owner: var SymId; index: var i
   var n = call.childCursor
   if not systemInstance(getType(c.typeCache, n), "[]"): return false
   skip n
-  if not n.hasMore or not n.isSymbol: return false
-  owner = n.symId
+  if not n.hasMore: return false
+  let storage = if n.exprKind == HderefX: n.childCursor else: n
+  if not storage.isSymbol: return false
+  owner = storage.symId
   skip n
   if not n.hasMore or not n.isIntLit: return false
   index = n.intVal
@@ -5399,8 +5402,8 @@ proc indexedArg(c: var FirContext; value: Cursor; owner: var SymId; index: var i
 
 proc argumentsOverlap(c: var FirContext; a, b: Cursor; follow: bool): bool =
   if not overlaps(c, a, true, b, follow): return false
-  var x, y: SymId
-  var i, j: int64
+  var x, y = NoSymId
+  var i, j = 0'i64
   result = not (indexedArg(c, a, x, i) and indexedArg(c, b, y, j) and x == y and i != j)
 
 proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
