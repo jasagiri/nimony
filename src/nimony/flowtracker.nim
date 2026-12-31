@@ -240,6 +240,14 @@ func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot]
       x.delAt i
     else: inc i
 
+func endViewRead*(x: var Borrows; holder: SymId) =
+  ## Last use of the descriptor does not end a loop guard or call effect.
+  for i in countdown(x.s.high, 0):
+    let b = x.s[i]
+    if b.borrower == holder and b.onCall == NoCallEffect and not b.refOrigin and
+        not b.loopOnly and b.slots.len == 0:
+      x.delAt i
+
 func checkpoint*(x: Borrows): int {.inline.} = x.journal.len
 
 func rollbackTo*(x: var Borrows; cp: int) =

@@ -24,6 +24,7 @@ import std/atomics
 import std/asyncio
 import std/base64
 import std/bitops
+import std/borrowtasks
 import std/broadcast
 import std/channels
 import std/cmdline

@@ -1,0 +1,6 @@
+tests/nimony/borrows/tborrow_pool_callback_errors.nim(12, 25) Error: Type mismatch at [position]
+submitBorrowed(toOpenArray(data), pool, 0'i32, capture, 1)
+[4] `.closure` mismatch (declared in lib/std/borrowtasks.nim(225, 1))
+tests/nimony/borrows/tborrow_pool_callback_errors.nim(13, 22) Error: Type mismatch at [position]
+submitOwned(data, pool, 0'i32, failing, 1)
+[4] `.raises` mismatch (declared in lib/std/borrowtasks.nim(238, 1))
