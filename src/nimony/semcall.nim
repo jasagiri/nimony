@@ -1551,6 +1551,27 @@ proc hasGenericRoutine(n: Cursor): bool =
           result = true
         skip n
 
+proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[SemFlag];
+                elemHint: Cursor = default(Cursor))
+
+proc hasCallback(t: Cursor): bool =
+  if t.typeKind == ProctypeT: return true
+  if t.typeKind == TupleT:
+    var field = sub(t)
+    while field.hasMore:
+      if hasCallback(getTupleFieldType(field)): return true
+      skip field
+  result = false
+
+proc systemOverloads(n: Cursor): bool =
+  if n.isSymbol: return pool.symModule(n.symId) == SystemModuleSuffix
+  if n.exprKind notin {OchoiceX, CchoiceX}: return false
+  var choice = sub(n)
+  while choice.hasMore:
+    if not choice.isSymbol or pool.symModule(choice.symId) != SystemModuleSuffix: return false
+    inc choice
+  result = true
+
 proc semCall(c: var SemContext; dest: var TokenBuf; it: var Item; flags: set[SemFlag]; source: TransformedCallSource = RegularCall;
               lhsOrig: Cursor = default(Cursor)) =
   var cs = CallState(
@@ -1686,7 +1707,16 @@ proc semCall(c: var SemContext; dest: var TokenBuf; it: var Item; flags: set[Sem
     # `KeepChoices`: an argument that is a symbol choice stays one — the formal
     # parameter it ends up matching is what picks the candidate, so lookup must
     # not collapse it by scope distance nor declare it ambiguous here.
-    semExpr c, dest, arg, {AllowEmpty, KeepChoices}
+    # A fresh @[func ...] can use the expected callback type for each value
+    # before @ infers T. Already constructed seqs remain invariant.
+    var elem = default(Cursor)
+    if arg.n.exprKind == BracketX and cs.scope.exprKind == PrefixX and
+        cs.fnName != StrId(0) and pool.strings[cs.fnName] == "@" and
+        isSomeSeqType(it.typ, elem) and hasCallback(elem) and
+        systemOverloads(readonlyCursorAt(dest, 0)):
+      semBracket c, dest, arg, {AllowEmpty, KeepChoices}, elem
+    else:
+      semExpr c, dest, arg, {AllowEmpty, KeepChoices}
     if named:
       dest.addParRi(arg.n.endInfo)
       # reset only reachable inside `if named:`, where namedStart was set:
