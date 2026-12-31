@@ -2,7 +2,7 @@ import std / [assertions, tables, hashes, sets, syncio]
 include ".." / lib / nifprelude
 include ".." / lib / compat2
 import hexer_context, passes
-import ".." / nimony / [nimony_model, programs, decls, typenav, builtintypes]
+import ".." / nimony / [nimony_model, programs, decls, typenav, builtintypes, typeprops]
 import ".." / finalir / finalir_model
 import duplifier, lifter, closuretypes
 
@@ -772,7 +772,10 @@ proc expandInlineIterator(e: var EContext; dest: var TokenBuf; forStmt: ForStmt;
       w.addSymDef(newName, name.info)
       w.addDotToken()
       w.addDotToken()
-      w.copyIntoKind MutT, name.info:
+      # A var of a .view type lowers to the descriptor itself. The hidden
+      # address below needs a pointer to the descriptor, even for an alias.
+      let binding = if varIsTheView(typ): PtrT else: MutT
+      w.copyIntoKind binding, name.info:
         w.takeTree typ
       w.copyIntoKind HaddrX, name.info:
         w.takeTree iter
