@@ -900,19 +900,6 @@ proc borrowSlot(c: var FirContext; n: Cursor): BorrowSlot =
         # A successful store into a singleton replaces its only element.
         result.index = 0
 
-func projectBorrows(dest: var seq[BorrowInfo]; first: int; slot: BorrowSlot) =
-  ## Selecting a field keeps just that field's borrows. A view holder from
-  ## an opaque call has no slot information: any field could carry its borrow.
-  var keep = first
-  for i in first ..< dest.len:
-    let depth = dest[i].slots.len
-    if depth == 0 or slot.index < 0 or dest[i].slots[^1].index < 0 or
-        dest[i].slots[^1] == slot:
-      if i != keep: dest[keep] = dest[i]
-      if depth > 0: dest[keep].slots.setLen(depth - 1)
-      inc keep
-  dest.setLen keep
-
 const MaxViewSlots = 64
 
 type ViewField = tuple[slot: BorrowSlot, typ: Cursor]
@@ -1071,9 +1058,8 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
   ## conversion stores (`Reader(data: toOpenArray(a))`, `D(toOpenArray(a))`).
   let s = extractSymId(value)
   if s != NoSymId:
-    for b in c.p.flow.borrows.held:
-      if b.borrower == s and not b.loopOnly:
-        dest.add b
+    for b in c.p.flow.borrows.carriedBy(s):
+      dest.add b
     let local = getLocalInfo(c.typeCache, s)
     if s in c.p.inlineVars:
       let init = c.p.inlineVars.getOrQuit(s)
@@ -1178,7 +1164,7 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
     of DotX, DdotX, TupatX, ArratX:
       if value.exprKind == DdotX and not derefsPointer(c, value, {RefT}): return
       borrowsCarriedBy(c, value.childCursor, dest)
-      projectBorrows(dest, first, borrowSlot(c, value))
+      projectBorrows(dest, first, [borrowSlot(c, value)])
       # A view selected directly from an incoming holder borrows that
       # field. Other fields of a `var` parameter remain writable.
       var base = value.childCursor
@@ -5580,7 +5566,7 @@ proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
     of DotX, TupatX, ArratX:
       let first = dest.len
       if not forwardedCallbacks(c, value.childCursor, params, args, dest): return false
-      if first < dest.len: projectBorrows(dest, first, borrowSlot(c, value))
+      if first < dest.len: projectBorrows(dest, first, [borrowSlot(c, value)])
       return true
     else: discard
   result = false
@@ -5692,7 +5678,7 @@ proc indexedCallbacks(c: var FirContext; arg, key: Cursor; dest: var seq[BorrowI
     offset = -1
     if not callbacksInStorage(c, arg, dest): closureBindings(c, arg, dest)
   if first < dest.len:
-    projectBorrows(dest, first, BorrowSlot(index: offset))
+    projectBorrows(dest, first, [BorrowSlot(index: offset)])
 
 proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo]) =
   ## A routine that forwards a callback can be called long before the
@@ -5754,7 +5740,7 @@ proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
     of DotX, TupatX, ArratX:
       let first = dest.len
       closureBindings(c, fn.childCursor, dest)
-      if first < dest.len: projectBorrows(dest, first, borrowSlot(c, fn))
+      if first < dest.len: projectBorrows(dest, first, [borrowSlot(c, fn)])
     of HderefX:
       # The compiler can put a var result of [] in an inline temporary.
       closureBindings(c, fn.childCursor, dest)
@@ -6926,7 +6912,7 @@ proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArr
       # The call's result is used after its arguments have been analysed.
       # With unknown length any element may have been the last one.
       var taken = paths
-      projectBorrows(taken, 0, BorrowSlot(index: last))
+      projectBorrows(taken, 0, [BorrowSlot(index: last)])
       c.p.takenCallbacks[toUniqueId(fn)] = move taken
       if last >= 0:
         removeSeqCallbacks(paths, last, true)
@@ -7141,15 +7127,6 @@ proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool) =
   if xRoot != NoSymId: bindClosure(c, xRoot, right, xs)
   if yRoot != NoSymId: bindClosure(c, yRoot, left, ys)
 
-func matchingSlots(a, b: openArray[BorrowSlot]): bool =
-  ## Compare from the root. A call on x[i] might change x[0].field.
-  ## A call on x[1] cannot.
-  for i in 1 .. min(a.len, b.len):
-    let x = a[a.len - i]
-    let y = b[b.len - i]
-    if x.index >= 0 and y.index >= 0 and x != y: return false
-  result = true
-
 proc addRefOrigins(c: var FirContext; value: Cursor; dest: var seq[Cursor]; depth: int) =
   if depth >= 64: return
   if value.isSymbol:
@@ -7280,7 +7257,7 @@ proc includeStoredBorrow(c: var FirContext; b: BorrowInfo) =
     if cursorIsNil(typ): break
     var matches: seq[seq[BorrowSlot]] = @[]
     for path in viewPaths(c, skipModifier(typ)):
-      if matchingSlots(path, b.slots):
+      if borrowRelation(b.slots, path) != DisjointSlots:
         if path.len < b.slots.len:
           matches.setLen 0 # the bounded walk stopped at an enclosing field
           break
@@ -7319,7 +7296,8 @@ proc forgetBorrowFields(c: var FirContext; n: Cursor) =
   if holder == NoSymId: return
   var affected: seq[BorrowInfo] = @[]
   for b in c.p.flow.borrows.held:
-    if b.borrower == holder and b.slots.len > path.len and matchingSlots(b.slots, path):
+    if b.borrower == holder and b.slots.len > path.len and
+        borrowRelation(b.slots, path) != DisjointSlots:
       affected.add b
   includeViewFields(c, n, path.len, affected)
 
@@ -7328,8 +7306,8 @@ proc forgetSharedBorrows(c: var FirContext; n: Cursor) =
   let owner = trackedOwner(c, n)
   if owner == NoSymId: return
   var affected: seq[BorrowInfo] = @[]
-  for b in c.p.flow.borrows.held:
-    if b.borrower == owner and not b.loopOnly and b.slots.len > 0: affected.add b
+  for b in c.p.flow.borrows.carriedBy(owner):
+    if b.slots.len > 0: affected.add b
   for b in affected: includeSharedBorrow(c, owner, b)
 
 proc varResultArgument(c: var FirContext; dest: Cursor): Cursor =
@@ -7497,11 +7475,9 @@ proc readArrayElement(c: var FirContext; n: Cursor; dest: var seq[BorrowInfo]): 
   if holder == NoSymId or outlivesProc(c, holder) or
       getLocalInfo(c.typeCache, holder).kind notin {LetY, VarY}: return false
   let first = dest.len
-  for b in c.p.flow.borrows.held:
-    if b.borrower == holder and not b.loopOnly: dest.add b
+  for b in c.p.flow.borrows.carriedBy(holder): dest.add b
   if dest.len == first: return false
-  for i in countdown(slots.high, 0):
-    projectBorrows(dest, first, slots[i])
+  projectBorrows(dest, first, slots)
   for i in first ..< dest.len: dest[i].info = n.info
   result = true
 
@@ -7569,7 +7545,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
     while e.hasMore:
       if canCarryBorrow(c, e):
         var part = @carried
-        projectBorrows(part, 0, BorrowSlot(index: index))
+        projectBorrows(part, 0, [BorrowSlot(index: index)])
         storeBorrows(c, e, value, part, call)
       inc index
       skip e
