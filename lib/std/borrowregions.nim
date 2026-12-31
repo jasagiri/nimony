@@ -66,3 +66,57 @@ func splitAtMut*[I, T](a: var array[I, T]; k: int): SplitRegions[T] {.establishe
   ## Split by position. For arrays with a nonzero low bound, k is still
   ## the number of elements on the left.
   partition(a.toMutOpenArray(), k)
+
+type
+  RegionBounds* = (int, int)
+    ## Half-open offsets measured from the beginning of the source.
+  RegionStatus* = enum
+    invalidBounds, overlappingRegions, regionsReady
+  DisjointRegions*[N: static[int]; T] = object
+    ## The parts use zero-based positions in the requested order.
+    ## On failure every part is empty.
+    status*: RegionStatus
+    parts*: array[N, MutRegion[T]]
+
+func regionStatus*[N: static[int]](length: int; bounds: array[N, RegionBounds]): RegionStatus =
+  ## Check all endpoints before checking for overlap. No endpoint arithmetic
+  ## is needed, even for low(int), high(int), or an empty interval.
+  if length < 0: return invalidBounds
+  for a in bounds:
+    if a[0] < 0 or a[0] > a[1] or a[1] > length:
+      return invalidBounds
+  for i in 0 ..< N:
+    let (first, past) = bounds[i]
+    if first == past: continue
+    for j in 0 ..< i:
+      let (otherFirst, otherPast) = bounds[j]
+      if otherFirst < otherPast and first < otherPast and otherFirst < past:
+        return overlappingRegions
+  result = regionsReady
+
+func checkedParts[N: static[int]; T](data: MutOpenArray[T]; bounds: array[N, RegionBounds]): DisjointRegions[N, T] =
+  let status = regionStatus(data.len, bounds)
+  # MutOpenArray has no implicit default. Initialize every entry on both
+  # paths with a descriptor tied to data before exposing the group.
+  var parts {.noinit.}: array[N, MutRegion[T]]
+  for i in 0 ..< N:
+    let interval = if status == regionsReady: bounds[i] else: (0, 0)
+    parts[i] = regionPart(data, interval[0], interval[1])
+  result = DisjointRegions[N, T](status: status, parts: parts)
+
+func tryBorrowDisjoint*[N: static[int]; T](s: var seq[T]; bounds: array[N, RegionBounds]): DisjointRegions[N, T] {.establishesBorrow.} =
+  ## Borrow the requested parts as a group after checking their separation.
+  checkedParts(s.toMutOpenArray(), bounds)
+
+func tryBorrowDisjoint*[J; N: static[int]; T](a: var array[J, T]; bounds: array[N, RegionBounds]): DisjointRegions[N, T] {.establishesBorrow.} =
+  ## Position zero corresponds to low(a).
+  checkedParts(a.toMutOpenArray(), bounds)
+
+func tryBorrowDisjoint*[N: static[int]; T](r: var MutRegion[T]; bounds: array[N, RegionBounds]): DisjointRegions[N, T] {.establishesBorrow.} =
+  ## Boundaries are relative to this parent region.
+  checkedParts(r.data, bounds)
+
+func readView*[T](r: var MutRegion[T]): openArray[T] {.establishesBorrow.} =
+  ## Borrow this region for reading, including across task checkpoints.
+  ## Other parts of a disjoint group remain independently writable.
+  r.data.toOpenArray()
