@@ -1,0 +1,1 @@
+tests/nimony/borrows/tborrow_async_copy_errors.nim(8, 15) Error: '=dup' is not available for type <ReadTask[int32,int32,openArray[int32]]>
