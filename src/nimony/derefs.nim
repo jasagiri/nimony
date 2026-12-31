@@ -79,7 +79,8 @@ type
                               ## `var`/`out`/`lent`, or passed by reference
                               ## (`firstParamPassedByRef`)
     props: set[RoutineProp]
-    firstParam: SymId
+    firstParam: SymId  # primary declared source, defaulting to the first parameter
+    explicitSource: bool
     resultSym: SymId
     dangerousLocations: Table[SymId, NifLineInfo]
     raisesType: Cursor  # nil unless the routine is `.raises`
@@ -318,7 +319,7 @@ proc indexesCallerView(c: var Context; fn, receiver: Cursor; resultKind: TypeKin
 proc validBorrowsFrom(c: var Context; n: Cursor; resultKind: TypeKind): bool =
   # --------------------------------------------------------------------------
   # We need to borrow from a location that is derived from the proc's
-  # first parameter.
+  # declared source, defaulting to its first parameter.
   # --------------------------------------------------------------------------
   var n = n
   var someIndirection = false
@@ -343,7 +344,7 @@ proc validBorrowsFrom(c: var Context; n: Cursor; resultKind: TypeKind): bool =
         # it lives, so the rule that it derives from the first parameter is
         # not enforced. Returning such a location that does not derive from
         # it is not officially supported (spec, "Var return type"; #3482).
-        return true
+        return not c.r.explicitSource
       someIndirection = true
     of HderefX, HaddrX, AddrX:
       inc n
@@ -366,15 +367,16 @@ proc validBorrowsFrom(c: var Context; n: Cursor; resultKind: TypeKind): bool =
       skip n # skip the `fn`
       if n.hasMore:
         if indexesCallerView(c, fn, n, resultKind): return true
-        var fnType = skipProcTypeToParams(getType(c.typeCache, fn))
-        assert fnType.isParamsTag
-        let params = fnType
-        inc fnType
-        let firstParam = asLocal(fnType)
-        if isParamLike(firstParam.kind) and not firstParamIsCallers(params):
+        let params = skipProcTypeToParams(getType(c.typeCache, fn))
+        if not params.isParamsTag: return false
+        let sources = resultSources(params)
+        if not cursorIsNil(sources):
+          # A location can't erase the alternative roots of a view.
+          if not isLastSon(sources): return false
+          n = primarySource(params, n)
+          if not n.hasMore: return false
+        elif not firstParamIsCallers(params):
           someIndirection = true
-        # borrowing only work from first parameters:
-        discard "n already at the correct position"
       else:
         break
     else:
@@ -415,7 +417,9 @@ proc mutatesThroughPointer(c: var Context; n: Cursor): bool =
       let t = getType(c.typeCache, n)
       if t.typeKind != MutT and not isViewType(t): break
       n = sub(n)
+      let params = skipProcTypeToParams(getType(c.typeCache, n))
       skip n # skip the `fn`
+      n = primarySource(params, n)
       if not n.hasMore: break
     of DconvX:
       inc n
@@ -478,7 +482,9 @@ proc borrowsFromMutable(c: var Context; call: Cursor; root: var SymId): bool =
   ## A `var T` result or a loop variable borrows from the first argument.
   ## Without one it can only borrow from a global.
   var arg = sub(call)
+  let params = skipProcTypeToParams(getType(c.typeCache, arg))
   skip arg # skip the `fn`
+  arg = primarySource(params, arg)
   result = not arg.hasMore or reachesMutable(c, arg, root)
 
 proc symLocationKind(c: var Context; s: SymId; root: var SymId): LocationKind =
@@ -938,21 +944,22 @@ proc checkObligation(c: var Context; o: var ObligationCheck; n: var Cursor; writ
       var after = fnType
       skip after # the parameters
       # a view result, `toOpenArray(x)`, is written through its first argument
+      let sources = resultSources(fnType)
       let returnsLocation = after.typeKind in {MutT, LentT} or isViewType(after)
       skip after # the return type
       let linear = hasLinearPragma(after)
       inc fnType
       n.into:
         checkObligation(c, o, n, false) # the `fn`
-        var first = true
+        var position = 0
         while n.hasMore:
           let previousFormalParam = fnType
           let pk = if fnType.hasMore: takeLocal(fnType, SkipFinalParRi).typ.typeKind
                    else: NoType
           if pk == VarargsT:
             fnType = previousFormalParam # do not advance the formal parameter
-          let w = pk in {MutT, OutT} or (first and write and returnsLocation)
-          if first and linear and n.isSymbol and n.symId == o.root:
+          let w = pk in {MutT, OutT} or (write and returnsLocation and isResultSource(sources, position))
+          if position == 0 and linear and n.isSymbol and n.symId == o.root:
             # `x[k] = v` or `x[k]` of a `.linear` accessor: the element `x[k]`
             let info = n.info
             inc n
@@ -960,7 +967,7 @@ proc checkObligation(c: var Context; o: var ObligationCheck; n: var Cursor; writ
               elementUse(o, info, n, w)
           else:
             checkObligation(c, o, n, w)
-          first = false
+          inc position
     else:
       n.into: rest()
   else:
@@ -1037,9 +1044,13 @@ proc trProcDecl(c: var Context; n: var Cursor) =
         if c.inferredOwner == symId and isParamLike(firstParam.kind):
           c.inferredOwnerParam = firstParam.typ
         if isParamLike(firstParam.kind):
-          c.r.firstParam = firstParam.name.symId
+          let source = asLocal(primarySource(n, params))
+          c.r.firstParam = source.name.symId
+          c.r.explicitSource = not cursorIsNil(resultSources(n))
           # A generic body's borrows are checked in its instances.
-          c.r.firstParamIsCallers = not isGeneric and firstParamIsCallers(n)
+          c.r.firstParamIsCallers = not isGeneric and
+            (source.typ.typeKind in {MutT, OutT, LentT} or
+             (not c.r.explicitSource and firstParamIsCallers(n)))
         takeTree c.dest, n
       elif i == ProcPragmasPos:
         if isGeneric:
@@ -1269,7 +1280,11 @@ proc trCall(c: var Context; n: var Cursor; e: Expects; dangerous: var bool) =
   # (call) at the `fn`'s position; a `fn` without one (a plugin's `bindSym`
   # choice) leaves the call's own
   c.dest.addParLe(head.tagId, if n.info.isValid: n.info else: info)
-  tr c, n, WantT # `fn` part of the call
+  if n.isSymbol and not cursorIsNil(resultSources(fnType)):
+    c.typeCache.markUsed(n.symId)
+    takeTree c, n
+  else:
+    tr c, n, WantT # `fn` part of the call
 
   var needHderef = false
   var root = NoSymId
@@ -2343,6 +2358,13 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
   case n.kind
   of Symbol:
     c.typeCache.markUsed(n.symId)
+    # Plain proc types carry no result source contract. Until it participates
+    # in type identity, a conversion must not erase a named source.
+    if c.typeCache.fetchSymKind(n.symId) in {ProcY, FuncY} and
+        not cursorIsNil(resultSources(skipProcTypeToParams(getType(c.typeCache, n)))):
+      buildLocalErr c.dest, n.info, "a routine with explicit result sources requires a direct call", n
+      skip n
+      return
     # Closures are now implemented
     let localInfo = c.typeCache.getLocalInfo(n.symId)
     if localInfo.crossedProc > 0 and localInfo.kind in {VarY, LetY, ParamY, ResultY} and
