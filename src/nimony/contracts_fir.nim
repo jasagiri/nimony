@@ -210,6 +210,7 @@ type
     stableBounds: HashSet[SymId] # by-value integer parameters and non-repeating lets
     changingBounds: HashSet[SymId] # plain integer locals, including iteration binders
     sliceSnapshots: Table[int, BoundSnapshot] # endpoint cursor -> saved value
+    boundedConversions: HashSet[int] # whole conversion used only as a slice receiver
     mutableChildren: Table[int, Cursor] # reslice identity -> original call
     readHolders: HashSet[SymId] # locals eligible for lastViewRead
     liveViews: Table[int, HashSet[SymId]] # live-in sets by statement identity
