@@ -115,3 +115,8 @@ func tryBorrowDisjoint*[J; N: static[int]; T](a: var array[J, T]; bounds: array[
 func tryBorrowDisjoint*[N: static[int]; T](r: var MutRegion[T]; bounds: array[N, RegionBounds]): DisjointRegions[N, T] {.establishesBorrow.} =
   ## Boundaries are relative to this parent region.
   checkedParts(r.data, bounds)
+
+func readView*[T](r: var MutRegion[T]): openArray[T] {.establishesBorrow.} =
+  ## Borrow this region for reading, including across task checkpoints.
+  ## Other parts of a disjoint group remain independently writable.
+  r.data.toOpenArray()

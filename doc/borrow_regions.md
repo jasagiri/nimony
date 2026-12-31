@@ -151,3 +151,8 @@ separately constructed slices.
 
 See `tregion_checked` for the element-by-element oracle and
 `tregion_checked_errors`, `tregion_checked_copy_errors` for diagnostics.
+
+Use `group.parts[0].readView()` to lend the first part as an
+`openArray` to a reader. The group protects that part until the reader
+releases its loan. A different part, such as `group.parts[1]`, can still
+be updated. See `tborrow_stage4` for a pooled read.
