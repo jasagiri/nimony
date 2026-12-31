@@ -1,0 +1,1 @@
+tests/nimony/borrows/tborrow_suspend_delay_errors.nim(8, 17) Error: `delay` hands `read` to a scheduler, so its continuation can outlive this frame; parameter `v: openArray[int32]` would alias a location that is already gone. Pass the owned data instead

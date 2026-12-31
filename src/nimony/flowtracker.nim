@@ -194,15 +194,41 @@ func excl*(x: var Borrows; b: BorrowInfo) =
   let i = x.s.find(b)
   if i >= 0: x.delAt i
 
-func overwritten(held, written: openArray[BorrowSlot]): bool =
-  ## Paths run from the innermost slot out. Writing `x.a` replaces `x.a.b`
-  ## but neither `x.c` nor a borrow whose field within `x` is unknown.
-  let start = held.len - written.len
-  if start < 0: return false
-  for i in 0 ..< written.len:
-    # Even two dynamic indices need not select the same element.
-    if written[i].index < 0 or held[start + i] != written[i]: return false
-  result = true
+type BorrowRelation* = enum
+  DisjointSlots, PossibleOverlap, CoversBorrow
+
+func borrowRelation*(held, access: openArray[BorrowSlot]): BorrowRelation =
+  ## Paths are stored leaf first. A read needs every possible source,
+  ## but a write can retire only borrows it definitely covers.
+  ## A shorter held path can represent an opaque aggregate.
+  result = if access.len <= held.len: CoversBorrow else: PossibleOverlap
+  for i in 1 .. min(held.len, access.len):
+    let h = held[held.len - i]
+    let a = access[access.len - i]
+    if h.index < 0 or a.index < 0:
+      # Even after an unknown index, distinct inner fields rule out overlap.
+      result = PossibleOverlap
+    elif h != a:
+      return DisjointSlots
+
+iterator carriedBy*(x: Borrows; holder: SymId): BorrowInfo =
+  ## Copying a value does not transfer an iterator's loop guard, an
+  ## allocation site or the delayed effects of invoking a callback.
+  for b in x.held:
+    if b.borrower == holder and not b.loopOnly: yield b
+
+func projectBorrows*(dest: var seq[BorrowInfo]; first: int;
+                     path: openArray[BorrowSlot]) =
+  ## Select a subvalue from the newly appended sources. Keep opaque
+  ## sources, stripping only the path components we actually know.
+  var keep = first
+  for i in first ..< dest.len:
+    if borrowRelation(dest[i].slots, path) != DisjointSlots:
+      if i != keep: dest[keep] = dest[i]
+      let depth = dest[keep].slots.len
+      dest[keep].slots.setLen(max(0, depth - path.len))
+      inc keep
+  dest.setLen keep
 
 func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = [];
                    callsOnly = false) =
@@ -210,9 +236,17 @@ func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot]
   var i = 0
   while i < x.s.len:
     if x.s[i].borrower == borrower and (not callsOnly or x.s[i].onCall != NoCallEffect) and
-        overwritten(x.s[i].slots, slots):
+        borrowRelation(x.s[i].slots, slots) == CoversBorrow:
       x.delAt i
     else: inc i
+
+func endViewRead*(x: var Borrows; holder: SymId) =
+  ## Last use of the descriptor does not end a loop guard or call effect.
+  for i in countdown(x.s.high, 0):
+    let b = x.s[i]
+    if b.borrower == holder and b.onCall == NoCallEffect and not b.refOrigin and
+        not b.loopOnly and b.slots.len == 0:
+      x.delAt i
 
 func checkpoint*(x: Borrows): int {.inline.} = x.journal.len
 

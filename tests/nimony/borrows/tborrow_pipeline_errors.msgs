@@ -1,0 +1,2 @@
+tests/nimony/borrows/tborrow_pipeline_errors.nim(9, 3) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_pipeline_errors.nim(15, 16) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]

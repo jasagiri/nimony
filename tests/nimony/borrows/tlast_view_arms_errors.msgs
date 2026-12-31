@@ -1,0 +1,2 @@
+tests/nimony/borrows/tlast_view_arms_errors.nim(11, 5) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tlast_view_arms_errors.nim(19, 5) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
