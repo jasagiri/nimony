@@ -5087,7 +5087,7 @@ func borrowedParameter(x: LocalInfo): bool =
 
 proc noteBorrowCapture(c: var FirContext; symId: SymId; x: LocalInfo) =
   if x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY, ParamY} and
-      (borrowedParameter(x) or carriesViews(skipModifier(x.typ))):
+      (borrowedParameter(x) or borrowsByValue(x.typ)):
     c.p.captures.add ViewCapture(routine: c.p.currentProcStart.childCursor.symId,
                                  view: symId, levels: x.crossedProc)
 

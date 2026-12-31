@@ -1,0 +1,8 @@
+tests/nimony/borrows/tview_ref_capture_errors.nim(9, 16) Error: closure capturing borrowed view 'r' may escape its scope [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_capture_errors.nim(12, 16) Error: closure capturing borrowed view 'r' may escape its scope [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_capture_errors.nim(20, 14) Error: closure capturing borrowed view 'r' may escape its scope [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_capture_errors.nim(26, 39) Error: borrow of 'r' escapes the proc through a closure's environment [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_capture_errors.nim(32, 48) Error: borrow of 'r' escapes the proc through a closure's environment [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_capture_errors.nim(37, 47) Error: cannot store a borrow of 'x' in captured variable 'saved' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_capture_errors.nim(45, 60) Error: cannot store a borrow of 'x' in captured variable 'saved' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_capture_errors.nim(55, 12) Error: closure capturing borrowed view 'r' may escape its scope [pass --verbose for the Final IR]
