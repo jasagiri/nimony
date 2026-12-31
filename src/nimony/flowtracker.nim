@@ -141,6 +141,7 @@ type
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
     loopOnly*: bool    ## protects the iterator, not a copy of the yielded value
+    refOrigin*: bool   ## loc is an allocation site this local ref can designate
     onCall*: CallEffect  ## checked only on invoking the holder
     slots*: seq[BorrowSlot]  ## within borrower, innermost first
     loc*: Cursor       ## the borrowed location, as the lowered module writes
@@ -161,7 +162,8 @@ type
 
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
-    a.loopOnly == b.loopOnly and a.onCall == b.onCall and a.slots == b.slots
+    a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and
+    a.onCall == b.onCall and a.slots == b.slots
 
 func find(s: seq[BorrowInfo]; b: BorrowInfo): int =
   result = -1
@@ -175,7 +177,7 @@ iterator held*(x: Borrows): BorrowInfo =
   ## Delayed writes follow the same control-flow joins and scope exits,
   ## but naming a closure does not keep its captured storage borrowed.
   for b in x.s:
-    if b.onCall == NoCallEffect: yield b
+    if b.onCall == NoCallEffect and not b.refOrigin: yield b
 
 func len*(x: Borrows): int {.inline.} = x.s.len
 

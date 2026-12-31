@@ -7000,10 +7000,45 @@ func matchingSlots(a, b: openArray[BorrowSlot]): bool =
     if x.index >= 0 and y.index >= 0 and x != y: return false
   result = true
 
+proc refOrigins(c: var FirContext; value: Cursor): seq[Cursor] =
+  ## Keep allocation sites across copies and joins. Separate constructors
+  ## may point into the same array without sharing a mutable descriptor.
+  result = @[]
+  var src = value
+  if src.isSymbol and src.symId in c.p.inlineVars:
+    src = c.p.inlineVars.getOrQuit(src.symId)
+  if src.exprKind in {NewobjX, NewrefX}:
+    result.add src
+  elif src.isSymbol:
+    for b in c.p.flow.borrows:
+      if b.refOrigin and b.borrower == src.symId: result.add b.loc
+
+proc rememberRef(c: var FirContext; name: SymId; origins: openArray[Cursor]) =
+  for site in origins:
+    c.p.flow.borrows.incl BorrowInfo(borrower: name, refOrigin: true,
+                                     loc: site, info: site.info)
+
+proc refPeers(c: var FirContext; name: SymId): seq[SymId] =
+  ## Different branches may have made different aliases. A write can
+  ## reach any of them, but does not necessarily replace their old data.
+  result = @[]
+  for origin in c.p.flow.borrows:
+    if not origin.refOrigin or origin.borrower != name: continue
+    for b in c.p.flow.borrows:
+      if b.refOrigin and b.borrower != name and toUniqueId(b.loc) == toUniqueId(origin.loc):
+        if b.borrower notin result: result.add b.borrower
+
 proc includeStoredBorrow(c: var FirContext; b: BorrowInfo) =
   ## A dynamic store can land in any matching element. Record each
   ## candidate so that replacing every element later ends the borrow.
   ## A large or incompletely known layout keeps its wildcard.
+  if b.slots.len > 0:
+    let typ = getLocalInfo(c.typeCache, b.borrower).typ
+    if not cursorIsNil(typ) and isViewRef(typ):
+      for peer in refPeers(c, b.borrower):
+        var extra = b
+        extra.borrower = peer
+        c.p.flow.borrows.incl extra
   for slot in b.slots:
     if slot.index >= 0: continue
     let typ = getLocalInfo(c.typeCache, b.borrower).typ
@@ -7327,6 +7362,9 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
     # What the value carries is asked *before* the destination's own borrow
     # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
     # what it borrowed instead of ending up borrowing from itself.
+    var origins: seq[Cursor] = @[]
+    if n.isSymbol and isViewRef(getType(c.typeCache, n)):
+      origins = refOrigins(c, value)
     var fromItself = false
     for b in carried:
       if overlaps(c, n, true, b.loc, true): fromItself = true
@@ -7353,6 +7391,7 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
         b.borrower = holder
         for slot in slots: b.slots.add slot
         includeStoredBorrow(c, b)
+    rememberRef(c, holder, origins)
 
 proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool) =
   let x = if a.exprKind == HaddrX: a.childCursor else: a
@@ -8863,6 +8902,8 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if not n.isDotToken:
     checkRangeAssign c, localType, n
   traverseExpr c, n, call
+  if kind in {VarY, LetY} and not isInline and not initStart.isDotToken and isViewRef(localType):
+    rememberRef(c, name, refOrigins(c, initStart))
   if kind in {VarY, LetY} and (c.p.nested or c.p.closureWrites.len > 0):
     if isSeqContainer(localType):
       noteInitialSeqLength(c, name, initStart)
