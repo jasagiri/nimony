@@ -1,0 +1,8 @@
+tests/nimony/borrows/tregion_checked_errors.nim(6, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_checked_errors.nim(13, 3) Error: 'parent' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_checked_errors.nim(23, 16) Error: mutable argument aliases with mutable parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_checked_errors.nim(23, 33) Error: mutable argument aliases with mutable parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_checked_errors.nim(27, 17) Error: borrow of 'data' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_checked_errors.nim(37, 3) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_checked_errors.nim(42, 18) Error: 'a' is borrowed and cannot be mutated [in code expanded from lib/std/system.nim(39, 4)] [pass --verbose for the Final IR]
+tests/nimony/borrows/tregion_checked_errors.nim(49, 11) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
