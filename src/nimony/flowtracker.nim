@@ -138,6 +138,9 @@ type
   CallEffect* = enum
     NoCallEffect, WritesOnCall, CallsOnCall, InheritedWrite
 
+  PointerFact* = enum
+    NoPointer, AddressPointer, IndirectPointer, RefCell
+
   BorrowInfo* = object
     borrower*: SymId   ## variable holding the borrow; upon `(kill borrower)` the borrow ends
     childView*: int    ## reslice call identity, for active mutable parent checks
@@ -150,6 +153,7 @@ type
                        ## it; `contracts_fir` reads root, fields and indices
                        ## off the tree
     info*: NifLineInfo
+    ptrKind*: PointerFact  ## pointer binding, excluded from active loans
 
   BorrowJEntry = object
     added: bool
@@ -163,6 +167,7 @@ type
     journaling: bool
 
 func sameBorrow(a, b: BorrowInfo): bool {.inline.} =
+  if a.ptrKind != b.ptrKind: return false
   a.borrower == b.borrower and toUniqueId(a.loc) == toUniqueId(b.loc) and
     a.loopOnly == b.loopOnly and a.refOrigin == b.refOrigin and a.refOpaque == b.refOpaque and
     a.onCall == b.onCall and a.slots == b.slots and a.childView == b.childView
@@ -179,7 +184,7 @@ iterator held*(x: Borrows): BorrowInfo =
   ## Delayed writes follow the same control-flow joins and scope exits,
   ## but naming a closure does not keep its captured storage borrowed.
   for b in x.s:
-    if b.onCall == NoCallEffect and not b.refOrigin: yield b
+    if b.ptrKind == NoPointer and b.onCall == NoCallEffect and not b.refOrigin: yield b
 
 func len*(x: Borrows): int {.inline.} = x.s.len
 
@@ -231,6 +236,13 @@ func projectBorrows*(dest: var seq[BorrowInfo]; first: int;
       dest[keep].slots.setLen(max(0, depth - path.len))
       inc keep
   dest.setLen keep
+
+func endPointersOf*(x: var Borrows; holder: SymId; slots: openArray[BorrowSlot]) =
+  for i in countdown(x.s.high, 0):
+    let fact = x.s[i]
+    if fact.ptrKind != NoPointer and fact.borrower == holder and
+        borrowRelation(fact.slots, slots) == CoversBorrow:
+      x.delAt i
 
 func endBorrowsOf*(x: var Borrows; borrower: SymId; slots: openArray[BorrowSlot] = [];
                    callsOnly = false) =
