@@ -812,11 +812,21 @@ proc outlivesProc(c: var FirContext; s: SymId): bool =
   result = x.crossedProc > 0 or x.kind in {GvarY, TvarY, GletY, TletY} or
            (isParamLike(x.kind) and x.typ.typeKind in {MutT, OutT})
 
-proc storeOutlivesProc(c: var FirContext; root: SymId; dest: Cursor): bool =
-  # A by-value parameter is local, but a write through one of its refs
-  # reaches an object the caller can still observe after the call.
-  result = outlivesProc(c, root) or
-    (isParamLike(localInfoOf(c, root).kind) and throughPointer(c, dest, {RefT}))
+proc escapingStoreRoot(c: var FirContext; dest: Cursor): SymId =
+  ## A by-value parameter is local, but a write through one of its refs
+  ## reaches an object the caller can still observe after the call.
+  var root = locRootSym(c, dest)
+  if root == NoSymId or outlivesProc(c, root): return root
+  if not throughPointer(c, dest, {RefT}): return NoSymId
+  # Copying a ref into a let does not copy its pointee. Attribute the
+  # store to the original argument, not the local holding the copy.
+  for depth in 0 ..< 64:
+    let local = localInfoOf(c, root)
+    if isParamLike(local.kind): return root
+    if local.kind != LetY or cursorIsNil(local.val): break
+    root = locRootSym(c, local.val)
+    if root == NoSymId or outlivesProc(c, root): return root
+  result = NoSymId
 
 proc callValueType(c: var FirContext; n: Cursor): Cursor =
   ## A `lent` or `var` result, e.g. a container's `[]`, can itself refer
@@ -7223,8 +7233,8 @@ proc storeThroughElements(c: var FirContext; view, value: Cursor;
       storeThroughElements(c, arg, value, carried)
       return
     let storage = if cursorIsNil(arg): view else: arg
-    let root = locRootSym(c, storage)
-    if root != NoSymId and storeOutlivesProc(c, root, storage):
+    let root = escapingStoreRoot(c, storage)
+    if root != NoSymId:
       checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
       if root == c.p.resultSym: checkResultBorrow(c, value, carried)
     storeThroughVarResult(c, storage, carried)
@@ -7257,8 +7267,8 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       inc index
       skip e
     return
-  let root = locRootSym(c, n)
-  if root != NoSymId and carried.len > 0 and storeOutlivesProc(c, root, n):
+  let root = if carried.len > 0: escapingStoreRoot(c, n) else: NoSymId
+  if root != NoSymId:
     checkBorrowOutlivesProc(c, value, carried, root, throughPointer(c, n, {PtrT}))
     if root == c.p.resultSym: checkResultBorrow(c, value, carried)
 
@@ -7270,8 +7280,8 @@ proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[Borrow
       storeThroughElements(c, arg, value, carried)
       return
     elif ownsViewStorage(typ):
-      let owner = locRootSym(c, arg)
-      if owner != NoSymId and owner != root and storeOutlivesProc(c, owner, arg):
+      let owner = escapingStoreRoot(c, arg)
+      if owner != NoSymId and owner != root:
         checkBorrowOutlivesProc(c, value, carried, owner)
         if owner == c.p.resultSym: checkResultBorrow(c, value, carried)
       storeThroughVarResult(c, arg, carried)
