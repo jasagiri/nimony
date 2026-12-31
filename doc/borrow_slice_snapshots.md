@@ -59,3 +59,10 @@ lifetime checks continue to apply.
 See `tests/nimony/borrows/tslice_snapshots.nim` and
 `tslice_snapshots_errors.nim` for the executable examples and expected
 diagnostics. Existing `tproven_slices` tests cover the immutable cases.
+
+## Pointer receivers
+
+A pointer to one known array or sequence uses the owner's coordinate
+system. The compiler keeps the original bound expressions and the owner
+selected at creation, even if the pointer is later redirected. Independent
+or unknown offsets into raw memory do not establish disjointness.
