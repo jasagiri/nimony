@@ -40,29 +40,29 @@ type
     ceDeflate     ## `deflate`: zlib, or raw DEFLATE from servers that erred
     ceUnknown     ## anything else, including a chain of several codings
 
-proc lower(c: char): char {.inline.} =
+func lower(c: char): char {.inline.} =
   if c >= 'A' and c <= 'Z': char(ord(c) + 32) else: c
 
-proc eqIgnoreCase(a: openArray[char]; b: string): bool =
+func eqIgnoreCase(a: openArray[char]; b: string): bool =
   if a.len != b.len: return false
   for i in 0..<a.len:
     if lower(a[i]) != b[i]: return false
   result = true
 
-proc startsWithIgnoreCase(a: openArray[char]; b: string): bool =
+func startsWithIgnoreCase(a: openArray[char]; b: string): bool =
   if a.len < b.len: return false
   result = eqIgnoreCase(toOpenArray(a, 0, b.len - 1), b)
 
-proc endsWithIgnoreCase(a: openArray[char]; b: string): bool =
+func endsWithIgnoreCase(a: openArray[char]; b: string): bool =
   if a.len < b.len: return false
   result = eqIgnoreCase(toOpenArray(a, a.len - b.len, a.len - 1), b)
 
-proc trimmed(s: openArray[char]; a, b: var int) =
+func trimmed(s: openArray[char]; a, b: var int) =
   ## Shrink `a ..< b` past optional whitespace at both ends.
   while a < b and (s[a] == ' ' or s[a] == '\t'): inc a
   while b > a and (s[b - 1] == ' ' or s[b - 1] == '\t'): dec b
 
-proc parseQ(s: openArray[char]): int =
+func parseQ(s: openArray[char]): int =
   ## A qvalue (RFC 9110 §12.4.2) in thousandths: `1`, `0.8`, `0.125`. A
   ## malformed one counts as `1`, as browsers treat it — the header is a
   ## preference, and refusing a client over its syntax helps nobody.
@@ -78,7 +78,7 @@ proc parseQ(s: openArray[char]): int =
     scale = scale div 10
     inc i
 
-proc chooseCoding*(acceptEncoding: openArray[char]): ContentCoding =
+func chooseCoding*(acceptEncoding: openArray[char]): ContentCoding =
   ## The coding to answer with, given a request's `Accept-Encoding` value:
   ## `ceGzip` or `ceDeflate` when the client accepts one with a non-zero
   ## qvalue (gzip on a tie), else `ceIdentity`.
@@ -129,7 +129,7 @@ proc chooseCoding*(m: HttpMsg): ContentCoding =
   if not m.contains(hAcceptEncoding): ceIdentity
   else: chooseCoding(m.getStr(hAcceptEncoding))
 
-proc isCompressible*(contentType: openArray[char]): bool =
+func isCompressible*(contentType: openArray[char]): bool =
   ## Whether a body of this media type is worth compressing: text and the
   ## structured text formats, not images, archives or video, which are
   ## compressed already and only grow.
@@ -168,14 +168,14 @@ proc codingOf*(m: HttpMsg): ContentCoding =
   if eqIgnoreCase(toOpenArray(s, 0, s.len - 1), "x-gzip"): ceGzip
   else: ceUnknown
 
-proc codingTag*(c: ContentCoding): HttpTag =
+func codingTag*(c: ContentCoding): HttpTag =
   ## The `Content-Encoding` value for `c`.
   case c
   of ceGzip: vGzip
   of ceDeflate: vDeflate
   else: vIdentity
 
-proc encodeFormat*(c: ContentCoding): Format =
+func encodeFormat*(c: ContentCoding): Format =
   ## The container to write for `c`. `deflate` is zlib: RFC 9110 says so, and
   ## raw DEFLATE is what the servers that got it wrong sent, not what anyone
   ## should send now.
@@ -193,7 +193,7 @@ type
     rawLimit: int     ## most encoded bytes allowed
     raw: int
 
-proc initContentDecoder*(coding: ContentCoding; limit: int): ContentDecoder =
+func initContentDecoder*(coding: ContentCoding; limit: int): ContentDecoder =
   ## `UnimplementedOperation` is the caller's to raise for `ceUnknown`
   ## before getting here: it is a 415 on a server and a failure on a client,
   ## and only the caller knows which it is.
@@ -201,26 +201,32 @@ proc initContentDecoder*(coding: ContentCoding; limit: int): ContentDecoder =
   ## The encoded side is capped too, a little above `limit`. Without that,
   ## empty stored blocks — five bytes each, producing nothing — would let a
   ## chunked body run forever under a decoded limit it never reaches.
+  let clamped = max(limit, 0)
+  let extra = clamped div 64 + 1024
+  let rawLimit = if clamped > high(int) - extra: high(int) else: clamped + extra
+  let dec = if coding == ceIdentity: default(Decoder)
+            else: initDecoder(if coding == ceGzip: fmtGzip else: fmtDetect)
   ContentDecoder(coding: coding,
-                 dec: initDecoder(if coding == ceGzip: fmtGzip else: fmtDetect),
-                 limit: limit, rawLimit: limit + limit div 64 + 1024, raw: 0)
+                 dec: dec,
+                 limit: limit, rawLimit: rawLimit, raw: 0)
 
 proc add*(cd: var ContentDecoder; piece: openArray[char];
           dest: var string) {.raises.} =
   ## Decode `piece`, appending to `dest`. `ContentTooLong` past either
   ## limit, `SyntaxError` for a coding that is corrupt.
+  if cd.limit < 0 or dest.len > cd.limit: raise ContentTooLong
+  if piece.len > cd.rawLimit - cd.raw: raise ContentTooLong
   cd.raw += piece.len
-  if cd.raw > cd.rawLimit: raise ContentTooLong
   if cd.coding == ceIdentity:
-    if dest.len + piece.len > cd.limit: raise ContentTooLong
-    for c in piece: dest.add c
+    if piece.len > cd.limit - dest.len: raise ContentTooLong
+    dest.add piece
   else:
     cd.dec.feed(piece)
     let st = cd.dec.decode(dest, cd.limit - dest.len)
     if st == infOutputFull: raise ContentTooLong
     if st == infError: raise SyntaxError
 
-proc finish*(cd: ContentDecoder) {.raises.} =
+func finish*(cd: ContentDecoder) {.raises.} =
   ## The body has ended. `SyntaxError` when the coding had not: a compressed
   ## body cut short decodes to a prefix that looks like a whole, and the
   ## trailer check is the only thing that tells them apart.
@@ -255,7 +261,7 @@ proc readContent*(c: var HttpConn; m: HttpMsg; limit = 8 * 1024 * 1024;
     let delimited = left < 0
     while delimited or left > 0:
       let want = if delimited or left > buf.len: buf.len else: left
-      let n = c.readBody(toOpenArray(buf, 0, want - 1), dl)
+      let n = c.readBody(toMutOpenArray(buf, 0, want - 1), dl)
       if n == 0:
         if delimited: break
         raise EndOfStreamError

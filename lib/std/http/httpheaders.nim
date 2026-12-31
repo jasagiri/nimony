@@ -30,7 +30,7 @@ template headers*(s: string): HttpHeaders {.plugin: "../deps/httpheaders".}
   ## `headers"Accept: application/json\r\n"`. A malformed block is a
   ## compile-time error. Values known only at run time go through `add`.
 
-proc add*(h: var HttpHeaders; name, value: string) {.raises.} =
+func add*(h: var HttpHeaders; name, value: string) {.raises.} =
   ## Appends `name: value`. `BadOperation` for a name outside the token
   ## characters or a CR/LF in the value.
   if name.len == 0: raise BadOperation
@@ -49,13 +49,16 @@ iterator pairs*(h: HttpHeaders): (string, string) =
   ## Every name and value in wire order, preserving duplicate fields and name
   ## spelling. Values have surrounding whitespace removed.
   let s = string(h)
-  var i = 0
+  var i: Natural = 0
   while i < s.len:
     let eol = s.find("\r\n", i)
-    let stop = if eol < 0: s.len else: eol
+    var stop = s.len
+    if eol >= 0: stop = eol
     let colon = s.find(':', i)
     if colon > i and colon < stop:
       yield (s.substr(i, colon - 1), s.substr(colon + 1, stop - 1).strip())
+    # no "\r\n" left: done (and `stop + 2` cannot wrap past here)
+    if stop > s.len - 2: break
     i = stop + 2
 
 iterator values*(h: HttpHeaders; name: string): string =
@@ -63,12 +66,12 @@ iterator values*(h: HttpHeaders; name: string): string =
   for (n, v) in pairs(h):
     if cmpIgnoreCase(n, name) == 0: yield v
 
-proc get*(h: HttpHeaders; name: string): string =
+func get*(h: HttpHeaders; name: string): string =
   ## The first value of `name`, case-insensitively; `""` if absent.
   result = ""
   for v in values(h, name): return v
 
-proc has*(h: HttpHeaders; name: string): bool =
+func has*(h: HttpHeaders; name: string): bool =
   ## Whether `name` is present, case-insensitively, even if its value is empty.
   result = false
   for (n, v) in pairs(h):
@@ -80,7 +83,7 @@ func spelledLineEnds*(s: string): string =
   result = newStringOfCap(s.len)
   var i = 0
   while i < s.len:
-    if s[i] == '\\' and i + 3 < s.len and s[i+1] == 'r' and s[i+2] == '\\' and
+    if s[i] == '\\' and i < s.len - 3 and s[i+1] == 'r' and s[i+2] == '\\' and
        s[i+3] == 'n':
       result.add "\r\n"
       i += 4
@@ -110,7 +113,7 @@ func headerBlockError*(s: string): string =
     while i < s.len and s[i] != '\r':
       if s[i] == '\n': return "line " & $line & ": a bare LF inside a value"
       inc i
-    if i + 1 >= s.len or s[i+1] != '\n':
+    if i >= s.len - 1 or s[i+1] != '\n':
       return "line " & $line & ": every line must end in \\r\\n"
     i += 2
     inc line

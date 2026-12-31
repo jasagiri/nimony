@@ -24,8 +24,8 @@
 | `(sizeof T)`           | LengExpr, NimonyExpr | `sizeof` operation |
 | `(alignof T)`          | LengExpr, NimonyExpr | `alignof` operation |
 | `(offsetof T Y)`       | LengExpr, NimonyExpr | `offsetof` operation |
-| `(oconstr T (kv Y X)*)`; `(oconstr T (oconstr...)? (kv Y X*))` | LengExpr, NimonyExpr, NiflerKind | object constructor. **Total**: it names every field of `T` — inherited ones included, in any order — so a consumer may store exactly the fields listed and zero nothing, which is what the native back end does. Sem fills in whatever the source omitted (`buildDefaultObjConstr`); a hexer pass that synthesizes a constructor for a type it invented owes the same and gets its defaults from `hexer/defaultvalues`. A `(union)` type is the exception: its members share storage, so only the active one is named |
-| `(aconstr T X*)`       | LengExpr, NimonyExpr | array constructor |
+| `(oconstr T (kv Y X)*)`; `(oconstr T (oconstr...)? (kv Y X*))` | LengExpr, NimonyExpr, NiflerKind | object constructor. **Total**: it names every field of `T` — inherited ones included, in any order — so a consumer may store exactly the fields listed and zero nothing, which is what the native back end does. Sem fills in whatever the source omitted (`buildDefaultObjConstr`), and a constructor whose case selector is only known at run time, so it can name no branch, becomes a call of a hidden init proc (`objinit.0.I<key>`, folded across modules like a generic instance) whose arms are total constructors; a hexer pass that synthesizes a constructor for a type it invented owes the same and gets its defaults from `hexer/defaultvalues`. A `(union)` type is the exception: its members share storage, so only the active one is named |
+| `(aconstr T X*)`       | LengExpr, NimonyExpr | array constructor. With no `X` it is the all-zero array of type `T`, whatever its length: desugar emits it for a zero `default(array)` (nimony#2846) so a huge array stays one node, and a back end fills `sizeof(T)` zero bytes in place |
 | `(bracket X*)`         | NimonyExpr, NiflerKind | untyped array constructor |
 | `(curly X*)`           | NimonyExpr, NiflerKind | untyped set constructor |
 | `(curlyat X X)`        | NimonyExpr, NiflerKind | curly expression `a{i}` |
@@ -35,8 +35,8 @@
 | `(add T X X)`          | LengExpr, NimonyExpr | |
 | `(sub T X X)`          | LengExpr, NimonyExpr | |
 | `(mul T X X)`          | LengExpr, NimonyExpr | |
-| `(div T X X)`          | LengExpr, NimonyExpr | |
-| `(mod T X X)`          | LengExpr, NimonyExpr | |
+| `(div T X X .X?)`      | LengExpr, NimonyExpr | a trailing `.` says the divisor is proven non-zero, so no division-by-zero check is owed. The contract prover writes it into the published (post-sem) module, so every reader of a published body sees it (`expreval`, `renderer`, the hexer passes up to `desugar`, which drops it); no Leng tree carries it |
+| `(mod T X X .X?)`      | LengExpr, NimonyExpr | like `div` |
 | `(shr T X X)`          | LengExpr, NimonyExpr | |
 | `(shl T X X)`          | LengExpr, NimonyExpr | |
 | `(bitand T X X)`       | LengExpr, NimonyExpr | |
@@ -92,13 +92,13 @@
 | `(else X)`; `(else .T)` | LengOther, NimonyOther, NiflerKind | `else` action, or the default branch of a Leng discriminated `union` |
 | `(typevars (typevar ...)*)` | NimonyOther, NiflerKind | type variable/generic parameters; after sem an entry may also be a `(staticTypevar ...)` |
 | `(break .Y)`; `(break)` | LengStmt, NimonyStmt, NiflerKind | `break` statement |
-| `(continue .Y)`; `(continue)` | NimonyStmt, NiflerKind, FinalIrKind | `continue` statement |
+| `(continue .Y)`; `(continue)`; `(continue .X)` | NimonyStmt, NiflerKind, FinalIrKind, LengStmt | `continue` statement. In Leng and the multi-join IR it is a `(loop)` body's last statement, its sole back-edge: `(continue .)` always repeats, `(continue X)` repeats while `X` holds and otherwise leaves the loop. `X` has no effect: no call, no write, no flag read (`ovf`); a load is fine |
 | `(for X ... S)` | NimonyStmt, NiflerKind | for statement |
 | `(while X S)` | LengStmt, NimonyStmt, NiflerKind| `while` statement |
-| `(corofor X S)` | NimonyStmt | closure-iterator for loop, lowered shape used between iterinliner and cps; first child is the iterator call, second child is a `(stmts ...)` whose first inner statement is a `(var :forLoopVar T .)` declaration that receives each yielded value |
+| `(corofor X S)`; `(corofor X Y)` | NimonyStmt | `for` loop over a `.closure` or `.passive` iterator, from iterinliner to lambdalifting; first child is the iterator call, whose last argument is the address of the loop variable, second child is the loop body. Lambdalifting lays the loop out and leaves `(corofor X Y)` for cps where it starts a `.passive` iterator: `Y` is the pointer to the loop's `system.Join` |
 | `(case X (of (ranges...) S)+ (else X)?)` | LengStmt, NimonyStmt, NimonyOther, NiflerKind | `case` statement |
 | `(of (ranges ...) S)`; `(of (ranges ...) .T)` | LengOther, NimonyOther, NiflerKind | `of` branch within a `case` statement, or of a Leng discriminated `union` |
-| `(lab D)` | LengStmt, LengSym, NimonyStmt, NimonySym, FinalIrKind | label, target of a `jmp` instruction. Also a **Nimony** statement: `xelim` lowers short-circuit `and`/`or` chains to the flat `(if c (jmp L))` / `(lab L)` form (the two-target condition compiler, see `doc/final_ir.md`), which needs a merge label that is not an enclosing region's end — something `(block)`/`(break)` cannot express without one wrapper per merge |
+| `(lab D)` | LengStmt, LengSym, NimonyStmt, NimonySym, FinalIrKind | label, target of a `jmp` instruction. Also a **Nimony** statement: `xelim` lowers short-circuit `and`/`or` chains to the flat `(if c (jmp L))` / `(lab L)` form (the two-target condition compiler, see `doc/internals/multi_join_ir.md`), which needs a merge label that is not an enclosing region's end — something `(block)`/`(break)` cannot express without one wrapper per merge |
 | `(jmp Y)` | LengStmt, NimonyStmt, FinalIrKind | jump/goto instruction. In Nimony IR it is **forward-only and scoped**: it may leave enclosing constructs but never enter one, and it never crosses a scope that owns destructible locals |
 | `(ret .X)` | LengStmt, NimonyStmt, NiflerKind | `return` instruction |
 | `(yld .X)` | NimonyStmt, NiflerKind | yield statement |
@@ -135,7 +135,7 @@
 | `(noinline)` | LengPragma, NimonyPragma | `noinline` proc annotation |
 | `(closure)` | NimonyPragma | `closure` proc annotation; not a calling convention anymore, simply annotates a proc as a closure |
 | `(attr STR)` | LengPragma | general attribute annotation |
-| `(smry EFFECT* (param INT INT PARAMFLAG*)* RESULT?)` | LengPragma | alias-aware function-summary annotation: a partition of the parameters, the result and an implicit "outside" world. Assignments are directed: `obj.field = x` writes the object and reads `x` without identifying them; `x = obj.field` copies the field into `x`'s slot without making `x` an alias of the object. `EFFECT` idents: `writeGlobal`, `readGlobal`, `callsUnknown`, `raises`. Each `(param INDEX CLS PARAMFLAG*)` carries the parameter index, its partition class `CLS` (parameters with equal `CLS` may alias via pointer/object identity — a bare `p = q`, not a field store/load; `CLS` is the smallest param index in the class) and `PARAMFLAG` idents `reads`/`writes` (the call may read/write through the parameter's reachable graph), `slot` (a `var` parameter whose own binding is reassigned, not just its pointee) and `escapes` (the graph is stored into a global or passed to a callee with no summary). `RESULT` (`result INT (resultEscapes)?`) is the partition class the return value joins — omitted means the result is its own fresh class — and whether that graph escapes. |
+| `(smry EFFECT* (param INT INT PARAMFLAG*)* RESULT?)` | LengPragma | alias-aware function-summary annotation: a partition of the parameters, the result and an implicit "outside" world. Assignments are directed: `obj.field = x` writes the object and reads `x` without identifying them; `x = obj.field` copies the field into `x`'s slot without making `x` an alias of the object. `EFFECT` idents: `writeGlobal`, `readGlobal`, `callsUnknown`, `raises`, `emit` (written first: the body holds an `emit` naming a location, so the optimizer leaves it as written and the inliner keeps it a call). Each `(param INDEX CLS PARAMFLAG*)` carries the parameter index, its partition class `CLS` (parameters with equal `CLS` may alias via pointer/object identity — a bare `p = q`, not a field store/load; `CLS` is the smallest param index in the class) and `PARAMFLAG` idents `reads`/`writes` (the call may read/write through the parameter's reachable graph), `slot` (a `var` parameter whose own binding is reassigned, not just its pointee) and `escapes` (the graph is stored into a global or passed to a callee with no summary). `RESULT` (`result INT (resultEscapes)?`) is the partition class the return value joins — omitted means the result is its own fresh class — and whether that graph escapes. |
 | `(varargs T X. STR)`; `(varargs T Y)` | NimonyPragma, NimonyType, LengType | `varargs` type/proc annotation: Nimony carries the element type and an optional transformer symbol (e.g. `` `$` ``); Leng keeps only the element type |
 | `(was STR)` | LengPragma | |
 | `(selectany)` | LengPragma, NimonyPragma | |
@@ -147,6 +147,8 @@
 | `(nodecl)` | LengPragma, NimonyPragma | `nodecl` annotation |
 | `(incl T X X)` | NimonyStmt | `incl` set operation; first child is the set's element type |
 | `(excl T X X)` | NimonyStmt | `excl` set operation; first child is the set's element type |
+| `(inc T X X?)` | NimonyStmt | `inc` of an ordinal location; `T` is the location's type, the optional step defaults to 1. A `range` location owes its range, like `x = succ(x, y)`. Lowered to `asgn`/`add` by the hexer |
+| `(dec T X X?)` | NimonyStmt | `dec` of an ordinal location; like `inc` |
 | `(include X+)` | NimonyStmt, NiflerKind | `include` statement |
 | `(import X+)` | NimonyStmt, NiflerKind | `import` statement |
 | `(importas X X)` | NimonyStmt, NiflerKind | `import as` statement |
@@ -163,9 +165,8 @@
 | `(raises ...)` | LengPragma, NimonyPragma | proc annotation; optional list of exception types the proc may raise |
 | `(errs)` | LengPragma | proc annotation |
 | `(static T)`; `(static)`; `(static X)` | LengPragma, NimonyType, NimonyExpr, NiflerKind | `static` type or annotation; as an expression, `static(expr)` evaluates `expr` at compile time |
-| `(ite X S .S S? STR_LIT?)` | ControlFlowKind, FinalIrKind, LengStmt | if-then-else, optionally followed by `join` information and by a label. The Final IR and `controlflow.nim` use the three-child form, whose else-part may be `.`; the `join` slot is Leng's |
-| `(itec X S S)` | FinalIrKind, LengStmt | if-then-else (that was a `case`) |
-| `(loop S)` | FinalIrKind, LengStmt | infinite loop; the body ends in `(continue .)`, its sole back-edge, and every forward exit is a `(jmp …)` |
+| `(ite X S .S S? STR_LIT?)` | ControlFlowKind, FinalIrKind, LengStmt | if-then-else, optionally followed by `join` information and by a label. The multi-join IR and `controlflow.nim` use the three-child form, whose else-part may be `.`; the `join` slot is Leng's |
+| `(loop S)` | FinalIrKind, LengStmt | loop; the body ends in `(continue .X)`, its sole back-edge, and every forward exit is a `(jmp …)` to a label after the loop |
 | `(v X INT_LIT)` | FinalIrKind | `versioned` locations |
 | `(etupat X INT_LIT)` | FinalIrKind | tupat expression for error handling |
 | `(unknown X)` | FinalIrKind | location's contents is unknown at this point |
@@ -182,7 +183,7 @@
 | `(callargs X*)` | NimonyOther | grouped call arguments in a for-loop plugin input |
 | `(forcall <name> (callargs X*) (unpackflat ...) S)` | NimonyOther | for-loop plugin input: the iterator name, grouped call arguments, loop variables, and the loop body |
 | `(unpackdecl S+)` | NimonyStmt, NiflerKind | unpack var/let/const declaration |
-| `(except .Y X)` | NimonyOther, NiflerKind | except subsection |
+| `(except .X X)` | NimonyOther, NiflerKind | except subsection |
 | `(fin S)` | NimonyOther, NiflerKind | finally subsection |
 | `(tuple (fld ...)* <or> T*)` | NimonyType, NiflerKind | `tuple` type |
 | `(closureTuple T T)` | NimonyType | internal lifted-closure tuple type: `(closureTuple <proctype> (ref RootObj))`. Structurally a two-element tuple — a function pointer plus its environment — but tagged distinctly so lambda lifting and the coroutine transform can recognize an *already lifted* closure/iterator value by its tag instead of by probing a plain `(tuple ...)`. Produced by `hexer`'s `lambdalifting`/`coro_transform`/`cps` only; `lengcgen` lowers it to an ordinary Leng `(tuple ...)` |
@@ -223,6 +224,7 @@
 | `(borrow)` | NimonyPragma | `borrow` pragma |
 | `(noSideEffect)` | NimonyPragma | `noSideEffect` pragma |
 | `(nodestroy)` | NimonyPragma | `nodestroy` pragma |
+| `(lifted)` | NimonyPragma | the lifter generated this hook (a *derived* hook, `lifter.genProcDecl`); a written hook, or an instance of one, has no `(lifted)`. Never written by the user |
 | `(plugin X)` | NimonyPragma | `plugin` pragma |
 | `(bycopy)` | NimonyPragma | `bycopy` pragma |
 | `(byref)` | NimonyPragma | `byref` pragma |
@@ -231,6 +233,7 @@
 | `(ensures X)` | NimonyPragma | `ensures` pragma |
 | `(assume X)` | NimonyPragma, NimonyStmt, FinalIrKind | `assume` pragma/annotation |
 | `(assert X)` | NimonyPragma, NimonyStmt, FinalIrKind | `assert` pragma/annotation |
+| `(invariant X)` | NimonyPragma, NimonyStmt, FinalIrKind | `invariant` pragma: a loop invariant, the first statement of a loop body |
 | `(build X)`; `(build STR STR STR)`; `(build STR STR STR STR)` | NimonyPragma, NifIndexKind | `build` pragma; in the index, each `(tup …)` entry is `(lang source flags [objectName])` for a `compile`d file, or `(builder tool args [linkflags])` for a `build` backend |
 | `(feature STR)` | NimonyPragma | `feature` pragma |
 | `(string)` | NimonyPragma | `string` pragma |
@@ -257,7 +260,7 @@
 | `(hcall X*)` | NimonyExpr, NimonyStmt | hidden converter call |
 | `(compiles X)` | NimonyExpr | |
 | `(declared X)` | NimonyExpr | |
-| `(defined X)` | NimonyExpr | |
+| `(defined X+)` | NimonyExpr, LengExpr | `defined(x)`; in Leng (and in Nimony under `.feature: "totalWhens"`) `(defined "linux" "bsd")`: true if one of the string literals is a platform fact (`--os`, `--cpu`, `--plat`). The code generator collapses an `ite` over it to the taken arm |
 | `(astToStr X)` | NimonyExpr | converts AST to string |
 | `(bindSym X)` | NimonyExpr | hygienic symbol reference inside a macro body: at sem time, resolves the string-literal argument in the macro's *definition* scope and replaces the call with a `(call newSymNode "<full-sym-name>")` so the plugin emits a NIF Symbol token that bypasses call-site lookup |
 | `(bindSymName X)` | NimonyExpr | plugin-side cousin of `bindSym`: at sem time, resolves the string-literal argument in the surrounding module's *definition* scope and replaces the call with a `StringLit` carrying the fully-qualified symbol name. Plugin authors feed the resulting string to `addSymUse(builder, name)` so the emitted NIF contains a resolved `Symbol` token. |
@@ -269,7 +272,7 @@
 | `(unpack)` | NimonyExpr | magic varargs expansion — see *Tuple Unpacking* section below |
 | `(fields T X X?)` | NimonyExpr | fields iterator |
 | `(fieldpairs T X X?)` | NimonyExpr | fieldPairs iterator |
-| `(enumtostr X)` | NimonyExpr | |
+| `(enumtostr X)` | NimonyExpr | `$` of an enum value `X`. Sem keeps it, `expreval` folds it, and hexer's `desugar` turns it into a call of the enum type's `$`, which it generates under the instantiation name `` `dollar.0.I<key>.<module> `` so DCE keeps one copy program-wide |
 | `(ismainmodule)` | NimonyExpr | |
 | `(instantiationinfo)` | NimonyExpr | the call site as a `(filename, line, column)` tuple; inside a template body, the site of the template call |
 | `(defaultobj T)` | NimonyExpr | |
@@ -291,6 +294,8 @@
 | `(ltset T X X)` | NimonyExpr | |
 | `(inset T X X)` | NimonyExpr | |
 | `(card T X)` | NimonyExpr | |
+| `(succ T X X?)` | NimonyExpr | successor of an ordinal of type `T`, the optional step defaults to 1; for a `range` `T` the result owes `T`'s range. Lowered to `add` by the hexer |
+| `(pred T X X?)` | NimonyExpr | predecessor; like `succ` |
 | `(emove X)` | NimonyExpr | |
 | `(destroy X)` | NimonyExpr, HookKind | |
 | `(dup X)` | NimonyExpr, HookKind| |
@@ -341,14 +346,14 @@
 | `(profiler X)` | NimonyPragma | `profiler` pragma; accepted for Nim source compatibility, semantically ignored |
 | `(stacktrace X)` | NimonyPragma | `stackTrace` pragma; accepted for Nim source compatibility, semantically ignored |
 | `(gcsafe)` | NimonyPragma | `gcsafe` pragma; accepted for Nim source compatibility, semantically ignored |
-| `(used)` | NimonyPragma | `used` pragma; accepted for Nim source compatibility, semantically ignored |
+| `(used)` | NimonyPragma | `used` pragma: exempts a let/var/const local from the unused check; sem also puts it on the locals a template expansion declares |
 | `(compile X)`; `(compile X X)`; `(compile (tup X X))` | NimonyPragma | `compile` pragma (Nim-compatible): compile a foreign C/C++/ObjC source and link its object; the source language is inferred from the file extension, e.g. `.m` → Objective-C. Every argument is a constant string expression; the tuple form is `(pattern, objectPattern)` |
 | `(bundle STR STR)`; `(bundle STR STR STR)` | NimonyPragma, NifIndexKind | `bundle` pragma: a custom linker command override `(builder, tool[, args])`; the `tool` is built on demand by `builder` and replaces the final link step, consuming the project's link manifest |
 | `(toClosure X)` | NimonyExpr | converts non closure proc to closure proc |
 | `(sync)` | NimonyPragma | `sync` routine pragma: the routine may operate on a shared global (or a field of one) passed to one of its `var`/`ptr` parameters; inside its body those parameters are themselves only usable as such arguments to other `.sync` routines |
 | `(assumeSync)` | NimonyPragma | `assumeSync` marker; only valid inside `{.cast(assumeSync).}:` pragma blocks (the block may access shared globals freely) |
 | `(instruction STR)` | NimonyPragma, LengPragma | target-pinned instruction annotation; the argument is an opcode NAME from `lib/intrinsics`'s `IntrinsicOp`, spelled as a string literal (`{.instruction: "bsf".}`). A string, not an ident: the name is data resolved by table lookup, it is never subject to scope or overload resolution, and an ident would additionally have to dodge Nim's keywords. The proc is a *declaration* of one machine instruction: calls to it become `(instr …)`, never an ABI call. Its signature spelling is dictated by the row's operand roles and checked at the declaration |
-| `(intrinsic STR)` | NimonyPragma, LengPragma | portable-intrinsic annotation; like `instruction` (same string-literal argument) but the opcode is target-neutral and may expand to any number of instructions (`Memcpy`, `AtomicFetchAdd`, …). Its signature is unified against the row's shape at the declaration |
+| `(intrinsic STR)` | NimonyPragma, LengPragma | portable-intrinsic annotation; like `instruction` (same string-literal argument) but the opcode is target-neutral and may expand to any number of instructions (`copyMemIns`, `AtomicFetchAdd`, …). Its signature is unified against the row's shape at the declaration |
 | `(instr SYM X*)` | LengExpr, LengStmt | intrinsic/instruction application. Typed exactly like `(call SYM X*)` — `SYM`'s params and return type drive everything — but a distinct tag, so a consumer sees "not an ABI call" from the tag alone. `SYM` must carry `(instruction …)` or `(intrinsic …)`. Selection-final: no pass may substitute a different opcode |
 | `(register STR)` | NimonyPragma, LengPragma | pins a parameter, result or local to a named machine register (`{.register: "rdi".}`). In an `{.assembler.}` proc this is an *assertion* the back end verifies; in an ordinary proc it is a hard pin the register allocator honours |
 | `(stack)` | NimonyPragma, LengPragma | pins a local to a stack slot rather than a register (`{.stack.}`) — the memory counterpart of `(register …)` |
@@ -357,7 +362,7 @@
 | `(needtypes SYM+)` | NimonyOther | emitted by a template *plugin* as its entire output to ask the compiler for the declarations of the named symbols. The compiler appends them to the plugin's second input (`loadTypeDefinitions()`) and runs the plugin again. This is how a plugin resolves a nominal type: it arrives in the main input as an opaque `Symbol`, and a plugin runs in its own process with no way to look it up. Only what is asked for is shipped, so a plugin that never asks pays nothing. Requesting a symbol that was already provided is a hard error, which is what bounds the loop |
 | `(alwaysInline)` | LengPragma, NimonyPragma | the `{.alwaysInline.}` proc pragma: splice this proc at every call site, unconditionally — no size bound, no per-call-site score. Unlike `(inline)`, which is an *emission* annotation the inlining policy deliberately ignores, this one overrides the policy. It is the author asserting what a token count cannot see: typically "my hot path is two instructions and the bulk is a cold tail behind a `(noinline)` callee". Only the recursion guard still applies — that is termination, not heuristics |
 | `(naked)` | NimonyPragma, LengPragma | the `{.naked.}` **proc pragma** (no children): emit NO prologue and NO epilogue — the proc never touches SP, so on entry SP still points straight at the return address the `call` pushed. That is the one thing an ordinary proc cannot observe about its caller, and it is what lets `getStackTrace` seed a stack walk with a frame it did not create. Only legal together with `(assembler)`: without a frame there is nowhere to spill, so every location must already be declared. The back end (arkham) owns the checking |
-| `(interrupt STR)` | NimonyPragma, LengPragma | the `{.interrupt: "SysTick".}` **proc pragma**: this routine is the handler for the named exception or interrupt, and the back end installs its address in the interrupt table. WHICH names exist is a target question — arkham's, exactly as for `(register)` — so sem checks only what is true of every part: a handler is invoked by hardware, which passes no arguments and has nowhere to put a result, so the routine must take no parameters and return nothing. It is also a DCE ROOT: nothing in the program calls it, it is reached only through the table, and without that it is deleted and the device silently never responds. The C and LLVM backends refuse it — they have no interrupt table to install anything into, and `{.exportc.}` is what binds a handler by name against a vendor startup file |
+| `(interrupt STR)` | NimonyPragma, LengPragma | the `{.interrupt: "SysTick".}` **proc pragma**: this routine is the handler for the named exception or interrupt, and the back end installs its address in the interrupt table. WHICH names exist is a target question — arkham's, exactly as for `(register)` — so sem checks only what is true of every part: a handler is invoked by hardware, which passes no arguments and has nowhere to put a result, so the routine must take no parameters and return nothing. It is also a DCE ROOT: nothing in the program calls it, it is reached only through the table, and without that it is deleted and the device silently never responds. The C and LLVM backends refuse it — they have no interrupt table to install anything into, and `{.exportc.}` is what binds a handler by name against a vendor startup file. On x86-64 there is no table to install into — the kernel builds its IDT at run time from the handlers' addresses — so there the name selects only the FRAME the handler finds: whether the CPU pushed an error code (`GP`, `PF`, … versus `BP`, `UD`, …, `irq`; see nativenif's `doc/internals/x64_efi.md`) |
 | `(constref)` | LengPragma | **parameter** pragma marking a pointer that `lengcgen.maybeByConstRef` introduced for a source-level BY-VALUE parameter (`sizeof.passByConstRef`, which excludes `sink`/`var`/`out`). It records provenance, and the useful consequence is that nothing writes through this pointer — not because the body was analysed, but because that is the precondition under which passing by reference was legal at all. `funcsummary` therefore keeps such a parameter's `writes` effect clear even when the body sets `callsUnknown`, which otherwise forces every parameter to "may write". **Not** a claim that the pointee is immutable: another alias may write the same object (`f(x, addr x)`, or a global the callee mutates), so it must never license moving a load across an unrelated store |
 | `(dependency STR+)` | NifIndexKind | the files a compile-time computation READ, so that a later build knows to redo it. nimsem writes it into the module's `.s.deps.nif` (`semmain.writeNewDepsFile`) from two sources: what a *plugin* reported through `plugins.dependsOn` and the file `slurp`/`staticRead` folded. A plugin hands the list back as a leading top-level tree of its output, a sibling of the output proper next to `(unusedname …)`; `semos.runPlugin` peels both off, so neither ever reaches the sem tree, and the same list read out of a cached output tells it when the memo is stale. `deps.nim` reads the previous build's list back and makes the files extra inputs of the module's `nimsem` node. Paths are absolute and name only files that existed when the producer ran. Naming a *directory* tracks add/remove of its direct entries and nothing else, because that is all a directory mtime says |
 | `(pluginCall Y X+)` | NimonyExpr, NimonyType | the parked form of a **deferred plugin call**: a `.plugin` template invocation that answered `(deferexpansion)` because its arguments still mention type variables. `Y` is the template symbol, the rest are its sem-checked arguments. Having its own tag is what keeps it apart from the three other meanings of `(at …)` — subscript, explicit generic instantiation, generic type invocation — none of which a pass has to probe for any more. Whether it stands for a TYPE or a VALUE is deliberately NOT in the node: the template's declared return type says, `typedesc` meaning a type and anything else (`untyped` included) meaning a value |
@@ -367,14 +372,18 @@
 | `(booldefine STR?)` | NimonyPragma | `booldefine` pragma (Nim-compatible): like `intdefine`, but the value is a boolean. A bare `-d:key` means `true`; `on`/`off` and `1`/`0` are accepted alongside `true`/`false` |
 | `(strdefine STR?)` | NimonyPragma | `strdefine` pragma (Nim-compatible): like `intdefine`, but the value is taken verbatim as a string literal |
 | `(enableTrace)` | NimonyPragma | `{.enableTrace.}` statement in the body of a memory management runtime's `nimTraceRef`: the runtime collects cycles, so the compiler lifts `=trace` and hooks refs for it (see `lib/std/system/orc.nim`) |
+| `(linearObligation X I STR?)` | NimonyPragma | `{.linearObligation(x, i).}` or `{.linearObligation(x, i, "reason").}` statement: from here to the end of its statement list, `x` may only be written element-wise, at `x[i]` or `x[i ± c]` for an integer literal `c`, with one offset, through built-in indexing or a `system.linear` accessor; once `x` is written, no other element of it may be read. `derefs` reports a violation, with the reason, and drops the statement. The `std/parfor` plugin emits it for the variables a parallel `for` body shares: `derefs` knows the `var` parameters and `var T` results it cannot see |
 | `(canFormCycles T)` | NimonyExpr | `canFormCycles(T)`: does the cycle collector trace through a value of type `T` (it owns a ref that can be part of a cycle)? Folded to `(true)`/`(false)` by `derefs`, with the lifter's own `needsTrace`; always false unless the runtime says `{.enableTrace.}`. Containers that own their buffer through a raw pointer use it to fence structural changes against a concurrent collector (`seq`, `--mm:yrc`) |
 | `(always S*)` | LengStmt, NimonyStmt | the statements of one replicated `finally` section: the eraiser emits one `(always …)` per way out of a `try`, so each copy stays recognizable as "runs on every path" after the `try` itself is gone. Like `stmts`, it opens no scope. Currently pure meta information: `lengcgen` emits its statements unwrapped, so `lengc`/`arkham` never see it. It is meant for checking that every path destroys a value and, later, for precise stack unwinding that runs custom logic |
+| `(supportsCopyMem T)` | NimonyExpr | `supportsCopyMem(T)`: can a value of type `T` be moved and copied as its bytes, i.e. has it no hooks at all (no `=destroy`, `=dup`, `=copy`, nothing owned through a `ref`, `string`, `seq` or closure)? Raw pointers do not count. Folded to `(true)`/`(false)` by `derefs`, with the lifter's own `isTrivial`. `std/channels` uses it to keep values that own heap memory off a `Writer` that may leave the process |
+| `(optionkey STR)` | NifIndexKind | the options a module's sem output was made with: a digest of the frontend's option key (`deps.addFrontendKey`) and, for a module outside the stdlib cache, of the current directory and the search paths (`deps.optionKey`), passed to nimsem as `--optionkey:` and recorded in the module's `.s.deps.nif` (`semmain.writeNewDepsFile`). `deps.nim` reads it back and forces a re-sem of the module when the build's options give another digest (`doc/internals/ic.md`, rule 4) |
+| `(hasView)` | NimonyPragma | `hasView` pragma, internal: added by sem to a nominal type that holds a view by value without being one (`semdecls.markHasView`). The borrow rules treat such a type as a view, but unlike `.view` a `var` of it is an ordinary pointer: its non-view fields can be written |
 
 ### unpackflat, unpacktup, unpackdecl
 
 Tuple unpacking in Nim can appear in two contexts: variable declarations and `for` loop variables. NIF uses three distinct tags to encode these.
 
-**`(unpackdecl VALUE (unpacktup DECL+))`** — a `var`/`let`/`const` statement that destructures a tuple:
+**`(unpackdecl VALUE (unpacktup DECL+) TYPE?)`** — a `var`/`let`/`const` statement that destructures a tuple:
 
 ```nim
 let (a, b) = someTuple
@@ -389,6 +398,8 @@ becomes:
 ```
 
 `VALUE` is the tuple expression evaluated once. Each `DECL` inside `unpacktup` is an ordinary variable declaration whose initializer is synthesized as a field access into `VALUE`.
+
+In the parsed form (`nim-parsed`) a type written after the names follows the `unpacktup`, as written: `let (a, b): T = x` is `(unpackdecl x (unpacktup ...) T)`, and so is a nested `(a, b): T` (with `.` for its value). Sema types `VALUE` as `T`, so each name gets its part of it.
 
 **`(unpackflat VAR+)`** — a flat list of loop variables in a `for` statement that unpacks a tuple-yielding iterator:
 

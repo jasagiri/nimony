@@ -9,7 +9,7 @@
 
 {.push raises: [], gcsafe.}
 
-proc roundup(x, v: int): int {.inline.} =
+func roundup(x, v: int): int {.inline.} =
   result = (x + (v-1)) and not (v-1)
   sysAssert(result >= x, "roundup: result < x")
   #return ((-x) and (v-1)) +% x
@@ -34,6 +34,11 @@ when defined(nimAllocPagesViaMalloc):
   when not defined(gcArc) and not defined(gcOrc) and not defined(gcAtomicArc) and not defined(gcYrc):
     {.error: "-d:nimAllocPagesViaMalloc is only supported with --mm:arc or --mm:atomicArc or --mm:orc or --mm:yrc".}
 
+  # Declared here: nothing else in the native allocator's system needs libc's
+  # heap, so nothing else declares it.
+  proc c_malloc(size: csize_t): pointer {.importc: "malloc", header: "<stdlib.h>".}
+  proc c_free(p: pointer) {.importc: "free", header: "<stdlib.h>".}
+
   proc osTryAllocPages(size: int): pointer {.inline.} =
     let base = c_malloc(csize_t size + PageSize - 1 + sizeof(uint32))
     if base == nil: raiseOutOfMem()
@@ -51,7 +56,7 @@ when defined(nimAllocPagesViaMalloc):
   proc osDeallocPages(p: pointer, size: int) {.inline.} =
     # read offset at p - 4 bytes, then deallocate (p - offset) pointer
     let offset = cast[ptr uint32](p -! sizeof(uint32))[]
-    c_free(p -! offset)
+    c_free(p -! int(offset))
 
 elif defined(emscripten) and not defined(StandaloneHeapSize):
   const
@@ -152,6 +157,8 @@ elif defined(posix) and not defined(StandaloneHeapSize):
     if result == cast[pointer](-1): result = nil
 
   proc osDeallocPages(p: pointer, size: int) {.inline.} =
+    # Deliberately a `proc`: with `reallyOsDealloc` enabled this unmaps pages;
+    # the current no-op configuration must not hide that contract.
     when reallyOsDealloc: discard munmap(p, cast[csize_t](size))
 
 elif defined(windows) and not defined(StandaloneHeapSize):
@@ -199,10 +206,10 @@ elif defined(windows) and not defined(StandaloneHeapSize):
 
 elif defined(wasm32) and defined(standalone):
   # Growing page provider over wasm linear memory (ward-bridge B0): the
-  # allocator draws pages from the END of linear memory, growing it on
+  # allocator draws pages from the end of linear memory, growing it on
   # demand via memory.grow — no fixed reservation, so a small module
   # stays small and a viewer's caches can budget in the hundreds of MB.
-  # An optional CEILING (set by the host at startup from device signals —
+  # An optional ceiling (set by the host at startup from device signals —
   # D8: budgets are device-derived) turns growth failures into ordinary
   # out-of-memory before the browser's own tab limit does it for us.
   const WasmPageSize = 65536
@@ -210,7 +217,7 @@ elif defined(wasm32) and defined(standalone):
     wasmBump: int = 0        # next free byte; 64 KiB-aligned start (> PageSize)
     heapCeiling: int = 0     # 0 = uncapped (the host's tab limit rules)
 
-  proc wasmMemorySize(): int32 {.importc: "__builtin_wasm_memory_size".}
+  func wasmMemorySize(): int32 {.importc: "__builtin_wasm_memory_size".}
   proc wasmMemoryGrow(delta: int32): int32 {.importc: "__builtin_wasm_memory_grow".}
 
   proc setWasmHeapCeiling*(bytes: int) =
@@ -256,16 +263,33 @@ elif defined(embedded) or defined(StandaloneHeapSize):
   # This used to read `hostOS == "standalone"`. Nimony does not expose `hostOS`
   # (see `nifconfig`, which derives its own `hostCPU`/`hostOS` consts precisely
   # because the magics are missing), so that arm was not merely unreachable — the
-  # identifier is undeclared, and naming it in the condition is an ERROR even
+  # identifier is undeclared, and naming it in the condition is an error even
   # when an earlier `or` operand already decided the branch.
-  # The heap is the one the BOARD LAYOUT reserved, not a `.bss` array standing in
+  # The heap is the one the board layout reserved, not a `.bss` array standing in
   # for it. An array would be a second answer to "how much RAM may the allocator
   # have?" — the layout file already says, and it says it where the stacks and the
   # globals are sized too, so the three cannot silently add up to more than the
   # part has. `heapStart`/`heapSize` are link-time constants the image writer
   # patches in (`nifasm`'s `(heapstart)`/`(heapsize)`).
-  proc heapStart(): pointer {.intrinsic: "HeapStart".}
-  proc heapSize(): uint {.intrinsic: "HeapSize".}
+  when defined(amd64) or not defined(embedded):
+    # Bare-metal x86-64 is a UEFI application (nifasm writes it as one): the
+    # firmware loads the whole image and zero-fills its `.bss`, and there is no
+    # board layout to be the second answer the comment above warns about — the
+    # image IS the reservation. A hosted `-d:StandaloneHeapSize` build has no
+    # board layout either. So the heap is a `.bss` region of it, sized by
+    # `-d:efiHeapSize=N`, and it costs nothing on disk: nifasm writes only a
+    # section's initialized prefix.
+    const efiHeapSize {.intdefine.} = 16 * 1024 * 1024
+    # The allocator needs page-aligned chunks, and a back end may place the
+    # array at any alignment: reserve one page more and start on a page.
+    var efiHeap {.noinit.}: array[efiHeapSize + PageSize, byte]
+
+    proc heapStart(): pointer {.inline.} =
+      cast[pointer]((cast[int](addr efiHeap[0]) + PageSize - 1) and not (PageSize - 1))
+    func heapSize(): uint {.inline.} = uint(efiHeapSize)
+  else:
+    func heapStart(): pointer {.intrinsic: "HeapStart".}
+    func heapSize(): uint {.intrinsic: "HeapSize".}
 
   var bumpPointer = 0
 
@@ -282,8 +306,35 @@ elif defined(embedded) or defined(StandaloneHeapSize):
     else:
       result = nil
 
-  proc osAllocPages(size: int): pointer {.inline.} =
+  when defined(amd64):
+    # A kernel outgrows the `.bss` arena once it manages memory itself: it then
+    # installs a page source, and chunks the arena cannot serve come from it.
+    # The arena stays what early boot allocates from.
+    type
+      PageSourceAlloc* = proc (size: int): nil pointer {.nimcall, raises: [], gcsafe.}
+        ## `size` bytes, page-aligned and a multiple of `PageSize`; nil when out
+        ## of memory.
+      PageSourceFree* = proc (p: pointer; size: int) {.nimcall, raises: [], gcsafe.}
+        ## Takes back exactly what one `PageSourceAlloc` call returned.
+
+    var
+      pageSourceAlloc: PageSourceAlloc = nil
+      pageSourceFree: PageSourceFree = nil
+
+    proc setPageSource*(alloc: PageSourceAlloc; free: PageSourceFree) =
+      ## Bare-metal x86-64 only. Call once, before anything could have come
+      ## from a previous source.
+      pageSourceAlloc = alloc
+      pageSourceFree = free
+
+  proc pagesFrom(size: int): pointer {.inline.} =
     result = bumpFrom(size)
+    when defined(amd64):
+      if result == nil and pageSourceAlloc != nil:
+        result = pageSourceAlloc(size)
+
+  proc osAllocPages(size: int): pointer {.inline.} =
+    result = pagesFrom(size)
     if result == nil: raiseOutOfMem()
 
   proc osTryAllocPages(size: int): pointer {.inline.} =
@@ -291,10 +342,16 @@ elif defined(embedded) or defined(StandaloneHeapSize):
     # and the branch did not say it: with no `else`, `result` was whatever the
     # slot held. Nim zero-initialises it and hid the bug; nimony's
     # initialisation analysis refuses to prove it and found it.
-    result = bumpFrom(size)
+    result = pagesFrom(size)
 
   proc osDeallocPages(p: pointer, size: int) {.inline.} =
-    # A bump allocator can only give back the LAST thing it handed out; anything
+    when defined(amd64):
+      let a = cast[int](p)
+      if pageSourceFree != nil and
+          (a < cast[int](heapStart()) or a >= heapLimit()):
+        pageSourceFree(p, size)
+        return
+    # A bump allocator can only give back the last thing it handed out; anything
     # else stays lost until reset. That is the trade a firmware image makes for a
     # page allocator with no bookkeeping of its own, and `alloc.nim` recycles
     # within its own chunks regardless.
@@ -303,5 +360,132 @@ elif defined(embedded) or defined(StandaloneHeapSize):
 
 else:
   {.error: "Port memory manager to your platform".}
+
+# ------------ handing the pages of a free range back to the OS -----------
+# `osReleasePages` tells the OS that the contents of `[p, p+size)` are no longer
+# needed while keeping the range mapped and usable: the allocator's bookkeeping
+# does not change, and the next touch gets fresh pages (zero-filled on Linux,
+# undefined elsewhere). Answers the bytes it advised, 0 on targets without such
+# a call.
+#
+# `p` and `size` are multiples of `PageSize`, which is 4 KiB everywhere, but the
+# OS page may be larger (16 KiB or 64 KiB on arm64 and ppc64 Linux, 16 KiB on
+# Apple silicon), and `madvise` rounds the length up to it. So the range is
+# clipped inward to whole OS pages first (`releasableRange`): what lies
+# outside it may be the next live chunk.
+#
+# Only `releaseFreePages` calls it, never the alloc/dealloc paths.
+
+include "releaserange"
+
+when defined(nimAllocPagesViaMalloc) or defined(StandaloneHeapSize) or
+     defined(emscripten) or defined(genode):
+  # The pages belong to malloc, to a fixed heap, or to a target without advice.
+  proc osReleasePages(p: pointer, size: int): int {.inline.} = 0
+
+elif defined(posix) and (defined(linux) or defined(macosx) or defined(freebsd) or
+     defined(netbsd) or defined(openbsd) or defined(dragonfly)):
+  proc madvise(adr: pointer, len: csize_t, advice: cint): cint {.importc: "madvise".}
+    ## Libc's, or on the libc-free Linux and FreeBSD builds the raw syscall
+    ## (arkham's `LinuxSyscalls`/`FreeBsdSyscalls`). Both answer 0 on success.
+  # Literal values where the native backend, which reads no C header, runs.
+  when defined(linux):
+    # Drops the pages now, so RSS falls at once; a later touch maps zero pages.
+    const MADV_RELEASE = cint(4) # MADV_DONTNEED
+  elif defined(macosx) or defined(freebsd):
+    # The BSDs and macOS: the kernel reclaims the pages lazily, under pressure.
+    const MADV_RELEASE = cint(5) # MADV_FREE
+  else:
+    var MADV_RELEASE {.importc: "MADV_FREE", header: "<sys/mman.h>".}: cint
+
+  when defined(nimNoLibc) and not defined(macosx):
+    # No libc, so no `sysconf`. amd64 has 4 KiB pages. Elsewhere the kernel may
+    # use up to 64 KiB, and clipping to more than its page size is always safe.
+    proc osPage(): int {.inline.} =
+      when defined(amd64): 4096 else: 65536
+  else:
+    proc sysconf(name: cint): int {.importc: "sysconf".}
+    when defined(macosx):
+      const SC_PAGESIZE = cint(29)
+    else:
+      var SC_PAGESIZE {.importc: "_SC_PAGESIZE", header: "<unistd.h>".}: cint
+
+    var osPageSize: int # 0 until the first release; relaxed atomics, racing threads store the same value
+
+    proc osPage(): int =
+      result = atomicLoadN(addr osPageSize, ATOMIC_RELAXED)
+      if result == 0:
+        result = sysconf(SC_PAGESIZE)
+        atomicStoreN(addr osPageSize, result, ATOMIC_RELAXED)
+
+  proc osReleasePages(p: pointer, size: int): int =
+    let page = osPage()
+    let (first, len) = releasableRange(cast[int](p), size, page)
+    if len > 0 and madvise(cast[pointer](first), cast[csize_t](len), MADV_RELEASE) == 0:
+      result = len
+    else:
+      result = 0
+
+elif defined(windows):
+  const MEM_RESET = 0x80000'i32
+  type SystemInfo {.pure.} = object # SYSTEM_INFO
+    oemId: uint32
+    pageSize: uint32
+    minimumApplicationAddress, maximumApplicationAddress: pointer
+    activeProcessorMask: uint
+    numberOfProcessors, processorType, allocationGranularity: uint32
+    processorLevel, processorRevision: uint16
+  proc getSystemInfo(info: ptr SystemInfo) {.stdcall, importc: "GetSystemInfo",
+                                             dynlib: "kernel32".}
+  type MemoryBasicInformation {.pure.} = object # MEMORY_BASIC_INFORMATION
+    baseAddress, allocationBase: pointer
+    allocationProtect: uint32
+    when sizeof(int) == 8:
+      partitionId: uint16
+    regionSize: uint
+    state, protect, typ: uint32
+  proc virtualQuery(lpAddress: pointer, lpBuffer: ptr MemoryBasicInformation,
+                    dwLength: int): int {.stdcall, importc: "VirtualQuery",
+                                          dynlib: "kernel32".}
+
+  var osPageSize: int # 0 until the first release; relaxed atomics, racing threads store the same value
+
+  proc osReleasePages(p: pointer, size: int): int =
+    var page = atomicLoadN(addr osPageSize, ATOMIC_RELAXED)
+    if page == 0:
+      var info = default(SystemInfo)
+      getSystemInfo(addr info)
+      page = int(info.pageSize)
+      atomicStoreN(addr osPageSize, page, ATOMIC_RELAXED)
+    let (first, len) = releasableRange(cast[int](p), size, page)
+    # The range stays committed; Windows may discard its contents instead of
+    # paging them out. `flProtect` is ignored for MEM_RESET but must be valid.
+    result = 0
+    if len <= 0:
+      discard
+    elif virtualAlloc(cast[pointer](first), len, MEM_RESET, PAGE_READWRITE) != nil:
+      result = len
+    else:
+      # One call cannot cross from one `VirtualAlloc` allocation into the next
+      # (ERROR_INVALID_ADDRESS), and a free chunk does when the allocator has
+      # merged adjacent allocations. Reset it one allocation at a time: a
+      # region `VirtualQuery` reports never crosses an allocation's end.
+      var cur = first
+      let last = first + len
+      while cur < last:
+        var info = default(MemoryBasicInformation)
+        if virtualQuery(cast[pointer](cur), addr info, sizeof(MemoryBasicInformation)) == 0:
+          break
+        var n = cast[int](info.baseAddress) + cast[int](info.regionSize) - cur
+        if n <= 0: break
+        if n > last - cur: n = last - cur
+        if info.state == MEM_COMMIT.uint32 and
+            virtualAlloc(cast[pointer](cur), n, MEM_RESET, PAGE_READWRITE) != nil:
+          inc result, n
+        cur = cur + n
+
+else:
+  # Haiku, Solaris and the rest: no advice wired up.
+  proc osReleasePages(p: pointer, size: int): int {.inline.} = 0
 
 {.pop.}

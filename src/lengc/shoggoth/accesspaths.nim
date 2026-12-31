@@ -60,21 +60,37 @@ type
     len*: int
     steps*: array[MaxPathSteps, PathStep]
 
-proc firstChild(c: Cursor): Cursor {.inline.} =
+func firstChild(c: Cursor): Cursor {.inline.} =
   result = c
   inc result
 
-proc unknownPath*(): AccessPath {.inline.} =
+proc indexesVariably*(n: Cursor): bool =
+  ## Does the lvalue `n` select an element by an index that is not a literal?
+  ## Its address then scales a variable, which an element of an aggregate pays
+  ## for with a multiply wherever the address is recomputed.
+  if n.kind != TagLit: return false
+  case n.exprKind
+  of AtC, PatC:
+    var m = firstChild(n)
+    let base = m
+    skip m
+    result = m.kind notin {IntLit, UIntLit, CharLit} or indexesVariably(base)
+  of DotC, DerefC:
+    result = indexesVariably(firstChild(n))
+  else:
+    result = false
+
+func unknownPath*(): AccessPath {.inline.} =
   AccessPath(root: SymId(0), known: false, truncated: false, len: 0)
 
-proc add(p: var AccessPath; s: PathStep) {.inline.} =
+func add(p: var AccessPath; s: PathStep) {.inline.} =
   if p.len < MaxPathSteps:
     p.steps[p.len] = s
     inc p.len
   else:
     p.truncated = true
 
-proc isIndirect*(p: AccessPath): bool {.inline.} =
+func isIndirect*(p: AccessPath): bool {.inline.} =
   ## Does the path pass through a pointer? An unknown path counts as indirect:
   ## the caller must treat it as reaching anywhere.
   if not p.known: return true
@@ -82,12 +98,12 @@ proc isIndirect*(p: AccessPath): bool {.inline.} =
     if p.steps[i].kind == DerefStep: return true
   result = false
 
-proc isDirect*(p: AccessPath): bool {.inline.} =
+func isDirect*(p: AccessPath): bool {.inline.} =
   ## Rooted in a named symbol and reached without following a pointer, so the
   ## storage it names is exactly the root's.
   p.known and p.root != SymId(0) and not isIndirect(p)
 
-proc samePrefix*(a, b: AccessPath): bool =
+func samePrefix*(a, b: AccessPath): bool =
   ## Do the two paths select overlapping storage, assuming a common root? True
   ## iff one selector list is a prefix of the other. `a.b` vs `a.b.c` overlap;
   ## `a.b` vs `a.c` do not. `ElemStep` matches `ElemStep` — indices are collapsed,
@@ -99,8 +115,8 @@ proc samePrefix*(a, b: AccessPath): bool =
       return false
   result = true
 
-proc directOverlap*(a, b: AccessPath): bool {.inline.} =
-  ## For two DIRECT paths: distinct roots are distinct storage, so the whole
+func directOverlap*(a, b: AccessPath): bool {.inline.} =
+  ## For two direct paths: distinct roots are distinct storage, so the whole
   ## question is the root plus the prefix test.
   a.root == b.root and samePrefix(a, b)
 
@@ -139,7 +155,7 @@ proc build(n: Cursor; p: var AccessPath) =
         p.add PathStep(kind: DerefStep, field: SymId(0))
         p.add PathStep(kind: ElemStep, field: SymId(0))
     of AddrC, HaddrC:
-      # The VALUE is an address; as a location it is the addressed lvalue, which
+      # The value is an address; as a location it is the addressed lvalue, which
       # is what a store target or a conservative reader wants.
       build(firstChild(n), p)
     of ConvC, CastC:
@@ -160,13 +176,13 @@ proc build(n: Cursor; p: var AccessPath) =
 
 proc pathOfLvalue*(n: Cursor): AccessPath =
   ## The path an lvalue names — a store target, or the principal path of a read.
-  ## Index operands are NOT descended into: they are values selecting within the
+  ## Index operands are not descended into: they are values selecting within the
   ## base, not part of the location.
   result = AccessPath(root: SymId(0), known: false, truncated: false, len: 0)
   build(n, result)
 
 proc collectReadPaths*(n: Cursor; acc: var seq[AccessPath]) =
-  ## Every path the expression READS: its own, plus those of index operands and
+  ## Every path the expression reads: its own, plus those of index operands and
   ## of any nested operand. An entry is invalidated when a write may overlap any
   ## one of them.
   case n.kind
@@ -176,8 +192,8 @@ proc collectReadPaths*(n: Cursor; acc: var seq[AccessPath]) =
     case n.exprKind
     of DotC, AtC, DerefC, PatC, AddrC, HaddrC, ConvC, CastC, BaseobjC, ParC:
       acc.add pathOfLvalue(n)
-      # Walk down the lvalue chain for the reads that are NOT the location
-      # itself: index operands (`a[y.i]` reads `y.i`), and the POINTER VALUE a
+      # Walk down the lvalue chain for the reads that are not the location
+      # itself: index operands (`a[y.i]` reads `y.i`), and the pointer value a
       # `deref`/`pat` goes through — `(deref (dot t p))` reads `t.p` as well as
       # what it points to, so a store to `t.p` changes what the load sees even
       # though the two paths never name the same storage. Missing that kept
@@ -209,7 +225,7 @@ proc collectReadPaths*(n: Cursor; acc: var seq[AccessPath]) =
     of CallC, InstrC:
       # Neither a call's value nor an intrinsic's is described by any path
       # (`isPureExpr` keeps both out of the load cache; guard facts can still hold
-      # one). Conservative for a PURE intrinsic too, and free: a pure row's value
+      # one). Conservative for a pure intrinsic too, and free: a pure row's value
       # is not a memory path either, so there was never a path to lose.
       acc.add unknownPath()
     else:

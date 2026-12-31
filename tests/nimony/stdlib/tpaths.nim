@@ -5,7 +5,7 @@ import std/private/ospaths2 except normalizePath
 import std/pathnorm
 
 
-proc normalizePath2(path: Path; dirSep = DirSep): Path =
+func normalizePath2(path: Path; dirSep = DirSep): Path =
   result = path(pathnorm.normalizePath($path, dirSep))
 
 # func joinPath(parts: varargs[Path]): Path =
@@ -90,6 +90,58 @@ block:
   assert path"usr" / path"local" == path"usr/local"
   assert path"usr/" / path"local" == path"usr/local"
   assert path"" / path"local" == path"local"
+
+# Test `/` on tuples: joins like the binary `/`, field by field
+type Version = object
+  major: int
+
+func addPath(p: var Path; x: Version) = p.addPath "v" & $x.major
+
+block:
+  # `path` is a common name for a local; it must not capture anything in `/`
+  let path = "main.nim"
+  let dir = paths.path("usr")
+  let dirStr = "local"
+  assert /("usr", "local", "bin") == paths.path("usr/local/bin")
+  assert /(dir, paths.path("local")) == dir / paths.path("local")
+  assert /(dir, dirStr, "bin", path) == paths.path("usr/local/bin/main.nim")
+  assert /(dir, "a" & "b") == paths.path("usr/ab")
+  assert /(dir, Version(major: 2), "bin") == paths.path("usr/v2/bin")
+  assert /("usr",) == dir
+  let parts = (dir, "bin")
+  assert /parts == paths.path("usr/bin")
+
+  # `$` because `==` normalizes; these pin the exact text
+  func native(s: string): string = $unixToNativePath(paths.path(s))
+  assert $(/("usr/", "/lib/")) == native"usr/lib/"
+  assert $(/("/", "usr", "")) == native"/usr"
+  assert $(/("", "", "lib")) == "lib"
+  assert $(/("", "")) == ""
+  assert $(/("usr/lib", "../bin", "x")) == native"usr/bin/x"
+  assert $(/("a", "b", "../../c")) == "c"
+
+# Test `add`: the in-place form of the binary `/`
+func added(head, tail: Path): Path =
+  result = head
+  result.add tail
+
+block:
+  func same(head, tail: string): bool =
+    $added(path(head), path(tail)) == $(path(head) / path(tail))
+  # a leading `..` resolves against what is already there
+  assert $added(path"foo", path"../a") == "a"
+  assert $added(path"/foo/", path"../a") == $unixToNativePath(path"/a")
+  assert $added(path"foo/bar", path"../../..") == ".."
+  assert same("foo/bar", "../../..")
+  assert same("foo//./", "abc/.//")
+  assert same("foo", "abc")
+  assert same("foo/", "")
+  assert same("foo", "")
+  assert same("usr/", "/lib")
+  assert same("", "lib")
+  assert same("", "")
+  assert same("", "/")
+  assert same("/", "/")
 
 # Test platform-specific behavior
 when defined(windows):
@@ -183,7 +235,7 @@ block splitFile:
       assert lastPathPart(path(r"foo\bar.txt")) == path"bar.txt"
       assert lastPathPart(path(r"foo\")) == path"foo"
 
-  proc canon(x: string): Path =
+  func canon(x: string): Path =
     result = normalizePath2(path(x), '/')
   assert canon"/foo/../bar" == path"/bar"
   assert canon"foo/../bar" == path"bar"

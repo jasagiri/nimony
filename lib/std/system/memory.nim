@@ -5,9 +5,8 @@
 ## coalescing big chunks, huge mmap; owner-stamped lock-free deferred free for
 ## cross-thread deallocations). The driver defines `nimNativeAlloc` for every
 ## backend, because the libc-free stdlib is the default (`nimony.nim`); the
-## mimalloc shim is the opt-OUT, reached with `-d:useMimalloc` (allocator only)
-## or `-d:useLibc` (allocator and IO together), and the native backend is always
-## libc-free regardless.
+## mimalloc shim is the opt-out, reached with `-d:useMimalloc` or `-d:useLibc`,
+## and the native backend always uses the native allocator regardless.
 ##
 ## The user-facing `alloc`/`dealloc`/`realloc`/`allocatedSize` wrappers are
 ## `func` (noSideEffect) so they remain usable inside the `func`s of pure data
@@ -22,6 +21,32 @@
 func c_memcpy(dest, src: pointer; size: csize_t) {.importc: "memcpy", header: "<string.h>".}
 func c_memcmp(a, b: pointer; size: csize_t): cint {.importc: "memcmp", header: "<string.h>".}
 func c_memset(dest: pointer; val: cint; size: csize_t) {.importc: "memset", header: "<string.h>".}
+
+# --- block memory operations on locations -----------------------------------
+# Unlike `copyMem`/`zeroMem`/`cmpMem` these take no pointers: the operand is the
+# variable (or field, or element) itself, and the byte count defaults to the
+# size of its type. Without an `addr` nothing forces a local into memory, so the
+# native back end lowers `zeroMemIns(x)` on a register-sized local as `x = 0`,
+# `copyMemIns(x, y)` as a move and `cmpMemIns(x, y)` as a compare, and an
+# aggregate or an array span as straight-line memory operations. With an
+# explicit `size` the operation covers that many bytes starting at the location
+# (an array span); the regions of a copy must not overlap. Only a `size` that is
+# not a literal runs a loop.
+
+func zeroMemIns*[T](dest: var T) {.intrinsic: "zeroMemIns".}
+  ## Sets every byte of `dest` to zero. Runs no destructor: like `zeroMem`, it is
+  ## for plain data.
+func zeroMemIns*[T](dest: var T; size: int) {.intrinsic: "zeroMemIns".}
+  ## Sets `size` bytes starting at `dest` to zero.
+func copyMemIns*[T](dest: var T; src: T) {.intrinsic: "copyMemIns".}
+  ## Copies the bytes of `src` to `dest`. Runs no hook: for plain data.
+func copyMemIns*[T](dest: var T; src: T; size: int) {.intrinsic: "copyMemIns".}
+  ## Copies `size` bytes starting at `src` to `dest`. The regions must not overlap.
+func cmpMemIns*[T](a, b: T): int32 {.intrinsic: "cmpMemIns".}
+  ## Compares the bytes of `a` and `b` in memory order; the sign of the result
+  ## is that of `memcmp`'s (its magnitude is unspecified).
+func cmpMemIns*[T](a, b: T; size: int): int32 {.intrinsic: "cmpMemIns".}
+  ## Compares `size` bytes starting at `a` and `b`.
 
 func copyMem*(dest, src: pointer; size: int) {.inline.} =
   ## Copies `size` bytes from `src` to `dest`. The regions must not overlap.
@@ -83,8 +108,12 @@ func zeroMem*(dest: pointer; size: int) {.inline.} =
 # bookkeeping on every allocation -- and it covers the default configuration,
 # since `nimNativeAlloc` is the default. A `-d:useMimalloc` build ignores both.
 
+const hasThreadSupport = true
+  ## Every Nimony program may run threads, whichever allocator it uses: Nim's
+  ## ported allocator and `--mm:yrc` read this.
+
 when not defined(nimNativeAlloc):
-  # NOTE: `-d:valgrind` does nothing here. It instruments the NATIVE allocator
+  # Note: `-d:valgrind` does nothing here. It instruments the native allocator
   # (`system/valgrind.nim`), and this build uses mimalloc, whose heap valgrind
   # already understands through mimalloc's own `-DMI_TRACK_VALGRIND=1`.
   #
@@ -123,7 +152,6 @@ else:
     coalescRight = true
     coalescLeft = true
     logAlloc = false
-    hasThreadSupport = true    # owner-stamped lock-free deferred free
     reallyOsDealloc = false    # keep pages mapped (matches Nim's macosx/arm default)
     UseDestructors = true      # Nimony is always destructor-based; selects the
                                # gcDestructors code paths in the ported alloc.nim
@@ -138,22 +166,14 @@ else:
     # `noreturn` because `cAbort` is, and saying so is what lets a caller whose
     # only other arm assigns `result` be proved to initialise it — which is how
     # the bare-metal `osAllocPages` typechecks at all.
+    writeErr("out of memory\n")
     cAbort()
 
   template `+!`(p: pointer; x: int): pointer = cast[pointer](cast[int](p) + x)
   template `-!`(p: pointer; x: int): pointer = cast[pointer](cast[int](p) - x)
 
-  proc align(address, alignment: int): int {.inline.} =
+  func align(address, alignment: int): int {.inline.} =
     result = (address + (alignment - 1)) and not (alignment - 1)
-
-  # unsigned-wraparound operators the allocator relies on
-  template `+%`(x, y: int): int = cast[int](cast[uint](x) + cast[uint](y))
-  template `-%`(x, y: int): int = cast[int](cast[uint](x) - cast[uint](y))
-  template `*%`(x, y: int): int = cast[int](cast[uint](x) * cast[uint](y))
-  template `%%`(x, y: int): int = cast[int](cast[uint](x) mod cast[uint](y))
-  template `<%`(x, y: int): bool = cast[uint](x) < cast[uint](y)
-  template `<=%`(x, y: int): bool = cast[uint](x) <= cast[uint](y)
-  template `>%`(x, y: int): bool = cast[uint](x) > cast[uint](y)
 
   # The atomics the deferred-free path needs under `hasThreadSupport`
   # (`atomicLoadN`/`atomicStoreN`/`atomicExchangeN`/`atomicCompareExchangeN`
@@ -163,7 +183,7 @@ else:
 
   # alloc.nim's dirty templates and intrusive generics carry per-routine
   # `{.untyped.}` so their bodies are checked at instantiation. We deliberately
-  # do NOT enable the `untyped` feature module-wide here — it would leak into
+  # do not enable the `untyped` feature module-wide here — it would leak into
   # seqimpl/stringimpl and the mm strategy and miscompile their `{.cast(noSideEffect).}`.
 
   # --- the ported allocator (alloc.nim itself `include`s osalloc) ----------
@@ -189,16 +209,19 @@ else:
   func alloc*(size: int): pointer =
     ## Allocates `size` bytes of uninitialized memory.
     {.cast(noSideEffect).}:
+      {.assume: size >= 0.}
       result = alloc(allocator, size)
 
   func alloc0*(size: int): pointer =
     ## Allocates `size` bytes of zero-initialized memory.
     {.cast(noSideEffect).}:
+      {.assume: size >= 0.}
       result = alloc0(allocator, size)
 
   func realloc*(p: pointer; size: int): pointer =
     ## Grows or shrinks the allocation `p` to `size` bytes, preserving contents.
     {.cast(noSideEffect).}:
+      {.assume: size >= 0.}
       result = realloc(allocator, p, size)
 
   func dealloc*(p: pointer) =
@@ -211,17 +234,113 @@ else:
     {.cast(noSideEffect).}:
       result = ptrSize(p)
 
-  proc getOccupiedMem*(): int =
+  func getOccupiedMem*(): int =
     ## Bytes owned by the current thread's heap that currently hold data.
-    result = getOccupiedMem(allocator)
+    ## What other threads freed into it is taken in first, so a block this
+    ## thread allocated and another one freed no longer counts. Blocks other
+    ## threads allocated never count here, whoever holds them: for the whole
+    ## process see `collectedOccupiedMem`.
+    {.cast(noSideEffect).}:
+      when usesRegionHandles:
+        drainForeignFrees(allocator)
+      result = getOccupiedMem(allocator)
 
-  proc getFreeMem*(): int =
+  when usesRegionHandles:
+    # --- collections across all threads' heaps ------------------------------
+    # Each thread's heap takes in what other threads freed into it only when
+    # its own thread gets to it. A collection makes every heap do that, and
+    # reports when all have. `std/threadpool` drives it (`collectHeaps`); the
+    # procs below are what a thread runtime needs to take part.
+
+    proc requestHeapCollect*(releasePages = false): int =
+      ## Asks every thread's heap to take in what other threads freed into it,
+      ## and answers the ticket to pass to `heapCollectDone`. With
+      ## `releasePages` every heap then also hands its free pages back to the
+      ## OS, as `releaseFreePages` does for one.
+      result = requestCollect(releasePages)
+
+    proc heapCollectDone*(ticket: int): bool =
+      ## Answers whether every heap has been collected for `ticket`, doing the
+      ## part of the work the calling thread can do: its own heap, and the
+      ## heaps of threads that are offline (`heapOffline`) or have exited.
+      ## A running thread's heap is collected by that thread at its next
+      ## `heapSafepoint` if it participates (`heapParticipate`), and skipped
+      ## if it does not. Call it again until it answers true.
+      result = collectStep(allocator, ticket)
+
+    proc heapSafepoint*() {.inline.} =
+      ## A point where the calling thread collects its heap if a collection
+      ## was asked for. Costs one atomic load when none was. A participant
+      ## (`heapParticipate`) that never passes one, and is never offline,
+      ## stalls every collection.
+      regionSafepoint(allocator)
+
+    proc heapOffline*() {.inline.} =
+      ## The calling thread is about to block and will neither allocate nor
+      ## free until `heapOnline`: a collection may do the work on its heap
+      ## meanwhile instead of waiting for it.
+      regionOffline(allocator)
+
+    proc heapOnline*() {.inline.} =
+      ## Ends `heapOffline`, waiting if a collection is working on the heap
+      ## right now. That can take milliseconds if it is giving a large heap's
+      ## free pages back to the OS.
+      regionOnline(allocator)
+
+    proc heapParticipate*() =
+      ## The calling thread promises to call `heapSafepoint`, or be offline,
+      ## every so often for the rest of its life; collections wait for its heap
+      ## from now on. Pool workers do (`std/threadpool`). A running thread that
+      ## has not promised is skipped: its heap is collected only while it is
+      ## offline or after it has exited, and `collectedOccupiedMem` has what
+      ## its heap held then.
+      regionParticipate(allocator)
+
+    proc collectedOccupiedMem*(): int =
+      ## The bytes in use in all threads' heaps, each as of its last
+      ## collection: after `heapCollectDone` answered true, the process-wide
+      ## counterpart of `getOccupiedMem`. Exact only for heaps collected by
+      ## that collection: a running thread that does not participate
+      ## contributes what its heap held at its last one.
+      result = sumRegionOccupied()
+
+  func getFreeMem*(): int =
     ## Bytes owned by the current thread's heap that are free for reuse.
-    result = getFreeMem(allocator)
+    {.cast(noSideEffect).}:
+      result = getFreeMem(allocator)
 
-  proc getTotalMem*(): int =
+  func getTotalMem*(): int =
     ## Total bytes the current thread's heap has obtained from the OS.
-    result = getTotalMem(allocator)
+    {.cast(noSideEffect).}:
+      result = getTotalMem(allocator)
+
+  proc releaseFreePages*(): int =
+    ## Hands the free pages of the calling thread's heap back to the OS and
+    ## answers how many bytes that was. The pages stay mapped and remain the
+    ## heap's, so `getTotalMem` does not move and what falls is the process's
+    ## resident memory. `getFreeMem` can rise: blocks other threads freed into
+    ## this heap become its free memory here.
+    ##
+    ## Never called implicitly: the allocator keeps freed pages so that
+    ## reusing them costs no page faults, and this trades that away. Call it
+    ## where a thread has just dropped a working set it will not need again
+    ## soon (the end of a request burst, an idle worker). It first adopts the
+    ## blocks other threads freed into this heap; another thread's heap is
+    ## out of its reach (see `std/threadpool`'s `collectHeaps`), and so are
+    ## huge blocks (about 1008 MiB and up), which bypass the heap's free lists.
+    ##
+    ## On Linux the pages are dropped at once (`MADV_DONTNEED`); the BSDs and
+    ## macOS reclaim them lazily (`MADV_FREE`), Windows resets them
+    ## (`MEM_RESET`). Only whole OS pages are released, which matters where
+    ## they are larger than the heap's 4 KiB. Elsewhere it answers 0.
+    result = releaseFreePages(allocator)
+
+  proc releasedMem*(): int =
+    ## The bytes all threads' heaps have handed back to the OS so far, by
+    ## `releaseFreePages` or a collection. A running total for statistics, not
+    ## the memory currently released: pages released twice count twice, and it
+    ## wraps around where `int` has 32 bits.
+    result = atomicLoadN(addr gReleasedBytes, ATOMIC_RELAXED)
 
 # --- fixed-size allocation (emitted by the compiler for `ref` objects) -----
 func allocFixed*(size: int): pointer =
@@ -244,9 +363,10 @@ proc continueAfterOutOfMem*(size: int) {.nimcall.} =
   else:
     missingBytes = high(int)
 
-proc threadOutOfMem*(): bool =
+func threadOutOfMem*(): bool =
   ## True if the current thread previously ran out of memory (recorded by the OOM handler).
-  missingBytes > 0
+  {.cast(noSideEffect).}:
+    result = missingBytes > 0
 
 var oomHandler: proc (size: int) {.nimcall.} = continueAfterOutOfMem
 

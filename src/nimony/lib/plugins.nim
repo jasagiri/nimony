@@ -54,16 +54,16 @@ let
   pluginPool = newPool()
   pluginTags = createPluginTags()
 
-# A plugin process shares ONE pool world across every buffer in it, which is
+# A plugin process shares a single pool world across every buffer in it, which is
 # exactly the case `nifcore.fallbackPool`/`fallbackTags` exist for — and they
-# now exist for it ALONE: nifcore declares them only under `-d:nimonyPlugin`,
+# now exist for it alone: nifcore declares them only under `-d:nimonyPlugin`,
 # the define every plugin sub-compile carries, because the compiler side has
 # been purged of them (nim-lang/nimony#2456). This is the global the plugin
 # system is allowed to keep, and this is where it is installed.
 #
 # `NifBuilder` is an alias for `TokenBuf`, so a builder
 # `createTree` did not mint (an object field, `default(...)`, a `seq` slot) has
-# nil pools; `nifcore.ensurePools` then minted a PRIVATE pool, and the first
+# nil pools; `nifcore.ensurePools` then minted a private pool, and the first
 # `withTree` died in `openTagEscaped` — a fresh pool declares no escape tag —
 # as a bare `[Assertion Failure]` with no file and no line. Kind queries
 # dispatch on `pluginTags` *identity* too, so such a builder also read back as
@@ -85,7 +85,7 @@ var
   fileDependencies: seq[string] = @[]
 
 proc dependsOn*(path: string) =
-  ## Records that this plugin run READ `path`, so that a later build reruns the
+  ## Records that this plugin run read `path`, so that a later build reruns the
   ## plugin when the file changes. Without it a plugin that reads outside its
   ## input is memoized forever: the compiler keys its cache on the input tree,
   ## which did not change (nim-lang/nimony#1378).
@@ -112,19 +112,19 @@ proc dependsOn*(path: string) =
 proc appendInfo(buf: var NifBuilder; info: LineInfo) {.inline, nifEmits: "None".} =
   buf.appendLineInfo(info)
 
-proc isEmpty*(tree: NifBuilder): bool {.inline.} =
+func isEmpty*(tree: NifBuilder): bool {.inline.} =
   ## Returns whether `tree` contains no NIF values.
   tree.len == 0
 
-proc info*(n: NifCursor): LineInfo {.inline.} =
+func info*(n: NifCursor): LineInfo {.inline.} =
   ## Returns the current value's source location, or `NoLineInfo` at exhaustion.
   n.rawLineInfo
 
-proc filePath*(info: LineInfo): string {.inline.} =
+func filePath*(info: LineInfo): string {.inline.} =
   ## Returns the source path stored in `info`, or `""` when unavailable.
   if info.file.isValid: pluginPool.filenames[info.file] else: ""
 
-proc lineCol*(info: LineInfo): SourcePos {.inline.} =
+func lineCol*(info: LineInfo): SourcePos {.inline.} =
   ## Decodes the one-based line and column stored in `info`.
   SourcePos(line: int(info.line), col: int(info.col))
 
@@ -132,11 +132,11 @@ proc symText*(n: NifCursor): string {.inline.} =
   ## Returns the current `Symbol` or `SymbolDef` name.
   n.symName
 
-proc symText*(s: SymId): string {.inline.} =
+func symText*(s: SymId): string {.inline.} =
   ## Resolves a plugin-pool symbol handle to its name.
   pluginPool.symString(s)
 
-proc symBasename*(s: SymId): string {.inline.} =
+func symBasename*(s: SymId): string {.inline.} =
   ## Source identifier of `s` without module suffix (Nim spellings for error messages).
   pluginPool.symBasename(s)
 
@@ -148,19 +148,19 @@ proc stringValue*(n: NifCursor): string {.inline.} =
   ## Returns the current `StrLit` contents.
   n.strVal
 
-proc intValue*(n: NifCursor): BiggestInt {.inline.} =
+func intValue*(n: NifCursor): BiggestInt {.inline.} =
   ## Returns the current signed integer literal.
   BiggestInt(n.intVal)
 
-proc uintValue*(n: NifCursor): BiggestUInt {.inline.} =
+func uintValue*(n: NifCursor): BiggestUInt {.inline.} =
   ## Returns the current unsigned integer literal.
   BiggestUInt(n.uintVal)
 
-proc floatValue*(n: NifCursor): BiggestFloat {.inline.} =
+func floatValue*(n: NifCursor): BiggestFloat {.inline.} =
   ## Returns the current floating-point literal.
   BiggestFloat(n.floatVal)
 
-proc tagId*(n: NifCursor): TagId {.inline.} =
+func tagId*(n: NifCursor): TagId {.inline.} =
   ## Returns the current `TagLit`'s raw tag handle.
   n.cursorTagId
 
@@ -168,11 +168,11 @@ proc tagText*(n: NifCursor): string {.inline.} =
   ## Returns the current `TagLit`'s textual tag name.
   n.tags.tags[n.cursorTagId]
 
-proc tagText*(tag: TagId): string {.inline.} =
+func tagText*(tag: TagId): string {.inline.} =
   ## Resolves a plugin-pool tag handle to its textual name.
   pluginTags.tags[tag]
 
-proc tag*(n: NifCursor): TagId {.inline.} =
+func tag*(n: NifCursor): TagId {.inline.} =
   ## Returns the error tag for atoms and exhausted cursors.
   if n.hasMore and n.kind == TagLit:
     n.cursorTagId
@@ -260,10 +260,10 @@ proc takeTree*(t: var NifBuilder; n: var NifCursor) {.nifBalanced.} =
   t.addSubtree(n)
   n.skip()
 
-proc enterPluginScope(n: var NifCursor): nifcore.CursorScope =
+func enterPluginScope(n: var NifCursor): nifcore.CursorScope =
   nifcore.enterScope(n)
 
-proc leavePluginScope(n: var NifCursor; scope: nifcore.CursorScope) =
+func leavePluginScope(n: var NifCursor; scope: nifcore.CursorScope) =
   nifcore.leaveScope(n, scope)
 
 template copyInto*(t: var NifBuilder; n: var NifCursor; body: untyped) =
@@ -281,7 +281,7 @@ proc addTree*(t: var NifBuilder; child: NifBuilder) {.nifEmits: "Any".} =
   t.addBufferSamePool(child)
 
 proc addSymUse*(t: var NifBuilder; s: SymId;
-                info: LineInfo = NoLineInfo) {.nifEmits: "Y".} =
+                info: LineInfo) {.nifEmits: "Y".} =
   ## Appends a symbol use from a plugin-pool symbol handle.
   nifcore.addSymUse(t, s)
   appendInfo(t, info)
@@ -293,13 +293,13 @@ proc addSymUse*(t: var NifBuilder; s: string;
   appendInfo(t, info)
 
 proc addSymDef*(t: var NifBuilder; s: SymId;
-                info: LineInfo = NoLineInfo) {.nifEmits: "D".} =
+                info: LineInfo) {.nifEmits: "D".} =
   ## Appends a symbol definition from a plugin-pool symbol handle.
   nifcore.addSymDef(t, s)
   appendInfo(t, info)
 
 proc addSymDef*(t: var NifBuilder; s: string;
-                info: LineInfo = NoLineInfo) {.nifEmits: "D".} =
+                info: LineInfo) {.nifEmits: "D".} =
   ## Appends a symbol definition from its textual name.
   nifcore.addSymDef(t, s)
   appendInfo(t, info)
@@ -465,13 +465,217 @@ proc addEmptyNode4*(t: var NifBuilder; info: LineInfo = NoLineInfo) =
   t.addEmptyNode2(info)
   t.addEmptyNode2(info)
 
-proc firstChild*(n: NifCursor): NifCursor {.inline.} =
+func firstChild*(n: NifCursor): NifCursor {.inline.} =
   ## Returns a cursor positioned at the first child of `n`. `n` must be at
   ## a `TagLit`. The returned cursor's bounded `rem` is set to the sub-scope's
   ## body count so it can be used both for read-only `~` / `takeTree`
   ## extraction *and* for bounded iteration (`while c.hasMore: …`). `n`
   ## itself is unchanged.
   result = nifcore.childCursor(n)
+
+iterator children*(n: NifCursor): NifCursor {.sideEffect.} =
+  ## Yields a cursor at each child of the compound node `n`, in order. Yields
+  ## nothing for an atom. `n` itself is unchanged.
+  if n.kind == TagLit:
+    var c = firstChild(n)
+    while c.hasMore:
+      yield c
+      skip c
+
+# ── Typed views of declarations ──────────────────────────────────────────
+# A declaration is read by name instead of by child position: `asRoutine(n)`
+# returns an object whose fields are cursors at the named parts, so the slot
+# numbers live here and nowhere else. The objects and their fields follow
+# `decls.nim`, which does the same inside the compiler. A view holds copies of
+# cursors; the node it was made from does not move.
+
+func slot(n: NifCursor; i: int): NifCursor =
+  ## Cursor at child `i` of the compound node `n`.
+  assert n.kind == TagLit, "a typed view needs a compound node"
+  result = firstChild(n)
+  var k = 0
+  while k < i:
+    skip result
+    inc k
+
+type
+  Local* = object
+    ## `(let name export pragmas type value)`. The same layout is used by `var`,
+    ## `const`, `param`, `fld` and the other local-like declarations.
+    name*, exported*, pragmas*, typ*, val*: NifCursor
+
+  Routine* = object
+    ## `(proc name export pattern typevars params rettype pragmas effects body)`.
+    ## The same layout is used by `func`, `iterator`, `template` and the other
+    ## routines. Walk the parameters with `for p in r.params.children` and read
+    ## each one with `asLocal`.
+    name*, exported*, pattern*, typevars*, params*, retType*,
+      pragmas*, effects*, body*: NifCursor
+
+  TypeDecl* = object
+    ## `(type name export typevars pragmas body)`.
+    name*, exported*, typevars*, pragmas*, body*: NifCursor
+
+  ObjectDecl* = object
+    ## `(object parent field*)`. `body` is the `object` node itself, so that
+    ## `fields` can walk it.
+    parentType*, body*: NifCursor
+
+  ForStmt* = object
+    ## `(for iter vars body)`.
+    iter*, vars*, body*: NifCursor
+
+type
+  Call* = object
+    ## A `(call fn arg*)` expression or statement; walk its arguments with `args`
+    fn*: NifCursor
+    node: NifCursor
+
+  Dot* = object
+    ## The object and field of `(dot object field depth? access?)`
+    ## Optional inheritance and access metadata remain in the original tree
+    obj*, field*: NifCursor
+
+proc asCall*(c: NifCursor): Call =
+  ## Read a `call` node without advancing it; other call-like tags are not accepted
+  assert c.exprKind == CallX, "asCall needs a call node"
+  Call(fn: slot(c, 0), node: c)
+
+iterator args*(call: Call): NifCursor {.sideEffect.} =
+  ## Yield the arguments in order, including none for a zero-argument call
+  var c = firstChild(call.node)
+  skip c
+  while c.hasMore:
+    yield c
+    skip c
+
+proc asDot*(c: NifCursor): Dot =
+  ## Read field selection without advancing it; `ddot` is a different construct
+  assert c.exprKind == DotX, "asDot needs a dot node"
+  Dot(obj: slot(c, 0), field: slot(c, 1))
+
+type
+  BinaryOp* = object
+    ## A typed built-in `(op type operand1 operand2)`; excludes call-like and boolean nodes
+    typ*, operand1*, operand2*: NifCursor
+
+  Conversion* = object
+    ## The target type and operand of `conv`, `hconv`, or `dconv`
+    typ*, operand*: NifCursor
+
+  IfStmt* = object
+    ## An `if` statement; read its ordered arms with `branches`
+    node: NifCursor
+
+  IfBranch* = object
+    ## A conditional arm or the final else arm; `cond` is exhausted for else
+    isElse*: bool
+    cond*, body*: NifCursor
+
+  WhileStmt* = object
+    ## The condition and body of `(while condition body)`
+    cond*, body*: NifCursor
+
+proc asBinaryOp*(c: NifCursor): BinaryOp =
+  ## Read only built-ins whose grammar is exactly `(op type operand1 operand2)`
+  assert c.exprKind in {AddX, SubX, MulX, DivX, ModX, ShrX, ShlX, AshrX,
+    BitandX, BitorX, BitxorX, EqX, NeqX, LeX, LtX},
+    "asBinaryOp needs a typed binary built-in"
+  BinaryOp(typ: slot(c, 0), operand1: slot(c, 1), operand2: slot(c, 2))
+
+proc asConversion*(c: NifCursor): Conversion =
+  ## Read a value conversion; `cast` and procedure calls are separate constructs
+  assert c.exprKind in {ConvX, HconvX, DconvX},
+    "asConversion needs conv, hconv or dconv"
+  Conversion(typ: slot(c, 0), operand: slot(c, 1))
+
+proc asIfStmt*(c: NifCursor): IfStmt =
+  ## Read an `if` statement without advancing the input cursor
+  assert c.stmtKind == IfS, "asIfStmt needs an if statement"
+  IfStmt(node: c)
+
+iterator branches*(statement: IfStmt): IfBranch {.sideEffect.} =
+  ## Yield conditional arms and optional else in source order, without moving input
+  for arm in statement.node.children:
+    case arm.otherKind
+    of ElifU:
+      yield IfBranch(isElse: false, cond: slot(arm, 0), body: slot(arm, 1))
+    of ElseU:
+      yield IfBranch(isElse: true, cond: default(NifCursor), body: slot(arm, 0))
+    else:
+      assert false, "an if statement needs elif or else arms"
+
+proc asWhileStmt*(c: NifCursor): WhileStmt =
+  ## Read a while statement without advancing the input cursor
+  assert c.stmtKind == WhileS, "asWhileStmt needs a while statement"
+  WhileStmt(cond: slot(c, 0), body: slot(c, 1))
+
+func asLocal*(c: NifCursor): Local =
+  ## The named parts of a `let`, `var`, `const`, `param` or `fld` node.
+  Local(name: slot(c, 0), exported: slot(c, 1), pragmas: slot(c, 2),
+        typ: slot(c, 3), val: slot(c, 4))
+
+func asRoutine*(c: NifCursor): Routine =
+  ## The named parts of a `proc`, `func`, `iterator`, `template`, ... node.
+  Routine(name: slot(c, 0), exported: slot(c, 1), pattern: slot(c, 2),
+          typevars: slot(c, 3), params: slot(c, 4), retType: slot(c, 5),
+          pragmas: slot(c, 6), effects: slot(c, 7), body: slot(c, 8))
+
+proc isGeneric*(r: Routine): bool =
+  ## True if the routine has generic parameters.
+  r.typevars.otherKind == TypevarsU
+
+func asTypeDecl*(c: NifCursor): TypeDecl =
+  ## The named parts of a `type` node.
+  TypeDecl(name: slot(c, 0), exported: slot(c, 1), typevars: slot(c, 2),
+           pragmas: slot(c, 3), body: slot(c, 4))
+
+proc isGeneric*(t: TypeDecl): bool =
+  ## True if the type has generic parameters.
+  t.typevars.otherKind == TypevarsU
+
+proc asObjectDecl*(c: NifCursor): ObjectDecl =
+  ## The named parts of an `object` type node.
+  assert c.typeKind == ObjectT, "asObjectDecl needs an object type"
+  ObjectDecl(parentType: slot(c, 0), body: c)
+
+iterator fields*(o: ObjectDecl): Local {.sideEffect.} =
+  ## Yields the fields declared directly in the object. Fields inside a `case`
+  ## or `when` part are not yielded.
+  var first = true
+  for f in o.body.children:
+    if first:
+      first = false                     # the parent type
+    elif f.otherKind in {FldU, GfldU}:
+      yield asLocal(f)
+
+proc asForStmt*(c: NifCursor): ForStmt =
+  ## The named parts of a `for` statement.
+  assert c.stmtKind == ForS, "asForStmt needs a for statement"
+  ForStmt(iter: slot(c, 0), vars: slot(c, 1), body: slot(c, 2))
+
+proc findDecl*(defs: NifCursor; s: SymId): NifCursor =
+  ## Finds the declaration of the type, type variable or routine `s` in `defs`.
+  ## Returns an exhausted cursor when there is no such declaration.
+  result = default(NifCursor)
+  if defs.stmtKind != StmtsS:
+    return
+  for n in defs.children:
+    if n.kind == TagLit and
+        (n.stmtKind in {TypeS, ProcS, FuncS, IteratorS, ConverterS, MethodS, MacroS, TemplateS} or
+         n.otherKind in {TypevarU, StaticTypevarU}):
+      if firstChild(n).symId == s:
+        return n
+
+proc findTypeDecl*(defs: NifCursor; s: SymId): NifCursor =
+  ## Like `findDecl`, but only accepts `(type …)` declarations.
+  result = findDecl(defs, s)
+  if result.hasMore and result.stmtKind != TypeS:
+    result = default(NifCursor)
+
+proc isTypevarDecl*(decl: NifCursor): bool {.inline.} =
+  ## Whether `decl` is a `(typevar …)` or `(statictypevar …)` declaration.
+  decl.hasMore and decl.otherKind in {TypevarU, StaticTypevarU}
 
 # ── Traversal templates ──────────────────────────────────────────────────
 # Pure traversal helpers for reading/analyzing a tree without producing output.
@@ -527,17 +731,17 @@ type
     dest*: NifBuilder   ## Output builder — public for direct emit-only access.
     src: NifCursor      ## Input cursor — use getCursor/setCursor for raw access.
 
-proc isAtom*(t: Replacer): bool {.inline.} =
+func isAtom*(t: Replacer): bool {.inline.} =
   ## True when the cursor is at a leaf token (not TagLit). Atoms cannot be
   ## entered with `keepTag`.
   t.src.kind != TagLit
 
 # Delegated cursor accessors:
-proc kind*(t: Replacer): NifKind {.inline.} =
+func kind*(t: Replacer): NifKind {.inline.} =
   ## Returns the source cursor's raw NIF kind.
   t.src.kind
 
-proc info*(t: Replacer): LineInfo {.inline.} =
+func info*(t: Replacer): LineInfo {.inline.} =
   ## Returns the source cursor's location.
   t.src.info
 
@@ -577,23 +781,23 @@ proc stringValue*(t: Replacer): string {.inline.} =
   ## Returns the source cursor's string literal.
   t.src.stringValue
 
-proc charLit*(t: Replacer): char {.inline.} =
+func charLit*(t: Replacer): char {.inline.} =
   ## Returns the source cursor's character literal.
   t.src.charLit
 
-proc intValue*(t: Replacer): BiggestInt {.inline.} =
+func intValue*(t: Replacer): BiggestInt {.inline.} =
   ## Returns the source cursor's signed integer literal.
   t.src.intValue
 
-proc uintValue*(t: Replacer): BiggestUInt {.inline.} =
+func uintValue*(t: Replacer): BiggestUInt {.inline.} =
   ## Returns the source cursor's unsigned integer literal.
   t.src.uintValue
 
-proc floatValue*(t: Replacer): BiggestFloat {.inline.} =
+func floatValue*(t: Replacer): BiggestFloat {.inline.} =
   ## Returns the source cursor's floating-point literal.
   t.src.floatValue
 
-proc tagId*(t: Replacer): TagId {.inline.} =
+func tagId*(t: Replacer): TagId {.inline.} =
   ## Returns the source cursor's raw tag handle.
   t.src.tagId
 
@@ -601,7 +805,7 @@ proc tagText*(t: Replacer): string {.inline.} =
   ## Returns the source cursor's textual tag.
   t.src.tagText
 
-proc tag*(t: Replacer): TagId {.inline.} =
+func tag*(t: Replacer): TagId {.inline.} =
   ## Returns the source cursor's tag or the error tag for an atom.
   t.src.tag
 
@@ -804,12 +1008,12 @@ template replaceHead*(t: var Replacer;
 
 # ── Cursor access for analysis ────────────────────────────────────────────
 
-proc getCursor*(t: Replacer): NifCursor {.inline.} =
+func getCursor*(t: Replacer): NifCursor {.inline.} =
   ## Returns a copy of the current cursor position for independent analysis
   ## or for later use as a `replace` argument.
   t.src
 
-proc setCursor*(t: var Replacer; c: NifCursor) {.inline.} =
+func setCursor*(t: var Replacer; c: NifCursor) {.inline.} =
   ## Restores the cursor to a previously saved position.
   t.src = c
 
@@ -855,8 +1059,8 @@ proc loadPluginTree(filename: string): NifBuilder =
   if hint.len > 0:
     var hintBase = ""
     var hintNumber = 0
-    assert splitLocalSymName(hint, hintBase, hintNumber),
-      "plugin .unusedname must be a local symbol"
+    let isLocal = splitLocalSymName(hint, hintBase, hintNumber)
+    assert isLocal, "plugin .unusedname must be a local symbol"
     if unusedNameBase.len == 0:
       unusedNameBase = hintBase
       nextUnusedName = hintNumber
@@ -928,6 +1132,64 @@ proc loadTypeDefinitions*(): NifCursor =
   ##   which is where `genericHead` and `genericParams` come from.
   ##   See `lib/std/deps/typetraits.nim`.
   loadPluginInput(paramStr(3))
+
+# ── Other modules ────────────────────────────────────────────────────────
+
+type
+  ForeignModule* = object
+    ## The semchecked tree of one module, as `loadForeignModule` found it.
+    path: string
+    root: NifCursor
+
+func symModule*(s: SymId): string =
+  ## The module suffix of a global symbol: `"logIt.0.modxyz"` gives
+  ## `"modxyz"`. A local symbol has none and gives `""`.
+  extractModule(symText(s))
+
+proc loadForeignModule*(suffix: string): ForeignModule =
+  ## Loads the semchecked tree of the module named by `suffix` and records the
+  ## file as a dependency of this plugin run (see `dependsOn`), so that the
+  ## module is semchecked again and the plugin rerun when that module changes.
+  ## Only this one module is read, never the modules it imports.
+  ##
+  ## The file is looked for in the nimcache of the build that runs the plugin,
+  ## which is the directory of the plugin's input file. A module of the
+  ## standard library lives in the stdlib cache instead and is *not found*, and
+  ## neither is a module this build has not semchecked: `found` is false and
+  ## nothing is recorded (a file left in the nimcache by an earlier build is
+  ## read, though). A plugin has to treat that as "cannot tell", not as
+  ## "has no such declaration".
+  result = ForeignModule(path: "", root: default(NifCursor))
+  if suffix.len == 0 or paramCount() < 1: return
+  for ch in suffix:
+    # a suffix names a file next to the input: it must not walk out of the directory
+    if ch notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}: return
+  let path = parentDir(paramStr(1)) / (suffix & ".s.nif")
+  if not fileExists(path): return
+  dependsOn path
+  result.path = path
+  result.root = loadPluginInput(path)
+
+proc loadForeignModule*(s: SymId): ForeignModule =
+  ## Loads the module that defines the global symbol `s`; see the overload
+  ## taking a module suffix.
+  loadForeignModule(symModule(s))
+
+func found*(m: ForeignModule): bool {.inline.} =
+  ## Whether `loadForeignModule` found the module.
+  m.path.len > 0
+
+func path*(m: ForeignModule): string {.inline.} =
+  ## The file the module was read from, or `""` when it was not found.
+  m.path
+
+proc findDecl*(m: ForeignModule; s: SymId): NifCursor =
+  ## Finds the top-level declaration of `s` in `m`, a routine (with its body) or
+  ## a type; see `findDecl(defs, s)`. Returns an exhausted cursor when there is
+  ## none, or when `m` was not found.
+  result = default(NifCursor)
+  if m.found:
+    result = findDecl(m.root, s)
 
 proc pluginName*(n: NifCursor): string =
   ## Returns the name of the symbol that triggered this plugin run.
@@ -1020,7 +1282,7 @@ proc saveTree*(tree: sink NifBuilder) =
   ## re-semantacked by the compiler — identifiers are resolved, types are
   ## checked, and calls are instantiated just like normal source. This means
   ## the output can use raw identifiers (e.g. `addIdent "echo"`). Module and
-  ## type plugin output is NOT re-semantacked — it must already be fully
+  ## type plugin output is not re-semantacked — it must already be fully
   ## semanticked NIF (resolved symbols, typed expressions) because it
   ## directly replaces the module body.
   var output = ensureMove(tree)

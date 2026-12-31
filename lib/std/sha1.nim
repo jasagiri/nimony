@@ -14,11 +14,11 @@ type
   SecureHash* = distinct Sha1Digest
 
   Sha1State* = object
-    count: int
+    count: uint64
     state: array[5, uint32]
     buf:   array[64, byte]
 
-proc newSha1State*(): Sha1State =
+func newSha1State*(): Sha1State =
   result = default(Sha1State)
   result.state[0] = 0x67452301'u32
   result.state[1] = 0xEFCDAB89'u32
@@ -30,7 +30,7 @@ template ror27(val: uint32): uint32 = (val shr 27) or (val shl  5)
 template ror2 (val: uint32): uint32 = (val shr  2) or (val shl 30)
 template ror31(val: uint32): uint32 = (val shr 31) or (val shl  1)
 
-proc loadBE32(p: ptr byte): uint32 {.inline.} =
+func loadBE32(p: ptr byte): uint32 {.inline.} =
   let q = cast[ptr UncheckedArray[byte]](p)
   (uint32(q[0]) shl 24) or (uint32(q[1]) shl 16) or
     (uint32(q[2]) shl 8) or uint32(q[3])
@@ -53,7 +53,7 @@ proc storeBE64(p: ptr byte; v: uint64) {.inline.} =
   q[6] = byte(v shr  8)
   q[7] = byte(v)
 
-proc transform(ctx: var Sha1State) =
+func transform(ctx: var Sha1State) =
   var w: array[80, uint32] = default(array[80, uint32])
   var a = ctx.state[0]
   var b = ctx.state[1]
@@ -98,9 +98,9 @@ proc transform(ctx: var Sha1State) =
   ctx.state[3] += d
   ctx.state[4] += e
 
-proc update*(ctx: var Sha1State; data: openArray[char]) =
-  var i = ctx.count and 63   # bytes already in the block; `count` is never negative
-  var j = 0                  # bytes of `data` consumed
+func update*(ctx: var Sha1State; data: openArray[char]) =
+  var i = int(ctx.count and 63'u64) # bytes already in the block
+  var j = 0                         # bytes of `data` consumed
   if i > 0:
     # top up the partial block
     while i < 64 and j < data.len:
@@ -112,7 +112,7 @@ proc update*(ctx: var Sha1State; data: openArray[char]) =
       i = 0
   if i == 0:
     # whole blocks, then the tail; `p - start` is the offset into the block
-    while j + 64 <= data.len:
+    while j <= data.len - 64:
       let start = j
       for p in start ..< start + 64:
         ctx.buf[p - start] = byte(data[p])
@@ -121,16 +121,16 @@ proc update*(ctx: var Sha1State; data: openArray[char]) =
     let start = j
     for p in start ..< data.len:
       ctx.buf[p - start] = byte(data[p])
-  ctx.count += data.len
+  ctx.count += uint64(data.len)
 
 proc finalize*(ctx: var Sha1State): Sha1Digest =
   result = default(Sha1Digest)
-  let cnt = uint64(ctx.count * 8)
+  let bitLen = uint64(ctx.count) * 8'u64
   update(ctx, "\x80")
-  while (ctx.count mod 64) != (64 - 8):
+  while (ctx.count and 63'u64) != 56'u64:
     update(ctx, "\x00")
   var tail: array[8, byte] = default(array[8, byte])
-  storeBE64(addr tail[0], cnt)
+  storeBE64(addr tail[0], bitLen)
   var tailChars: array[8, char] = default(array[8, char])
   for k in 0 ..< 8: tailChars[k] = char(tail[k])
   update(ctx, tailChars)
@@ -139,7 +139,7 @@ proc finalize*(ctx: var Sha1State): Sha1Digest =
 
 const HexChars = "0123456789ABCDEF"
 
-proc `$`*(self: SecureHash): string =
+func `$`*(self: SecureHash): string =
   result = newStringOfCap(Sha1DigestSize * 2)
   var digest = Sha1Digest(self)
   for i in 0 ..< Sha1DigestSize:

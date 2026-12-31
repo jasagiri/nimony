@@ -93,7 +93,7 @@ proc codeListing*(c: TokenBuf, start = 0; last = -1): string =
         b.endTree()
       else:
         b.addEmpty
-    # cursor-level accessors: short strings/names live INLINE in the token,
+    # cursor-level accessors: short strings/names live inline in the token,
     # so the raw token payload is not always a pool id
     of Symbol: b.addSymbol readonlyCursorAt(c, i).symName
     of SymbolDef: b.addSymbolDef readonlyCursorAt(c, i).symName
@@ -116,7 +116,7 @@ proc codeListing*(c: TokenBuf, start = 0; last = -1): string =
   if i in jumpTargets: b.addRaw("L" & $i & ": End\n")
   result = b.extract()
 
-proc genLabel(c: ControlFlow): Label = Label(c.dest.len)
+func genLabel(c: ControlFlow): Label = Label(c.dest.len)
 
 proc jmpBack(c: var ControlFlow, p: Label; info: NifLineInfo) =
   let diff = p.int - c.dest.len
@@ -193,7 +193,8 @@ proc maybeAppend(tar: var Target; w: var TargetWrapper) =
 proc trAndValue(c: var ControlFlow; n: var Cursor; tar: var Target) =
   # `tar = x and y` <=> `if x: tar = y else: tar = false`
   let info = n.info
-  var w = makeVar(c, info, tar, c.typeCache.builtins.boolType)
+  let boolType = c.typeCache.builtins.boolType
+  var w = makeVar(c, info, tar, boolType)
 
   n.into:
     var aa = initTarget(IsEmpty)
@@ -227,7 +228,8 @@ proc trAndValue(c: var ControlFlow; n: var Cursor; tar: var Target) =
 proc trOrValue(c: var ControlFlow; n: var Cursor; tar: var Target) =
   # `tar = x or y` <=> `if x: tar = true else: tar = y`
   let info = n.info
-  var w = makeVar(c, info, tar, c.typeCache.builtins.boolType)
+  let boolType = c.typeCache.builtins.boolType
+  var w = makeVar(c, info, tar, boolType)
 
   n.into:
     var aa = initTarget(IsEmpty)
@@ -338,8 +340,8 @@ proc trIte(c: var ControlFlow; n: var Cursor; tjmp, fjmp: var FixupList) =
     n.into:
       trIte c, n, tjmp, fjmp
   of ErrX, SufX, AtX, DerefX, DotX, PatX, AddrX, NilX, InfX, NeginfX,
-     NanX, FalseX, TrueX, XorX, NegX, SizeofX, CanFormCyclesX, AlignofX, OffsetofX,
-     KvX, OconstrX, AconstrX, BracketX, CurlyX, CurlyatX, OvfX, AddX, SubX,
+     NanX, FalseX, TrueX, XorX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX,
+     KvX, OconstrX, AconstrX, BracketX, CurlyX, CurlyatX, OvfX, AddX, SubX, SuccX, PredX,
      MulX, DivX, ModX, ShrX, ShlX, BitandX, BitorX, BitxorX, BitnotX,
      EqX, NeqX, LeX, LtX, CastX, ConvX, CallX, CmdX, CchoiceX, OchoiceX,
      PragmaxX, QuotedX, HderefX, DdotX, HaddrX, NewrefX, NewobjX, TupX,
@@ -623,7 +625,7 @@ proc trExpr(c: var ControlFlow; n: var Cursor; tar: var Target) =
       trExprLoop c, n, tar
     of QuotedX, ParX, CurlyatX, TabconstrX, DoX,
        NilX, FalseX, TrueX, NotX, NegX, KvX, OconstrX, NewobjX, NewrefX, TupconstrX,
-       AconstrX, SetconstrX, OchoiceX, CchoiceX, AddX, SubX, MulX, DivX, ModX,
+       AconstrX, SetconstrX, OchoiceX, CchoiceX, AddX, SubX, SuccX, PredX, MulX, DivX, ModX,
        ShrX, ShlX, AshrX, BitandX, BitorX, BitxorX, BitnotX, EqX, NeqX, LeX, LtX,
        CastX, ConvX, BaseobjX, HconvX, DconvX, InfX, NeginfX, NanX, SufX,
        UnpackX, FieldsX, FieldpairsX, EnumtostrX, XorX,
@@ -637,7 +639,7 @@ proc trExpr(c: var ControlFlow; n: var Cursor; tar: var Target) =
       trExprLoop c, n, tar
     of PragmaxX:
       bug "pragmax should be handled in trStmt"
-    of CompilesX, StaticX, DeclaredX, DefinedX, AstToStrX, BindSymX, BindSymNameX, HighX, LowX, TypeofX, SizeofX, CanFormCyclesX, AlignofX, OffsetofX, InternalTypeNameX:
+    of CompilesX, StaticX, DeclaredX, DefinedX, AstToStrX, BindSymX, BindSymNameX, HighX, LowX, TypeofX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX, InternalTypeNameX:
       # we want to avoid false dependencies for `sizeof(var)` as it doesn't really "use" the variable:
       tar.t.addDotToken()
       skip n
@@ -657,9 +659,9 @@ proc trExpr(c: var ControlFlow; n: var Cursor; tar: var Target) =
          LetS, CursorS, PatternvarS, ProcS, FuncS, IteratorS, ConverterS,
          MethodS, MacroS, TemplateS, TypeS, EmitS, AsgnS, ScopeS, WhenS,
          BreakS, ContinueS, JmpS, LabS, ForS, WhileS, CoroforS, RetS, YldS, StmtsS, AlwaysS,
-         PragmasS, PragmaxS, InclS, ExclS, IncludeS, ImportS, ImportasS,
+         PragmasS, PragmaxS, InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS,
          FromimportS, ImportexceptS, ExportS, ExportexceptS, CommentS,
-         DiscardS, RaiseS, UnpackdeclS, AssumeS, AssertS, CallstrlitS,
+         DiscardS, RaiseS, UnpackdeclS, AssumeS, AssertS, InvariantS, CallstrlitS,
          InfixS, PrefixS, HcallS, StaticstmtS, BindS, MixinS, UsingS,
          AsmS, DeferS, NoStmt:
         trExprLoop c, n, tar
@@ -779,7 +781,7 @@ proc trReturn(c: var ControlFlow; n: var Cursor) =
     elif c.resultSym == NoSymId:
       # `(ret x)` in a routine that declares no `result`. Front-end IR never
       # has this, but hexer's IR does and runs this builder over it (the
-      # duplifier's last-read analysis): the eraiser gives a VOID `.raises`
+      # duplifier's last-read analysis): the eraiser gives a void `.raises`
       # routine an `ErrorCode` return type and a trailing `(ret Success)`,
       # and the code goes straight out with no slot to pass through. There is
       # nothing to assign, but the expression's reads must stay visible to the
@@ -942,7 +944,7 @@ proc trRaise(c: var ControlFlow; n: var Cursor) =
   else:
     it.breakInstrs.add c.jmpForw(info)
 
-proc isComplexLhs(n: Cursor): bool =
+func isComplexLhs(n: Cursor): bool =
   var n = n
   if n.isTagLit and n.exprKind in CallKinds+{PatX, ArratX}:
     return true
@@ -1104,7 +1106,7 @@ proc trStmt(c: var ControlFlow; n: var Cursor) =
      ImportasS, ExportexceptS, BindS, MixinS, UsingS:
     c.dest.addDotToken()
     skip n
-  of CallKindsS, InclS, ExclS, AssumeS, AssertS:
+  of CallKindsS, InclS, ExclS, IncS, DecS, AssumeS, AssertS, InvariantS:
     trVoidCall c, n
   of YldS, DiscardS, AsmS, DeferS:
     var tar = initTarget(IsAppend)
@@ -1157,7 +1159,7 @@ proc toControlflow*(n: Cursor; bits: int; keepReturns = false): TokenBuf =
   result = ensureMove c.dest
   #echo "result: ", codeListing(result)
 
-proc eliminateDeadInstructions*(c: TokenBuf; start = 0; last = -1): seq[bool] =
+func eliminateDeadInstructions*(c: TokenBuf; start = 0; last = -1): seq[bool] =
   # Create a sequence to track which instructions are reachable
   result = newSeq[bool]((if last < 0: c.len else: last + 1) - start)
   let last = if last < 0: c.len-1 else: min(last, c.len-1)
@@ -1188,7 +1190,7 @@ proc eliminateDeadInstructions*(c: TokenBuf; start = 0; last = -1): seq[bool] =
       # For if-then-else, process the condition and both branches
       var p = pos + 1
       # Skip the condition, marking it as reachable. A goto is a DotToken
-      # with a NONZERO payload; plain dots inside the condition don't count.
+      # with a nonzero payload; plain dots inside the condition don't count.
       while p <= last and not (c[p].kind == GotoInstr and c[p].getInt28 != 0):
         result[p - start] = true
         inc p

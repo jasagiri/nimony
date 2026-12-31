@@ -28,7 +28,7 @@ type
   NifModule* = ref object
     reader: Reader
     index*: NifIndex
-    public*: OrderedTable[string, NifIndexEntry]  ## ORDERED: `loadInterface`
+    public*: OrderedTable[string, NifIndexEntry]  ## Ordered: `loadInterface`
                                                  ## turns this into the
                                                  ## overload sets, so its
                                                  ## order is observable in
@@ -62,6 +62,8 @@ type
   Program* = object
     mods: Table[string, NifModule]
     main*: SplittedModulePath
+    stdDir*: string ## `NifConfig.stdcachePath`: the stdlib's modules are
+                    ## there, not next to `main`
     mem*: ToplevelEntries
 
   ImportFilterKind* = enum
@@ -70,6 +72,13 @@ type
   ImportFilter* = object
     kind*: ImportFilterKind
     list*: HashSet[StrId] # `from import` or `import except` symbol list
+
+  ExportEntry* = object
+    ## One `export m` of a loaded module.
+    path*: string          ## path of the re-exported module
+    offered*: ImportFilter ## which of its symbols are re-exported
+    filter*: ImportFilter  ## `offered`, narrowed by the filter of the import
+    module*: SymId         ## the module that exports it
 
 var
   prog*: Program
@@ -98,12 +107,12 @@ iterator stylesOfImport*(importTab: OrderedTable[StrId, seq[SymId]];
 
 # -------------- ToplevelEntries methods --------------
 
-proc len*(t: ToplevelEntries): int {.inline.} = t.entries.len
+func len*(t: ToplevelEntries): int {.inline.} = t.entries.len
 
-proc hasKey*(t: ToplevelEntries; s: SymId): bool {.inline.} =
+func hasKey*(t: ToplevelEntries; s: SymId): bool {.inline.} =
   t.bySymId.hasKey(s)
 
-proc inSignatureCheck*(t: ToplevelEntries; s: SymId): bool =
+func inSignatureCheck*(t: ToplevelEntries; s: SymId): bool =
   let d = t.bySymId.getOrDefault(s, -1)
   if d >= 0:
     t.entries[d].phase in {SemcheckSignatures, SemcheckSignaturesInProgress}
@@ -111,7 +120,7 @@ proc inSignatureCheck*(t: ToplevelEntries; s: SymId): bool =
     false
 
 when defined(nimony):
-  proc `[]`*(t: ToplevelEntries; s: SymId): var ToplevelEntry {.inline.} =
+  func `[]`*(t: ToplevelEntries; s: SymId): var ToplevelEntry {.inline.} =
     t.entries[t.bySymId.getOrDefault(s)]
 else:
   proc `[]`*(t: ToplevelEntries; s: SymId): lent ToplevelEntry {.inline.} =
@@ -120,7 +129,7 @@ else:
   proc `[]`*(t: var ToplevelEntries; s: SymId): var ToplevelEntry {.inline.} =
     t.entries[t.bySymId[s]]
 
-proc `[]=`*(t: var ToplevelEntries; s: SymId; entry: sink ToplevelEntry) =
+func `[]=`*(t: var ToplevelEntries; s: SymId; entry: sink ToplevelEntry) =
   ## Add or update an entry with a SymId key.
   if t.bySymId.hasKey(s):
     t.entries[t.bySymId.getOrDefault(s)] = entry
@@ -150,7 +159,7 @@ proc ensurePhase*(symId: SymId; targetPhase: SemPhase): EnsurePhaseResult =
   # Below target but not in progress: a forward reference the driver may resolve.
   result = PhaseOk
 
-proc add*(t: var ToplevelEntries; entry: sink ToplevelEntry) =
+func add*(t: var ToplevelEntries; entry: sink ToplevelEntry) =
   ## Add an entry without a SymId (e.g., when statement, import).
   t.entries.add entry
 
@@ -185,7 +194,7 @@ proc newNifModule(infile: string): NifModule =
                      private: initOrderedTable[string, NifIndexEntry]())
   discard nifreader.processDirectives(result.reader)
   result.rootInfo = peekRootInfo(result.reader, pool)
-proc addEmbeddedIndex(public, private: var OrderedTable[string, NifIndexEntry];
+func addEmbeddedIndex(public, private: var OrderedTable[string, NifIndexEntry];
                       embedded: OrderedTable[string, NifIndexEntry]) =
   for k, v in embedded:
     if v.vis == Exported:
@@ -211,12 +220,20 @@ proc loadModule*(infile: string; owningBuf: var TokenBuf; suffix: string): Curso
   result = beginRead(owningBuf)
   prog.mods[suffix] = m
 
-proc suffixToNif*(suffix: string): string {.inline.} =
+proc suffixToNif*(suffix: string): string =
   ## Imported semchecked file. Doc-mode (`.sc.nif`) imports `.sc.nif` files
   ## so the doc and code-gen cache populations don't mix; every other caller
   ## (hexer, normal `nimony c`) reads `.s.nif`.
+  ##
+  ## A stdlib module is in `prog.stdDir`, every other one next to `main`. The
+  ## stdlib cache is looked at first: only stdlib modules are ever built there
+  ## (`deps.FilePair.std`), while the main's directory may still hold a copy
+  ## of one from before the stdlib had a cache of its own.
   let ext = if prog.main.ext == ".sc.nif": ".sc.nif" else: ".s.nif"
-  prog.main.dir / suffix & ext
+  if prog.stdDir.len > 0:
+    result = prog.stdDir / suffix & ext
+    if fileExists(result): return
+  result = prog.main.dir / suffix & ext
 
 proc customToNif*(suffix: string): string {.inline.} =
   prog.main.dir / suffix & ".nif"
@@ -251,7 +268,7 @@ proc load*(suffix: string): NifModule =
   else:
     result = prog.mods.getOrDefault(suffix)
 
-proc mergeFilter*(f: var ImportFilter; g: ImportFilter) =
+func mergeFilter*(f: var ImportFilter; g: ImportFilter) =
   # applies filter f to filter g, commutative since it computes the intersection
   case g.kind
   of ImportAll: discard
@@ -272,7 +289,7 @@ proc mergeFilter*(f: var ImportFilter; g: ImportFilter) =
     of FromImport:
       f.list = intersection(f.list, g.list)
 
-proc unionFilter*(f: var ImportFilter; g: ImportFilter) =
+func unionFilter*(f: var ImportFilter; g: ImportFilter) =
   # combines two filters for the same module that were reached through
   # different export paths: a name passes if either `f` or `g` lets it pass.
   case g.kind
@@ -297,7 +314,7 @@ proc unionFilter*(f: var ImportFilter; g: ImportFilter) =
     of FromImport:
       f.list.incl(g.list)
 
-proc filterAllows*(f: ImportFilter; name: StrId): bool =
+func filterAllows*(f: ImportFilter; name: StrId): bool =
   case f.kind
   of ImportAll: result = true
   of ImportExcept: result = name notin f.list
@@ -306,7 +323,7 @@ proc filterAllows*(f: ImportFilter; name: StrId): bool =
 proc loadInterface*(suffix: string; iface: var Iface;
                     module: SymId; importTab: var OrderedTable[StrId, seq[SymId]];
                     converters: var Table[SymId, seq[SymId]];
-                    exports: var seq[(string, ImportFilter)];
+                    exports: var seq[ExportEntry];
                     filter: ImportFilter) =
   let m = load(suffix)
   let alreadyLoaded = iface.len != 0
@@ -347,8 +364,9 @@ proc loadInterface*(suffix: string; iface: var Iface;
     var exportFilter = ImportFilter(kind: filterKind)
     for s in names:
       exportFilter.list.incl(s)
+    let offered = exportFilter
     mergeFilter(exportFilter, filter)
-    exports.add (path, ensureMove exportFilter)
+    exports.add ExportEntry(path: path, offered: offered, filter: ensureMove exportFilter, module: module)
 
 type
   LoadStatus* = enum
@@ -394,7 +412,19 @@ type
   HooksPerType* = object
     a*: array[AttachedOp, SymId]
 
-proc hookName*(op: AttachedOp): string =
+proc isAnumEfld*(sym: SymId): bool =
+  result = false
+  let res = tryLoadSym(sym)
+  if res.status == LacksNothing and res.decl.substructureKind == EfldU:
+    var n = res.decl
+    skipToLocalType n
+    if n.isSymbol:
+      let typeRes = tryLoadSym(n.symId)
+      if typeRes.status == LacksNothing:
+        let typeDecl = asTypeDecl(typeRes.decl)
+        result = typeDecl.body.typeKind == AnumT
+
+func hookName*(op: AttachedOp): string =
   case op
   of attachedDestroy: "destroy"
   of attachedWasMoved: "wasmoved"
@@ -403,7 +433,7 @@ proc hookName*(op: AttachedOp): string =
   of attachedSink: "sinkh"
   of attachedTrace: "trace"
 
-proc hookToTag*(op: AttachedOp): TagId =
+func hookToTag*(op: AttachedOp): TagId =
   case op
   of attachedDestroy: TagId(DestroyH)
   of attachedWasMoved: TagId(WasmovedH)

@@ -39,28 +39,28 @@ type
     of Err:
       errVal: E
 
-proc ok*[T, E](v: sink T): Result[T, E] =
+func ok*[T, E](v: sink T): Result[T, E] =
   ## A success `Result` (the `Ok` case). `E` is inferred from the expected type.
   result = Ok(okVal: v)
 
-proc err*[T, E](e: sink E): Result[T, E] =
+func err*[T, E](e: sink E): Result[T, E] =
   ## A failure `Result` (the `Err` case). `T` is inferred from the expected type.
   result = Err(errVal: e)
 
-proc isOk*[T, E](r: Result[T, E]): bool =
+func isOk*[T, E](r: Result[T, E]): bool =
   case r
   of Ok(_): result = true
   of Err(_): result = false
 
-proc isErr*[T, E](r: Result[T, E]): bool =
+func isErr*[T, E](r: Result[T, E]): bool =
   not r.isOk
 
-proc get*[T, E](r: Result[T, E]; default: T): T =
+func get*[T, E](r: Result[T, E]; default: T): T =
   case r
   of Ok(val): result = val
   of Err(_): result = default
 
-proc error*[T, E](r: Result[T, E]; default: E): E =
+func error*[T, E](r: Result[T, E]; default: E): E =
   case r
   of Err(val): result = val
   of Ok(_): result = default
@@ -69,3 +69,12 @@ proc unsafeGet*[T, E](r: Result[T, E]): T {.raises.} =
   case r
   of Ok(val): result = val
   of Err(_): raise BugError
+
+## `?`, which hands a `Result`'s error straight back to the caller.
+
+template `?`*(r: untyped): untyped {.untyped.} =
+  ## The value of the `Result` `r`, moved out of it; on an error, the
+  ## enclosing proc returns that error.
+  case r
+  of Ok(x): move(x)
+  of Err(e): return err(e)

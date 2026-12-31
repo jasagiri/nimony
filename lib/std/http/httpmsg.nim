@@ -25,7 +25,8 @@
 # testable on its own.
 
 import ../../../src/lib/nifcore
-import std / [assertions, syncio]
+from ./httpheaders import isTokenChar
+import std / [assertions, syncio, strutils]
 
 export nifcore.TagId, nifcore.`==`, nifcore.Cursor
 
@@ -173,7 +174,7 @@ type
     ## looking, rather than a protocol spread over three variables and a
     ## rebuild-if-stale test on the hot path.
     pool*: TagPool
-      ## Deliberately has NO `escapeTag`: with one, ids past 511 stay legal at
+      ## Deliberately has no `escapeTag`: with one, ids past 511 stay legal at
       ## the cost of a second token and there is no wall to detect, so any cap
       ## would be a number we invented. Without one, `MaxHttpTags` is
       ## structural and "the pool is full" is a real condition that
@@ -212,7 +213,7 @@ proc rebuildIndex(t: HttpTags) =
 
 proc newHttpTags*(): HttpTags =
   ## A fresh tag space, seeded with the built-in vocabulary. An application
-  ## makes ONE during init and threads it: into every `HttpMsg` it builds, into
+  ## makes a single one during init and threads it: into every `HttpMsg` it builds, into
   ## every `HttpConn` it serves, and into `registerHeader` for the headers it
   ## indexes on. An id only means anything against the space it came from, so
   ## passing it is what makes "the same id everywhere" a property you can see
@@ -229,13 +230,13 @@ template tag*(e: HttpTag): TagId =
   ## is arithmetic, not a lookup.
   TagId(e.uint32 + 1'u32)
 
-proc isMethod*(t: TagId): bool {.inline.} =
+func isMethod*(t: TagId): bool {.inline.} =
   t.uint32 >= tag(MethodLow).uint32 and t.uint32 <= tag(MethodHigh).uint32
 
-proc isKnownHeader*(t: TagId): bool {.inline.} =
+func isKnownHeader*(t: TagId): bool {.inline.} =
   t.uint32 >= tag(HeaderLow).uint32 and t.uint32 <= tag(HeaderHigh).uint32
 
-proc name*(tags: HttpTags; t: TagId): string =
+func name*(tags: HttpTags; t: TagId): string =
   ## The wire spelling of a registered tag; `""` for an id nobody registered.
   if t.uint32 == 0'u32 or t.uint32 > tags.pool.tags.len.uint32: ""
   else: tags.pool.tagName(t)
@@ -251,14 +252,16 @@ proc registerHeader*(tags: HttpTags; name: string): TagId =
   ## connection: a tag space is monotonic, so a name added later is one every
   ## message parsed against it so far reported as `(xhdr …)`.
   ##
-  ## Returns `TagId(0)` when the tag space is full — a startup error, and the
-  ## only reason this can fail.
+  ## Returns `TagId(0)` when the tag space is full or `name` is not a valid
+  ## RFC 9110 token — a startup error, and the only reasons this can fail.
   ##
   ## Idempotent: a name already registered comes back with the pool untouched,
   ## so several independent components (or several tests sharing one tag space)
   ## can each ask for the headers they need without having to agree on who
   ## goes first.
-  assert name.len > 0, "registerHeader: empty name"
+  if name.len == 0: return TagId(0)
+  for ch in name:
+    if not isTokenChar(ch): return TagId(0)
   let existing = tags.pool.tags.getKeyId(name)
   if existing.uint32 != 0'u32: return existing
   if tags.pool.tags.len >= MaxHttpTags: return TagId(0)
@@ -268,7 +271,7 @@ proc registerHeader*(tags: HttpTags; name: string): TagId =
 type
   FoldBuf = array[MaxTagNameLen, char]
 
-proc foldAscii(dest: var FoldBuf; name: openArray[char]): bool {.inline.} =
+func foldAscii(dest: var FoldBuf; name: openArray[char]): bool {.inline.} =
   ## Lowercase `name` into `dest`. False when it cannot fit, which is the
   ## caller's cue to stop. No allocation: HTTP asks this question once per
   ## header of every request, so it may not touch the heap.
@@ -278,14 +281,14 @@ proc foldAscii(dest: var FoldBuf; name: openArray[char]): bool {.inline.} =
     dest[i] = if c >= 'A' and c <= 'Z': chr(ord(c) + 32) else: c
   result = true
 
-proc sameBytes(tags: HttpTags; t: TagId; folded: FoldBuf; n: int): bool {.inline.} =
+func sameBytes(tags: HttpTags; t: TagId; folded: FoldBuf; n: int): bool {.inline.} =
   let spelling = tags.pool.tagName(t)
   if spelling.len != n: return false
   for i in 0..<n:
     if spelling[i] != folded[i]: return false
   result = true
 
-proc lookupTag(tags: HttpTags; name: openArray[char]; fold: bool): TagId =
+func lookupTag(tags: HttpTags; name: openArray[char]; fold: bool): TagId =
   ## The pool's own hash table is not used and must not be: `getKeyId` takes a
   ## `string`, and building one per header of every request is exactly the
   ## allocation this layer exists to avoid. `tags.byLen` answers from the
@@ -304,7 +307,7 @@ proc lookupTag(tags: HttpTags; name: openArray[char]; fold: bool): TagId =
     inc k
   result = TagId(0)
 
-proc lookupHeader*(tags: HttpTags; name: openArray[char]): TagId =
+func lookupHeader*(tags: HttpTags; name: openArray[char]): TagId =
   ## Wire bytes to a `TagId`, folding ASCII case as HTTP requires. Answers
   ## `TagId(0)` for a name nobody registered — those become `(xhdr …)`.
   ##
@@ -312,14 +315,14 @@ proc lookupHeader*(tags: HttpTags; name: openArray[char]): TagId =
   ## parser is allowed to perform on attacker-controlled bytes.
   lookupTag(tags, name, fold = true)
 
-proc lookupValue*(tags: HttpTags; name: openArray[char]): TagId =
+func lookupValue*(tags: HttpTags; name: openArray[char]): TagId =
   ## Like `lookupHeader`, but answers only for spellings in the header-*value*
   ## range — so `Connection: host` does not come back as the `host` tag.
   let t = lookupTag(tags, name, fold = true)
   result = if t.uint32 >= tag(ValueLow).uint32 and
               t.uint32 <= tag(ValueHigh).uint32: t else: TagId(0)
 
-proc lookupMethod*(tags: HttpTags; name: openArray[char]): TagId =
+func lookupMethod*(tags: HttpTags; name: openArray[char]): TagId =
   ## Wire bytes to a method tag, case-sensitively as HTTP requires. Answers
   ## `TagId(0)` for anything that is not one of the nine built-in methods.
   let t = lookupTag(tags, name, fold = false)
@@ -342,7 +345,7 @@ type
       ## owned `ref`.
     live: bool
 
-proc `=wasMoved`*(m: var HttpMsg) {.nodestroy, inline.} =
+func `=wasMoved`*(m: var HttpMsg) {.nodestroy, inline.} =
   ## `.nodestroy`: the buffer has been handed to the destination, so clearing
   ## this one must not run its destructor. Without this hook `live` would
   ## survive the move and a moved-from message would claim to own a buffer it
@@ -352,7 +355,7 @@ proc `=wasMoved`*(m: var HttpMsg) {.nodestroy, inline.} =
   `=wasMoved`(m.tags)
   m.live = false
 
-proc hasBuf*(m: HttpMsg): bool {.inline.} =
+func hasBuf*(m: HttpMsg): bool {.inline.} =
   ## Whether this message owns a buffer. A moved-from message does not, which
   ## is how the event loop tells "the handler took it" from "it is still mine".
   m.live
@@ -503,7 +506,7 @@ proc readCursor(m: HttpMsg): Cursor {.inline.} =
   ## what `hasContent` checks for the accessors that can be asked earlier.
   readonlyCursorAt(m.buf, 0)
 
-proc hasContent(m: HttpMsg): bool {.inline.} =
+func hasContent(m: HttpMsg): bool {.inline.} =
   ## Whether there is a tree to read at all: a moved-from message has no
   ## buffer, and a `reset` one has an empty buffer.
   m.live and m.buf.len > 0
@@ -648,6 +651,45 @@ proc getStr*(m: HttpMsg; h: TagId): string =
   result = ""
 
 proc getStr*(m: HttpMsg; h: HttpTag): string {.inline.} = getStr(m, tag(h))
+
+proc findHeader*(m: HttpMsg; name: string): string =
+  ## The value of the header `name`, whatever its spelling; `""` when the
+  ## message does not carry it.
+  ##
+  ## The name is matched case-insensitively, and the headers nobody registered
+  ## are searched too — a protocol that brings its own headers (`Sec-WebSocket-
+  ## Key`) has no tag for them, and the layer that knows their names is the
+  ## one that has to look them up.
+  for (n, v) in otherHeaders(m):
+    if cmpIgnoreCase(n, name) == 0: return v
+  var c = headersStart(m)
+  while c.hasMore:
+    if c.cursorTagId != tag(tXhdr):
+      if cmpIgnoreCase(name(m.tags, c.cursorTagId), name) == 0:
+        var v = c.sub()
+        if not v.hasMore: return ""
+        case v.kind
+        of StrLit: return v.strVal
+        of IntLit: return $v.intVal
+        of TagLit: return name(m.tags, v.cursorTagId)
+        else: return ""
+    c.skip
+  result = ""
+
+proc countHeaderByName*(m: HttpMsg; name: string): int =
+  ## How many times the message carries the header `name`.
+  ##
+  ## More than once matters for the headers a protocol frames a message with:
+  ## two `Sec-WebSocket-Key` lines are not a formatting quirk but a peer that
+  ## does not know what it is sending.
+  result = 0
+  for (n, v) in otherHeaders(m):
+    if cmpIgnoreCase(n, name) == 0: inc result
+  var c = headersStart(m)
+  while c.hasMore:
+    if c.cursorTagId != tag(tXhdr):
+      if cmpIgnoreCase(name(m.tags, c.cursorTagId), name) == 0: inc result
+    c.skip
 
 proc getInt*(m: HttpMsg; h: TagId; default = -1): int =
   ## The first value of `h` as an integer — no re-parsing, it was stored as
