@@ -35,3 +35,11 @@ own last use. A branch without reads can update the owner immediately. The
 existing flow journal rolls back that release before scanning the sibling.
 A use after the join disables this refinement. Loops remain atomic and
 the pass does not attempt a general control-flow fixed point.
+
+## Pointer receivers
+
+A local descriptor constructed from a named pointer dereference is
+eligible for the same final-read check. It keeps the storage captured
+when the view was created. Reading the descriptor for the last time
+ends its loan and leaves [pointer aliases](borrow_pointers.md) available
+for later accesses.

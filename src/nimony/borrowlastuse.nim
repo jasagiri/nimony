@@ -131,7 +131,8 @@ proc planLastViewReads(c: var FirContext; body: Cursor) =
           viewOperation(local.val) == "toOpenArray":
         var source = local.val.childCursor
         skip source
-        if source.hasMore and source.isSymbol and source.symId in owners:
+        if source.hasMore and ((source.isSymbol and source.symId in owners) or
+            (source.exprKind == DerefX and source.childCursor.isSymbol)):
           r.last[name] = default(Cursor)
     skip n
   if r.last.len == 0: return
