@@ -1,0 +1,3 @@
+tests/nimony/borrows/tborrow_scalar_errors.nim(6, 8) Error: 'cell' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_scalar_errors.nim(12, 3) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_scalar_errors.nim(17, 9) Error: borrow of 'local' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
