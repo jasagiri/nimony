@@ -1,0 +1,4 @@
+tests/nimony/borrows/tborrow_fields_reborrow_errors.nim(12, 24) Error: 'x' is borrowed and cannot be mutably borrowed [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_reborrow_errors.nim(19, 4) Error: 'w' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_reborrow_errors.nim(28, 24) Error: cannot prove that a has been initialized [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_fields_reborrow_errors.nim(29, 24) Error: cannot prove that b has been initialized [pass --verbose for the Final IR]

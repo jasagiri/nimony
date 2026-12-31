@@ -105,6 +105,12 @@ type
     tmpCounter: int  # for fresh symbols in exception lowering
     errorCodeType: TokenBuf # `ErrorCode`, what a bare `(raises)` raises
     thisModule: StrId # the module suffix of this module's symbols
+    fieldInit: Cursor  # direct initializer of the current routine-local let
+    fieldHolder: SymId
+    capturedLocals: HashSet[SymId]
+    fieldWriters: seq[tuple[holder, owner: SymId]]
+      ## An active writer can be used only through its single scalar field.
+      ## Its owner cannot be accessed directly until the writer leaves scope.
     inferredOwner: SymId
       ## the generic instance being translated, `NoSymId` outside of one
     inferredOwnerParam: Cursor
@@ -205,6 +211,14 @@ proc isAddressable*(n: Cursor): bool =
         break
 
 proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cursor))
+
+template inWriterScope(c: var Context; body: untyped) =
+  ## End only loans introduced inside this lexical scope. Plain StmtsS
+  ## groups can also come from templates that introduce outer bindings.
+  block:
+    let count = c.fieldWriters.len
+    body
+    c.fieldWriters.setLen count
 
 proc trSons(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cursor)) =
   if not n.isTagLit:
@@ -1415,7 +1429,17 @@ proc trSonsLocation(c: var Context; n: var Cursor; e: Expects) =
     takeTree c, n
   elif n.exprKind in {DotX, DdotX}:
     takeInto c.dest, n:
-      tr c, n, e
+      var writer = false
+      if n.isSymbol:
+        for pair in c.fieldWriters:
+          if pair.holder == n.symId:
+            writer = true
+            break
+      if writer and getLocalInfo(c.typeCache, n.symId).crossedProc == 0:
+        c.typeCache.markUsed(n.symId)
+        takeTree c.dest, n
+      else:
+        tr c, n, e
       while n.hasMore:
         takeTree c.dest, n
   else:
@@ -1508,6 +1532,14 @@ proc trLocal(c: var Context; n: var Cursor) =
       let e = if typ.typeKind in {OutT, MutT, LentT}: WantVarT else: WantT
       if c.r.inRoutine and kind in {GvarY, GletY, TvarY, TletY}:
         trRoutineGlobalInit c, name, n, e, typ
+      elif kind == LetY and c.r.inRoutine and n.exprKind == OconstrX:
+        let oldInit = c.fieldInit
+        let oldHolder = c.fieldHolder
+        c.fieldInit = n
+        c.fieldHolder = name.symId
+        trAsgnRhs c, name, n, e, typ
+        c.fieldInit = oldInit
+        c.fieldHolder = oldHolder
       else:
         trAsgnRhs c, name, n, e, typ
     when defined(debugSigmatch):
@@ -1558,7 +1590,32 @@ proc fieldSource(c: var Context; n: Cursor): bool =
   of ParamY: result = local.typ.typeKind in {MutT, OutT}
   else: result = false
 
+proc hookOf(c: var Context; op: AttachedOp; s: SymId): SymId
+
+proc scalarWriter(c: var Context; obj, field, value: Cursor): bool =
+  ## An exclusive field is a block-scoped projection. Restrict it to a
+  ## plain, single-field value. No indirect storage or user hooks can
+  ## hide a second copy of the capability.
+  if not obj.isSymbol or not value.isSymbol or
+      field.childCursor.typeKind notin {IntT, UIntT, FloatT, BoolT, CharT}:
+    return false
+  let local = getLocalInfo(c.typeCache, value.symId)
+  if local.kind != VarY or local.crossedProc != 0 or value.symId in c.capturedLocals or
+      not sameTrees(local.typ, field.childCursor): return false
+  let d = tryLoadSym(obj.symId)
+  if d.status != LacksNothing or d.decl.symKind != TypeY: return false
+  let body = asTypeDecl(d.decl).body
+  if body.typeKind != ObjectT: return false
+  var part = sub(body)
+  if not part.isDotToken: return false
+  skip part
+  if part.substructureKind != FldU or not isLastSon(part): return false
+  for op in low(AttachedOp)..high(AttachedOp):
+    if hookOf(c, op, obj.symId) != NoSymId: return false
+  result = true
+
 proc trObjConstr(c: var Context; n: var Cursor; outerE: Expects) =
+  let direct = not cursorIsNil(c.fieldInit) and toUniqueId(c.fieldInit) == toUniqueId(n)
   takeInto c.dest, n:
     let objType = n
     takeTree c.dest, n # type
@@ -1578,7 +1635,16 @@ proc trObjConstr(c: var Context; n: var Cursor; outerE: Expects) =
           if not cursorIsNil(fieldType):
             fieldKind = fieldType.typeKind
         takeTree c.dest, n # key
-        if fieldKind == LentT:
+        if fieldKind == MutT:
+          if not direct or not scalarWriter(c, objType, fieldType, n):
+            buildLocalErr c.dest, n.info,
+              "a var field needs a local let with a single scalar field borrowing a local var"
+            skip n
+          else:
+            let owner = n.symId
+            tr c, n, WantVarT, fieldType
+            c.fieldWriters.add (c.fieldHolder, owner)
+        elif fieldKind == LentT:
           if not fieldSource(c, n) or varIsTheView(fieldType.childCursor):
             buildLocalErr c.dest, n.info, "a lent field requires a stable location"
             skip n
@@ -1779,6 +1845,7 @@ proc emitRefExceptionType(dest: var TokenBuf; info: NifLineInfo) =
     dest.addSymUse pool.symId(ExceptionName), info
 
 proc trArmBody(c: var Context; body: Cursor) =
+  let count = c.fieldWriters.len
   var bodyCur = body
   if bodyCur.isTagLit and bodyCur.stmtKind == StmtsS:
     bodyCur.into:
@@ -1787,6 +1854,7 @@ proc trArmBody(c: var Context; body: Cursor) =
   else:
     while bodyCur.hasMore:
       tr c, bodyCur, WantT
+  c.fieldWriters.setLen count
 
 proc armRaise(arm: ExceptArm; frame: TryFrame): seq[RaisedType] =
   ## What a bare `raise` in `arm` re-raises.
@@ -1981,10 +2049,12 @@ proc trTry(c: var Context; n: var Cursor) =
     # A `try` without `except` (what `defer` lowers to) catches nothing.
     if arms.len > 0:
       c.r.tries.add frame
-      tr c, n, WantT # the body
+      inWriterScope(c):
+        tr c, n, WantT # the body
       frame = c.r.tries.pop()
     else:
-      tr c, n, WantT
+      inWriterScope(c):
+        tr c, n, WantT
     if frame.refArms.len > 0 or frame.reachesRef:
       emitDispatcher c, arms, frame, info
       while n.substructureKind == ExceptU: skip n
@@ -1994,8 +2064,9 @@ proc trTry(c: var Context; n: var Cursor) =
         takeInto c.dest, n:
           tr c, n, WantT # the `E as e` binding, the type, or `.`
           c.r.armRaises.add armRaise(arms[i], frame)
-          while n.hasMore:
-            tr c, n, WantT
+          inWriterScope(c):
+            while n.hasMore:
+              tr c, n, WantT
           discard c.r.armRaises.pop()
         inc i
     if n.substructureKind == FinU:
@@ -2403,8 +2474,18 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
       buildLocalErr c.dest, n.info, "a routine with explicit result sources requires a direct call", n
       skip n
       return
+    for writer in c.fieldWriters:
+      if writer.holder == n.symId or writer.owner == n.symId:
+        let msg = if writer.holder == n.symId:
+                    "a scoped var field cannot be copied, captured or passed as a holder"
+                  else: "a local borrowed by a var field can only be used through that field"
+        buildLocalErr c.dest, n.info, msg, n
+        skip n
+        return
     # Closures are now implemented
     let localInfo = c.typeCache.getLocalInfo(n.symId)
+    if localInfo.crossedProc > 0 and localInfo.kind == VarY:
+      c.capturedLocals.incl n.symId
     if localInfo.crossedProc > 0 and localInfo.kind in {VarY, LetY, ParamY, ResultY} and
         IsClosure notin c.r.props:
       # The symbol stays in the `(err …)`: the lowering still asks for its
@@ -2540,13 +2621,15 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
         trLocal c, n
       of ForS:
         checkFor c, n
-        trFor c, n
+        inWriterScope(c):
+          trFor c, n
       of TryS:
         trTry c, n
       of RaiseS:
         trRaise c, n
       of ProcS, FuncS, MethodS, ConverterS, IteratorS:
-        trProcDecl c, n
+        inWriterScope(c):
+          trProcDecl c, n
       of MacroS:
         # Macros are compile-time only — the body lives in the separate
         # plugin binary (see compileMacroPlugin), not in the user's compile
@@ -2554,9 +2637,13 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
         # parameters or unsem'd identifiers.
         takeTree c.dest, n
       of ScopeS:
-        c.typeCache.openScope()
-        trSons c, n, WantT
-        c.typeCache.closeScope()
+        inWriterScope(c):
+          c.typeCache.openScope()
+          trSons c, n, WantT
+          c.typeCache.closeScope()
+      of BlockS, WhileS:
+        inWriterScope(c):
+          trSons c, n, WantT
       of DiscardS:
         # A discarded `var T`/`lent T` call result is a reference that is
         # dropped, not a value that is read: dereferencing it would make later
@@ -2576,6 +2663,9 @@ proc tr(c: var Context; n: var Cursor; e: Expects; expected: Cursor = default(Cu
       else:
         if isDeclarative(n):
           takeTree c.dest, n
+        elif n.substructureKind in {ElifU, ElseU, OfU, FinU}:
+          inWriterScope(c):
+            trSons c, n, WantT
         else:
           trSons c, n, WantT
   else:
