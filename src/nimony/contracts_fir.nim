@@ -476,7 +476,7 @@ proc canCarryBorrow(c: var FirContext; n: Cursor; includeSequences = true): bool
   let t = getType(c.typeCache, n)
   let value = skipModifier(t)
   result = t.typeKind in {MutT, LentT, OutT} or isViewType(value) or
-    (includeSequences and (isSeqOfViews(value) or isViewRef(value)))
+    isViewRef(value) or (includeSequences and isSeqOfViews(value))
 
 proc isFreshCall(c: var FirContext; n: Cursor): bool =
   ## A call whose result is a new value owned by the caller: not `var`/`lent`,
@@ -845,14 +845,17 @@ proc derivesView(c: var FirContext; n: Cursor): bool =
   if n.isTagLit and n.exprKind in CallKinds:
     if establishesBorrow(c, n):
       result = true
-    elif isViewType(callValueType(c, n)):
+    else:
+      let ret = callValueType(c, n)
+      if not isViewType(ret) and not isViewRef(ret): return false
       var arg = n.childCursor
       skip arg # fn
       # A `var` argument is passed under (haddr ...). Its synthetic pointer
       # is not the raw pointer exception: the argument itself owns storage.
       if arg.hasMore and arg.exprKind == HaddrX: arg = arg.childCursor
-      result = arg.hasMore and toTypeImpl(getType(c.typeCache, arg)).typeKind notin
-        {PtrT, RefT, PointerT, CstringT}
+      if arg.hasMore:
+        let source = toTypeImpl(getType(c.typeCache, arg))
+        result = source.typeKind notin {PtrT, RefT, PointerT, CstringT} or isViewRef(source)
 
 proc arrayBound(c: var FirContext; n: Cursor; res: var xint): bool
 
@@ -1075,11 +1078,12 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
       # Loading an openArray element copies the descriptor. Only
       # the elements it points to need to outlive the copy.
       descriptor = isArrayView(typ) or
+        (isViewRef(typ) and isViewRef(callValueType(c, value))) or
         (copiesArrayDescriptor(typ, callValueType(c, value)) and not establishesBorrow(c, value))
     let temporary = root.isSymbol and root.symId in c.p.inlineVars and
       not descriptor and isViewType(getType(c.typeCache, root))
     if arg.hasMore and (descriptor or
-        temporary or root.exprKind in {OconstrX, TupconstrX, AconstrX}):
+        temporary or root.exprKind in {OconstrX, NewobjX, TupconstrX, AconstrX}):
       # Re-slicing a descriptor keeps its backing storage. An anonymous
       # holder like `get(Reader(data: toOpenArray(s)))` has no variable
       # to borrow either. Follow the views it carries back to their owners.

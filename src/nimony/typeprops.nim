@@ -586,7 +586,8 @@ proc firstParamPassedByRef*(params: Cursor): bool =
   skip ret
   var p = params
   p = sub(p)
-  let returnsView = ret.typeKind in {MutT, LentT} or isViewType(ret)
+  # A heap object can retain a descriptor into a by-value argument.
+  let returnsView = ret.typeKind in {MutT, LentT} or isViewType(ret) or isViewRef(ret)
   if p.hasMore and (returnsView or isSeqOfViews(ret)):
     let t = takeLocal(p, SkipFinalParRi).typ
     if not returnsView and not canBackSeqViews(t, ret): return false
