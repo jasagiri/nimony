@@ -1,0 +1,6 @@
+tests/nimony/borrows/twindowtable_errors.nim(7, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/twindowtable_errors.nim(15, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/twindowtable_errors.nim(23, 11) Error: 't' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/twindowtable_errors.nim(31, 3) Error: 't' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/twindowtable_errors.nim(39, 5) Error: 't' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/twindowtable_errors.nim(47, 13) Error: 't' is borrowed and cannot be mutated [pass --verbose for the Final IR]
