@@ -1136,12 +1136,16 @@ proc escapingLocalsImpl(c: var Context; n: var Cursor; currentState: var int) =
       if n.exprKind in {AddrX, HaddrX}:
         markAddressTaken c, n.childCursor
       elif n.exprKind in CallKinds and establishesBorrow(c, n):
-        # The result points into the first argument (`toOpenArray`): that
-        # takes its address just like an explicit `addr`.
-        var arg = n
-        inc arg
+        # All declared sources must survive a suspension. The ordinary
+        # `toOpenArray` contract still selects just the first argument.
+        var arg = n.childCursor
+        let sources = resultSources(skipProcTypeToParams(getType(c.typeCache, arg)))
         skip arg # the callee
-        if arg.hasMore: markAddressTaken c, arg
+        var position = 0
+        while arg.hasMore:
+          if isResultSource(sources, position): markAddressTaken c, arg
+          skip arg
+          inc position
       n.loopInto:
         escapingLocalsImpl c, n, currentState
     of Symbol:

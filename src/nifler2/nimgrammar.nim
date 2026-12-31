@@ -694,11 +694,20 @@ grammar:
   # indented form *demanding* the comment. The demand is the only part not
   # modelled.
 
+  # A named routine can declare the parameter(s) backing its result.
+  # NO_IND keeps a following `from m import x` a separate statement.
+  namedResult "typeDesc":
+    enter: inc p.inNamedResult
+    leave: dec p.inNamedResult
+  resultSources "'from' (IDENT | '(' optInd IDENT (comma IDENT)* optPar ')')":
+    resultSourceLayout p, m
+
   routineName "symbol exportMarker?."
   routineName "KEYW":
     enter: identExpected p
   routine(kw: NiflerKind) """optInd routineName pattern?. genericParamList?.
-           (NO_IND paramList | params[ %at ]) (NO_IND ':' optInd typeDesc)?. (validInd pragma)?.
+           (NO_IND paramList | params[ %at ]) (NO_IND ':' optInd namedResult)?.
+           (NO_IND resultSources)?. (validInd pragma)?.
            (validInd '=' trailComment? stmt | . missingEquals) indAndComment""":
     routineLayout p, m, kw
   missingEquals "%else":
