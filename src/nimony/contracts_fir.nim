@@ -123,6 +123,12 @@ type
     owner: SymId
     first, last: Cursor
     halfOpen: bool # std/borrowregions uses [first, past)
+    holder: SymId # a stored loan uses its own immutable endpoint snapshots
+    current: bool # the access being evaluated at this statement
+
+  BoundSnapshot = object
+    holder: SymId
+    slot: VarId
 
   CallContext = object
     ## What the calls of one statement established about the locations they
@@ -202,6 +208,8 @@ type
     callbackViews: Table[int, Cursor]  # unconditional slice assignments by write index
     branchDepth: int
     stableBounds: HashSet[SymId] # by-value integer parameters and non-repeating lets
+    changingBounds: HashSet[SymId] # plain integer locals, including iteration binders
+    sliceSnapshots: Table[int, BoundSnapshot] # endpoint cursor -> saved value
     mutableChildren: Table[int, Cursor] # reslice identity -> original call
     readHolders: HashSet[SymId] # locals eligible for lastViewRead
     liveViews: Table[int, HashSet[SymId]] # live-in sets by statement identity
@@ -7719,7 +7727,10 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
 
   let canCarry = canCarryBorrow(c, valueStart)
   var carried: seq[BorrowInfo] = @[]
-  if canCarry: carried = borrowsForStore(c, valueStart)
+  if canCarry:
+    if c.loopDepth == 0 and n.isSymbol and getLocalInfo(c.typeCache, n.symId).kind == VarY:
+      snapshotSliceBounds(c, valueStart, NoSymId)
+    carried = borrowsForStore(c, valueStart)
   checkStoreBorrowConflict(c, n, carried)
   if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
     checkDestAliasesValue(c, n, rhs)
@@ -8657,6 +8668,8 @@ proc declareForVars(c: var FirContext; vars: Cursor; binders: var seq[SymId]) =
     for frame in c.p.tries.mitems: frame.locals.incl name
     markInit c, name
     c.forBinders.incl name
+    if local.typ.typeKind == IntT:
+      c.p.changingBounds.incl name
     binders.add name
 
 proc borrowIterArgs(c: var FirContext; firstArg: Cursor; binders: openArray[SymId]) =
@@ -9088,14 +9101,15 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   # default-value question below is not its to answer.
   let isForeignStorage = hasPragma(n, ImportcP) or hasPragma(n, ImportcppP)
   let isInline = hasPragma(n, InlineP)
-  let plainLet = kind == LetY and n.isDotToken and c.loopDepth == 0
+  let plainLocal = kind in {LetY, VarY} and n.isDotToken
   if kind == CursorY or hasPragma(n, CursorP): c.p.cursorLocals.incl name
   skip n # pragmas
   let localType = n
   skip n # type
   let initStart = n
-  if plainLet and not initStart.isDotToken and localType.typeKind == IntT:
-    c.p.stableBounds.incl name
+  if plainLocal and not initStart.isDotToken and localType.typeKind == IntT:
+    if kind == LetY and c.loopDepth == 0: c.p.stableBounds.incl name
+    else: c.p.changingBounds.incl name
   let keepInit = kind == LetY or (kind == VarY and initStart.isSymbol and isViewRef(localType))
   c.typeCache.registerLocal(name, kind, localType, if keepInit: initStart else: default(Cursor))
   for frame in c.p.tries.mitems: frame.locals.incl name
@@ -9151,7 +9165,13 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     # alive far past the statement that needed it. Their aliasing is covered
     # precisely, and only for the duration of the call, by the inline-var
     # look-through in `locInner`.
-    if derivesView(c, n): call.borrower = name
+    if derivesView(c, n):
+      call.borrower = name
+      if plainLocal:
+        # In a loop a rebindable holder might receive an earlier instance
+        # of its own initializer through a copy carried on the back edge.
+        if c.loopDepth == 0: snapshotSliceBounds(c, n, NoSymId)
+        elif kind == LetY: snapshotSliceBounds(c, n, name)
     # `let a = b` for a view `b`: `a` aliases whatever `b` does, so it takes over
     # `b`'s borrow. Otherwise `b = toOpenArray(r)` would release the only borrow
     # on `b`'s old source while `a` still points into it. A constructor or a
