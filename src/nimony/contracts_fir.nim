@@ -6605,8 +6605,8 @@ proc markTupleDestInit(c: var FirContext; n: Cursor) =
     skip e
 
 proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): SymId =
-  ## Only a by-value path into a local is a store to that local. Stop at
-  ## indirections, e.g. assigning to `p[].view` does not rebind `p`.
+  ## Attribute a store to a local holder or to the fields of a ref
+  ## holding views. Raw pointer writes still do not rebind the pointer.
   result = extractSymIdForStore(n)
   if result == NoSymId:
     var base = n
@@ -6614,7 +6614,14 @@ proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): Sym
     while base.exprKind in {DotX, TupatX, ArratX, BaseobjX, DconvX}:
       if base.exprKind in {DotX, TupatX, ArratX}: slots.add borrowSlot(c, base)
       base = locInner(c, base, true)
-    if base.isSymbol: result = base.symId
+    if base.isSymbol:
+      result = base.symId
+    elif base.exprKind in {DdotX, DerefX} and base.childCursor.isSymbol:
+      let name = base.childCursor.symId
+      let local = getLocalInfo(c.typeCache, name)
+      if local.kind in {LetY, VarY} and local.crossedProc == 0 and isViewRef(local.typ):
+        if base.exprKind == DdotX: slots.add borrowSlot(c, base)
+        result = name
 
 proc noteInitialSeqLength(c: var FirContext; name: SymId; init: Cursor) =
   if init.exprKind notin CallKinds or name in c.p.aliased: return
