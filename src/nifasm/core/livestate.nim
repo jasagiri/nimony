@@ -100,6 +100,7 @@ type
     size*: int
     body*: string             ## digest of its asm-NIF, to tell which procs changed
     sig*: Cursor              ## its type, see `addType`
+    sources*: string          ## which arguments its result borrows from, see `LiveState.sources`
     uses*: LiveUses
     frame*: seq[FrameRow]     ## see `image/framewalk`
     loops*: seq[LiveLoop]
@@ -157,6 +158,9 @@ type
                               ## and asm-NIF does not know: see `compareMarks`
     viewTypes*: OrderedTable[string, bool]
                               ## not in the record: `openArray` and what has one in it
+    sources*: OrderedTable[string, string]
+                              ## not in the record: a proc -> what sem knows about where its
+                              ## result and those of the procs it takes point into
     fields*: OrderedTable[string, LiveFields]
                               ## not in the record: a type -> what is in it; "" has the
                               ## variables
@@ -725,7 +729,8 @@ proc compareMarks*(old, new: OrderedTable[string, seq[string]]; a, b: string;
   ## entry of `ranges` is the way to a part of the type and what is there: the bounds of a
   ## range, `enum` and the ordinals it has, `any` for a plain integer, whether a pointer may
   ## be `nil` or is `notnil`, `distinct` and the name of such a type, `from` and the first
-  ## index of an array, or `=` and the name of a type, which has entries of its own. The
+  ## index of an array, `borrows` and the arguments that the result of a proc points into,
+  ## or `=` and the name of a type, which has entries of its own. The
   ## elements of a set are at `{`.
   ## Parts only one of them has are not looked at.
   let pair = a & " " & b & " " & $called
@@ -912,7 +917,7 @@ proc writeNif*(b: var TokenBuf; path: string) {.canRaise.} =
   # closed. The runner would trust the file, and end together with the program.
   if getFileSize(path) != int64(text.len): quit "nifasm: cannot write all of " & path
 
-const LiveVersion = 9
+const LiveVersion = 10
 
 proc addTree(b: var TokenBuf; typ: Cursor) =
   if cursorIsNil(typ): b.addDotToken
@@ -944,6 +949,7 @@ proc save*(s: LiveState; path: string) {.canRaise.} =
         b.addIntLit v.size
         b.addText v.body
         b.addTree v.sig
+        b.addText v.sources
         b.addUses v.uses
         b.addFrame v.frame
         for l in v.loops:
@@ -1025,6 +1031,7 @@ proc load*(path: string): LiveState =
       p.body = takeText(c)
       p.sig = c
       skip c
+      p.sources = takeText(c)
       p.uses = takeUses(c)
       p.frame = takeFrame(c)
       while c.hasMore:

@@ -212,7 +212,9 @@ the new code gets it.
   that can be long after it has finished, as memory that is out of use is searched,
   too. Give the changed type a new name instead: then the old calls keep the old type.
 - There are 4 KB for new thread-local variables. They start zeroed.
-- A proc that changed its signature is only called by new code.
+- A proc that changed its signature is only called by new code. So is one whose result borrows from
+  other arguments than before (`.establishesBorrow`): the old callers have only been checked for the ones it had.
+  When a proc *type* changes like this the reload is refused, as values of it are in memory.
 - Procs with the same name in a module, and those without a name, are only numbered. The
   new version of one is found by what is in it, or by its signature. If several with the
   same signature change at once, they are paired in the order of the source, so do not
