@@ -1,1 +1,2 @@
-tests/nimony/borrows/tresult_source_indirect_errors.nim(4, 44) Error: a routine with explicit result sources requires a direct call
+tests/nimony/borrows/tresult_source_indirect_errors.nim(6, 44) Error: a routine with explicit result sources requires a direct call
+tests/nimony/borrows/tresult_source_indirect_errors.nim(10, 9) Error: a routine with explicit result sources requires a direct call
