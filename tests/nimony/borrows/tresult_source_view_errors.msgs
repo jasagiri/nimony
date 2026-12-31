@@ -1,0 +1,2 @@
+tests/nimony/borrows/tresult_source_view_errors.nim(2, 12) Error: borrow of 'a' escapes the proc; a returned view can only borrow from the declared sources [pass --verbose for the Final IR]
+tests/nimony/borrows/tresult_source_view_errors.nim(6, 10) Error: borrow of 'b' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]

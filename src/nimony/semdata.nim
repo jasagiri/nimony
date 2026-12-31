@@ -110,6 +110,7 @@ type
     ## Fields are exported so the pragma module (sempragmas) and the sem core
     ## can share it across the module boundary.
     sym*: SymId
+    paramsAt*: int  ## position of the formal parameter list in a routine declaration
     magic*, externName*: string
     bits*: int
     size*: int  ## value of `{.size: X.}` pragma in bytes; 0 if not set

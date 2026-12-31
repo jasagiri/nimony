@@ -472,6 +472,12 @@ proc checkLocalTypeAllowed(c: var SemContext; dest: var TokenBuf; typ: var TypeC
     of FldY, GfldY: PosField
     else: PosLocal
   if pos == PosParam and c.routine.isMagic: return
+  if pos == PosField and BorrowedFieldsFeature in c.features and typ.typeKind == LentT:
+    # The modifier is legal only at the field boundary. Check its target
+    # exactly as we would a lent result, disallowing nested modifiers.
+    if reportTypeNotAllowed(c, dest, typ, PosReturn, c.routine.kind, typeStart, info):
+      typ = typeToCursor(c, dest, typeStart)
+    return
   if reportTypeNotAllowed(c, dest, typ, pos, c.routine.kind, typeStart, info):
     typ = typeToCursor(c, dest, typeStart)
 
@@ -1545,6 +1551,36 @@ proc takeRawMacroBody(dest: var TokenBuf; n: var Cursor) =
       while n.hasMore:
         takeRawMacroBody dest, n
 
+proc resultSourcesError(c: var SemContext; dest: var TokenBuf; paramsAt: int;
+                        kind: SymKind; hasBody: bool; crucial: CrucialPragma): string =
+  let params = readonlyCursorAt(dest, paramsAt)
+  let sources = resultSources(params)
+  if cursorIsNil(sources): return ""
+  if kind notin {ProcY, FuncY} or not hasBody or
+      crucial.flags * {ImportcP, ImportcppP, ImportjsP, ClosureP, MagicP} != {}:
+    return "result sources require a proc or func with a checked body"
+  if c.routine.inGeneric > 0: return "" # check concrete types on instantiation
+  var ret = params
+  skip ret
+  let location = ret.typeKind in {MutT, LentT}
+  if not location and (not isArrayView(ret) or isArrayView(ret, mutableOnly = true)):
+    return "result sources require a var, lent or read-only openArray result"
+  if location and not isLastSon(sources):
+    return "a var or lent result requires exactly one borrow source"
+  var p = sub(params)
+  var i = 0
+  while p.hasMore:
+    let param = takeLocal(p, SkipFinalParRi)
+    if isResultSource(sources, i):
+      let typ = param.typ
+      if location:
+        if typ.typeKind != MutT and not (ret.typeKind == LentT and typ.typeKind == LentT):
+          return "a location result requires a var source or a lent source for lent"
+      elif not isArrayView(typ) or isArrayView(typ, mutableOnly = true):
+        return "a read-only openArray result requires openArray sources"
+    inc i
+  result = ""
+
 proc checkVarResultSignature(c: var SemContext; dest: var TokenBuf; beforeParams: int) =
   ## A `var T` result cannot borrow from a plain first parameter (see
   ## `typeallowed.checkVarResultSource`). Reported as the body's first
@@ -1553,6 +1589,8 @@ proc checkVarResultSignature(c: var SemContext; dest: var TokenBuf; beforeParams
   if c.routine.inGeneric == 0 and not c.routine.isMagic and
       c.routine.kind in {ProcY, FuncY, ConverterY, MethodY, IteratorY}:
     let params = readonlyCursorAt(dest, beforeParams)
+    # Named contracts have already been checked by resultSourcesError.
+    if not cursorIsNil(resultSources(params)): return
     var ret = params
     skip ret
     # A backwards array index borrows exactly one element. Keep the
@@ -1836,7 +1874,7 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
                                returnTypeStart, returnTypeInfo):
         returnType = typeToCursor(c, dest, returnTypeStart)
       c.routine.returnType = returnType
-      var crucial = CrucialPragma(sym: symId)
+      var crucial = CrucialPragma(sym: symId, paramsAt: beforeParams)
       let beforePragmas = dest.len
       semPragmas c, dest, it.n, crucial, kind
       if isAnon and kind == IteratorY and AutoClosuresFeature in c.features and
@@ -1884,6 +1922,10 @@ proc semProcImpl(c: var SemContext; dest: var TokenBuf; it: var Item; kind: SymK
           interruptSignatureError(dest, beforeParams)
         elif kind notin {TemplateY, MacroY} and bareVarargsInside(dest, beforeParams):
           BareVarargsErr
+        elif EstablishesBorrowP in crucial.flags:
+          var body = it.n
+          skip body # effects
+          resultSourcesError(c, dest, beforeParams, kind, not body.isDotToken, crucial)
         else:
           ""
       if it.n.isDotToken:
@@ -2309,7 +2351,9 @@ proc componentsHoldByValue(n: Cursor; target: SymId; visited: var HashSet[SymId]
   while not result and n.hasMore:
     let k = n.substructureKind
     if k in {FldU, GfldU}:
-      result = holdsByValue(asLocal(n).typ, target, visited)
+      let typ = asLocal(n).typ
+      result = (target == SymId(0) and typ.typeKind == LentT) or
+        holdsByValue(typ, target, visited)
     elif k in {CaseU, WhenU, StmtsU, ElseU, OfU, ElifU}:
       var branch = sub(n)
       if k in {OfU, ElifU}:

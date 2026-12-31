@@ -545,7 +545,7 @@ proc sharesViews*(typ: Cursor): bool =
   ## Two copies of such a value lead to the same object, so a view stored
   ## through one of them is seen through the other.
   var visited = initHashSet[SymId]()
-  result = reachesView(skipModifier(typ), visited, viaRef = true)
+  result = reachesView(skipModifierAndOwned(typ), visited, viaRef = true)
 
 proc ownsViews*(n: Cursor): bool =
   ## A value that owns what it consists of, such as a seq of views or an
@@ -629,6 +629,43 @@ proc canBackSeqViews*(param, ret: Cursor): bool =
   if not cursorIsNil(elem) and copiesArrayDescriptor(t, elem): return false
   result = (t.isSymbol or t.typeKind in {ArrayT, TupleT, ObjectT, DistinctT, InvokeT}) and
     not varIsTheView(t)
+
+proc resultSources*(params: Cursor): Cursor =
+  ## Sem records zero-based formal positions. A bare `.establishesBorrow.`
+  ## and an unannotated signature keep the ordinary first-parameter rule.
+  if not params.isParamsTag: return default(Cursor)
+  var pragmas = params
+  skip pragmas
+  skip pragmas
+  # `extractPragma` returns an unbounded cursor. Limit this cursor to
+  # the source list, excluding any subsequent pragmas on the routine.
+  if pragmas.substructureKind == PragmasU:
+    var p = sub(pragmas)
+    while p.hasMore:
+      if p.pragmaKind == EstablishesBorrowP:
+        let sources = sub(p)
+        if sources.hasMore and sources.kind == IntLit: return sources
+        break
+      skip p
+  result = default(Cursor)
+
+proc isResultSource*(sources: Cursor; position: int): bool =
+  if cursorIsNil(sources): return position == 0
+  var n = sources
+  while n.hasMore:
+    if n.kind == IntLit and n.intVal == position: return true
+    skip n
+  result = false
+
+proc primarySource*(params: Cursor; first: Cursor): Cursor =
+  ## A scalar location always has one source. For a read-only view with
+  ## several possible sources, use borrowsCarriedBy to collect them all.
+  result = first
+  let sources = resultSources(params)
+  if not cursorIsNil(sources):
+    for i in 0 ..< int(sources.intVal):
+      if not result.hasMore: break
+      skip result
 
 proc firstParamPassedByRef*(params: Cursor): bool =
   ## A routine whose result is a `var T`, a `lent T` or a view (`openArray`, a

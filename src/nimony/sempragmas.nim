@@ -147,6 +147,24 @@ const
   UsedCheckedKinds = {LetY, VarY, ConstY, CursorY}
     ## the declarations that carry a `(used)` pragma past sem
 
+proc resolveResultSource(dest: var TokenBuf; paramsAt: int; source: Cursor;
+                         normalized: bool): int =
+  ## An instantiation or a second semantic pass already has a position.
+  ## Names need resolving exactly once, before parameter symbols are remapped.
+  if paramsAt <= 0: return -1
+  var p = readonlyCursorAt(dest, paramsAt)
+  if not p.isParamsTag: return -1
+  p = sub(p)
+  var position = 0
+  while p.hasMore:
+    let param = takeLocal(p, SkipFinalParRi)
+    if (normalized and source.kind == IntLit and source.intVal == position) or
+        (source.isIdent and param.name.kind == SymbolDef and
+         pool.symBasename(param.name.symId) == pool.strings[source.strId]):
+      return position
+    inc position
+  result = -1
+
 proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: var CrucialPragma;
                 kind: SymKind; checked: var CheckedPragmas) =
   let pragmaStart = n
@@ -448,17 +466,35 @@ proc semPragma*(c: var SemContext; dest: var TokenBuf; n: var Cursor; crucial: v
     dest.addParRi()
     toPragmaArgs()
   of EstablishesBorrowP:
-    # Declares that the result borrows from the first parameter. The borrow
-    # checker needs this at the *call site*: a view constructor builds its
-    # result from a raw pointer, so nothing in the callee's body tells the
-    # caller that the returned value still aliases the argument.
+    # The argument-free form is the existing first-argument contract.
+    # A named result source survives generic and module boundaries as a
+    # formal position, independent of any spelling at the call site.
+    let normalized = n.isTagLit
+    let info = n.info
+    toPragmaArgs()
     if not kind.isRoutine:
-      buildErr c, dest, n.info, $pk & " pragma is only allowed on routines"
+      buildErr c, dest, info, $pk & " pragma is only allowed on routines"
     else:
       crucial.flags.incl pk
-      dest.addParLe(pk, n.info)
+      dest.addParLe(pk, info)
+      var positions: seq[int] = @[]
+      var problem = ""
+      if hasParRi:
+        let grouped = n.exprKind == TupX
+        var names = if grouped: sub(n) else: n
+        if grouped and not names.hasMore: problem = "empty result borrow source list"
+        while names.hasMore:
+          let pos = resolveResultSource(dest, crucial.paramsAt, names, normalized)
+          if pos < 0: problem = "unknown parameter in result borrow source"
+          elif pos in positions: problem = "duplicate result borrow source"
+          else: positions.add pos
+          skip names
+        if grouped: skip n
+        else: n = names
+      if problem.len == 0:
+        for pos in positions: dest.addIntLit int64(pos)
       dest.addParRi()
-    toPragmaArgs()
+      if problem.len > 0: buildErr c, dest, info, problem
   of EnableTraceP, LinearObligationP:
     if pk == EnableTraceP:
       buildErr c, dest, n.info, "`enableTrace` is a statement in the body of `nimTraceRef`"

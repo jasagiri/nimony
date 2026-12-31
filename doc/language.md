@@ -2718,19 +2718,42 @@ This holds for an instance of a generic type, too: `Box[openArray[int]]`
 borrows like a view.
 
 
-### Future directions
+### Explicit result sources
 
-Later versions of Nim can be more precise about the borrowing rule with
-a syntax like:
+A named `proc` or `func` can declare which parameter backs a returned
+location. Place `from` immediately after the return type, before any pragmas.
 
-  ```nim
-  proc foo(other: Y; container: var X): var T from container
-  ```
+```nim
+proc second[T](a, b: var T): var T from b =
+  result = b
 
-Here `var T from container` explicitly exposes that the
-location is derived from the second parameter (called
-'container' in this case).
+var x = 1
+var y = 2
+second(x, y) = 7   # writes y
+```
 
+A `var` result requires one `var` source. A `lent` result can also use
+a `lent` source. The compiler checks each return and each assignment to
+`result`. A routine without a source clause keeps the first-parameter rule.
+
+A read-only `openArray` result accepts one or several read-only
+`openArray` sources. The result can come from any one of them, and the
+caller keeps **all** the named sources borrowed while it holds the result.
+
+```nim
+proc select[T](unused, left, right: openArray[T]; first: bool): openArray[T] from (left, right) =
+  if first: return left
+  result = right
+```
+
+Formal positions are part of the checked routine declaration, including
+generic instances and declarations imported from another module. There is
+no runtime selector or argument reordering. Use a direct call. Converting
+a routine with named sources to a plain proc value would lose its contract.
+Forward declarations, closures and foreign routines cannot declare sources.
+The syntax requires nifler2. The corresponding compiler pragmas
+`{.establishesBorrow: b.}` and `{.establishesBorrow: (left, right).}`
+also work with the older parser.
 
 ## Borrow checking
 
