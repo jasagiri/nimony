@@ -515,6 +515,7 @@ proc handleCmdLine =
       buildNifasm()
       buildNifexec()
     exec quoteShell(binDir() / "livetester".addFileExt(ExeExt)), true
+    exec quoteShell(binDir() / "livecases".addFileExt(ExeExt)), true
 
   of "nativevalgrind":
     # The same corpus as `native`, built with `-d:valgrind` and run under
