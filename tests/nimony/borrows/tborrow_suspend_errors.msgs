@@ -1,0 +1,1 @@
+tests/nimony/borrows/tborrow_suspend_errors.nim(7, 3) Error: 'items' is borrowed and cannot be mutated [pass --verbose for the Final IR]
