@@ -9471,6 +9471,54 @@ proc traversePragmaBlock(c: var FirContext; n: var Cursor; call: var CallContext
       traverseStmt c, n, call
   c.assumeSync = oldAssumeSync
 
+proc usesTemp(n: Cursor; names: var seq[SymId]): bool =
+  ## Does `n` read one of `names`? A hoisted operand made from one is read
+  ## later, so it joins them.
+  if n.isSymbol: return n.symId in names
+  result = false
+  if n.isTagLit and n.finalIrKind != KillV:
+    var child = sub(n)
+    while child.hasMore:
+      if usesTemp(child, names): result = true
+      skip child
+    if result and isLocal(n.symKind):
+      let local = asLocal(n)
+      if hasPragma(local.pragmas, InlineP): names.add local.name.symId
+
+proc lastTempUse(n: Cursor; temp: SymId): int =
+  ## The statement of this list after which `temp` is not read again, or -1.
+  result = -1
+  var names = @[temp]
+  var stmt = n
+  skip stmt # its declaration
+  var last = -1
+  var inUse = false
+  while stmt.hasMore:
+    if stmt.finalIrKind == KillV:
+      # Without it, code outside of the list can still read the variable.
+      if mentions(stmt, temp): return last
+    # An `unknown` is judged as a part of the call before it.
+    inUse = usesTemp(stmt, names) or (inUse and stmt.finalIrKind == UnknownV)
+    if inUse: last = toUniqueId(stmt)
+    skip stmt
+
+proc selectedViewTemp(n: Cursor): SymId =
+  ## The hidden variable that takes the value of an `if`, `case`, `try` or
+  ## `block` expression, if that value can borrow.
+  result = NoSymId
+  if n.symKind == VarY:
+    let local = asLocal(n)
+    if local.val.isDotToken and pool.symString(local.name.symId).startsWith("`") and
+        borrowsByValue(local.typ):
+      result = local.name.symId
+
+proc endTemp(c: var FirContext; temp: SymId) =
+  ## Nobody can name such a variable, so what it borrowed is free again once
+  ## the statement with the expression is done.
+  for b in c.p.flow.borrows:
+    if not b.refOrigin and locRootSym(c, b.loc) == temp: return
+  endBorrow c, temp
+
 proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   ## `call` holds what the calls of the preceding statement established; an
   ## `(unknown …)` reads it and leaves it for the next one, every other
@@ -9592,8 +9640,14 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     case n.stmtKind
     of StmtsS, ScopeS, BlockS:
       n.into:
+        var temps: seq[tuple[name: SymId, last: int]] = @[]
         while n.hasMore:
+          let stmt = toUniqueId(n)
+          let temp = selectedViewTemp(n)
+          if temp != NoSymId: temps.add (temp, lastTempUse(n, temp))
           traverseStmt c, n, call
+          for t in temps:
+            if t.last == stmt: endTemp c, t.name
     of AsgnS:
       traverseAsgn c, n, call
     of ForS:
