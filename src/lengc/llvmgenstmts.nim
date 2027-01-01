@@ -10,7 +10,7 @@
 # included from llvmcodegen.nim
 # Generates LLVM IR for statements.
 
-const RangeExpandThreshold = 32 # values <= this with literal lo/hi expand per-value; otherwise range-check
+const RangeExpandThreshold = 32'u64 # Maximum number of literal cases to expand per range.
 
 type
   CaseBranch = object
@@ -36,7 +36,8 @@ proc getVirtualGuardLLVM(c: var LLVMCode; n: Cursor): (SymId, bool) =
 proc genOnErrorLLVM(c: var LLVMCode; n: var Cursor) =
   let onErrInfo = n.info
   let errPtr = llGlobalRef("LENGC_ERR_", c.prim.ptrT)
-  let errVal = c.emitLoad(errPtr, c.prim.i8)
+  let i8 = c.prim.i8
+  let errVal = c.emitLoad(errPtr, i8)
   let cond = c.nextTemp()
   let condRes = llReg(cond, c.prim.i1)
   c.setLoc(onErrInfo)
@@ -107,13 +108,26 @@ proc genIteLLVM(c: var LLVMCode; n: var Cursor) =
         c.emit LLInstr(kind: llBr, brTarget: labelName)
         discard c.startBlock(labelName)
       skip n
+    elif isPlatformTest(n):
+      # `(ite (defined "linux" "bsd") T E)`: only the arm the platform facts
+      # pick is generated. The other may name what does not exist here.
+      let holds = platformTestHolds(n, c.m.facts)
+      skip n
+      if holds:
+        genStmtLLVM c, n
+      else:
+        skip n
+        if n.kind != DotToken: genStmtLLVM c, n
     else:
       var cond = LLValue(); genCondLLVM(c, n, cond)
       let thenLabel = c.nextLabel()
       let elseLabel = c.nextLabel()
       let endLabel = c.nextLabel()
+      var elsePart = n
+      skip elsePart
+      let hasElse = elsePart.kind != DotToken
 
-      if n.kind != DotToken:
+      if hasElse:
         c.setLoc(iteInfo)
         c.emit LLInstr(kind: llCondBr, condBrCond: cond,
                        condBrTrue: thenLabel, condBrFalse: elseLabel)
@@ -129,7 +143,7 @@ proc genIteLLVM(c: var LLVMCode; n: var Cursor) =
         c.setLoc(iteInfo)
         c.emit LLInstr(kind: llBr, brTarget: endLabel)
 
-      if n.kind != DotToken:
+      if hasElse:
         discard c.startBlock(elseLabel)
         genStmtLLVM c, n
         if not c.currentProc.needsTerminator:
@@ -170,7 +184,8 @@ proc genWhileLLVM(c: var LLVMCode; n: var Cursor) =
     while n.hasMore: skip n
 
 proc genLoopLLVM(c: var LLVMCode; n: var Cursor) =
-  ## `(loop body)`: infinite, left only by a `break`/`jmp` inside the body.
+  ## `(loop (stmts … (continue .X)))`: the trailing `continue` is the back-edge
+  ## (see `ContinueS`); a body without one falls back to the header.
   let loopInfo = n.info
   n.into:
     let headerLabel = c.nextLabel()
@@ -181,7 +196,9 @@ proc genLoopLLVM(c: var LLVMCode; n: var Cursor) =
     discard c.startBlock(headerLabel)
 
     c.currentProc.breakStack.add endLabel
+    c.currentProc.loopHeads.add headerLabel
     genStmtLLVM c, n
+    discard c.currentProc.loopHeads.pop()
     discard c.currentProc.breakStack.pop()
 
     if not c.currentProc.needsTerminator:
@@ -239,15 +256,15 @@ proc genSwitchLLVM(c: var LLVMCode; n: var Cursor) =
                     var lo = LLValue(); genExprLLVM(c, n, lo)
                     var hi = LLValue(); genExprLLVM(c, n, hi)
                     if lo.kind == llvInt and hi.kind == llvInt:
-                      let loN = parseIntOrQuit(lo.intText)
-                      let hiN = parseIntOrQuit(hi.intText)
-                      let span = hiN - loN + 1
-                      if span >= 0 and span <= RangeExpandThreshold:
-                        # small dense literal range: expand per value to keep switch jump-table
-                        var v = loN
-                        while v <= hiN:
-                          branch.values.add llIntTextC($v, switchVal.typ)
-                          inc v
+                      # Unsigned distance works even across zero. Don't increment
+                      # the final label: high(uint64) may be a valid end point.
+                      let loN = intLiteralBits(lo.intText)
+                      let distance = intLiteralBits(hi.intText) - loN
+                      if distance < RangeExpandThreshold:
+                        for i in 0 .. int(distance):
+                          let v = loN + uint64(i)
+                          let text = if switchTK in {UT, CT, BoolT}: $v else: $cast[int64](v)
+                          branch.values.add llIntTextC(text, switchVal.typ)
                       else:
                         # large range: short-circuit via range-check
                         emitRangeCheck(c, rangeInfo, switchVal,
@@ -347,6 +364,8 @@ proc genScopeLLVM(c: var LLVMCode; n: var Cursor) =
     c.m.openScope()
     while n.hasMore:
       genStmtLLVM c, n
+      if c.currentProc.needsTerminator:
+        while n.hasMore and n.stmtKind != LabS: skip n
     c.m.closeScope()
 
 proc genMflagDeclLLVM(c: var LLVMCode; n: var Cursor) =
@@ -355,7 +374,8 @@ proc genMflagDeclLLVM(c: var LLVMCode; n: var Cursor) =
       let s = n.symId
       c.m.registerLocal(s, createIntegralType(c.m, "(bool)"))
       let name = mangleToC(c.m.pool.symString(s))
-      c.emitAlloca(name, c.prim.i8)
+      let i8 = c.prim.i8
+      c.emitAlloca(name, i8)
       c.emitStore(llIntTextC("0", c.prim.i8), llReg(name, c.prim.ptrT))
       inc n
     else:
@@ -406,8 +426,7 @@ proc genKeepOverflowLLVM(c: var LLVMCode; n: var Cursor) =
     of SubC: intrinsic.add "ssub"
     of MulC: intrinsic.add "smul"
     else:
-      while n.hasMore: skip n
-      return
+      error c.m, "BUG: `keepovf` without an arithmetic operation: ", n
 
     n.into:
       let isUnsigned = n.typeKind == UT
@@ -450,19 +469,11 @@ proc genKeepOverflowLLVM(c: var LLVMCode; n: var Cursor) =
   let ovfRes = llReg(ovfFlag, c.prim.i1)
   c.emit LLInstr(kind: llExtractValue, result: ovfRes, evAggregate: rsRes,
                  evAggType: aggTyp, evIndex: 1)
-  let currentOvf = c.emitLoad(llGlobalRef("LENGC_OVF_", c.prim.ptrT), c.prim.i8)
-  let currentOvfBool = c.nextTemp()
-  let cobRes = llReg(currentOvfBool, c.prim.i1)
-  c.setLoc(ovfInfo)
-  c.emit LLInstr(kind: llIcmp, result: cobRes, icmpPred: "ne",
-                 icmpLhs: currentOvf, icmpRhs: llIntTextC("0", c.prim.i8))
-  let combinedOvf = c.nextTemp()
-  let coRes = llReg(combinedOvf, c.prim.i1)
-  c.emit LLInstr(kind: llBinOp, result: coRes, binOp: "or", binLhs: cobRes,
-      binRhs: ovfRes)
+  # Not sticky: the flag is this operation's verdict alone.
   let newOvfByte = c.nextTemp()
   let nobRes = llReg(newOvfByte, c.prim.i8)
-  c.emit LLInstr(kind: llZext, result: nobRes, castOp: "zext", castSrc: coRes,
+  c.setLoc(ovfInfo)
+  c.emit LLInstr(kind: llZext, result: nobRes, castOp: "zext", castSrc: ovfRes,
                  castDstType: c.prim.i8)
   c.emitStore(nobRes, llGlobalRef("LENGC_OVF_", c.prim.ptrT))
 
@@ -502,7 +513,8 @@ proc genStmtBodyLLVM(c: var LLVMCode; n: var Cursor) =
   of ScopeS:
     genScopeLLVM c, n
   of InstrS:
-    error c.m, "the LLVM backend has no lowering for (instr ...) yet: ", n
+    var instrResult = LLValue()
+    genInstrLLVM(c, n, instrResult)
   of CallS:
     var saved = n
     inc saved
@@ -535,19 +547,39 @@ proc genStmtBodyLLVM(c: var LLVMCode; n: var Cursor) =
   of AsgnS:
     let asgnInfo = n.info
     n.into:
+      let slotType = getType(c.m, n)
       var lval = LLValue(); genLvalueLLVM(c, n, lval)
+      let srcType = getType(c.m, n)
       var rval = LLValue(); genExprLLVM(c, n, rval)
+      coerceInPlace(c, rval, srcType, slotType)
       c.setLoc(asgnInfo)
       c.emitStore(rval, lval)
       while n.hasMore: skip n
   of IfS:
     genIfLLVM c, n
-  of IteS, ItecS:
+  of IteS:
     genIteLLVM c, n
   of WhileS:
     genWhileLLVM c, n
   of LoopS:
     genLoopLLVM c, n
+  of ContinueS:
+    # A `(loop)`'s trailing back-edge: `(continue .)` repeats, `(continue X)`
+    # repeats while `X` and otherwise leaves to the loop's end label.
+    let contInfo = n.info
+    n.into:
+      let head = c.currentProc.loopHeads[^1]
+      if n.kind == DotToken:
+        inc n
+        c.setLoc(contInfo)
+        c.emit LLInstr(kind: llBr, brTarget: head)
+      else:
+        var cond = LLValue(); genCondLLVM(c, n, cond)
+        c.setLoc(contInfo)
+        c.emit LLInstr(kind: llCondBr, condBrCond: cond,
+                       condBrTrue: head, condBrFalse: c.currentProc.breakStack[^1])
+      c.currentProc.needsTerminator = true
+      while n.hasMore: skip n
   of BreakS:
     let breakInfo = n.info
     n.into:
@@ -575,7 +607,8 @@ proc genStmtBodyLLVM(c: var LLVMCode; n: var Cursor) =
         let valueType = getType(c.m, valueExpr)
         var val = LLValue(); genExprLLVM(c, n, val)
         var coerced = LLValue()
-        coerceValueLLVM(c, val, valueType, c.currentProc.retTypeCursor, false, coerced)
+        let retType = c.currentProc.retTypeCursor
+        coerceValueLLVM(c, val, valueType, retType, coerced)
         c.setLoc(retInfo)
         c.emit LLInstr(kind: llRet, retVal: coerced)
       else:

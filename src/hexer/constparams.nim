@@ -13,7 +13,7 @@ Implements "pass by const" by introducing more hidden pointers.
 We do this right before inlining and before codegen as it interacts with the
 codegen's `maybeByConstRef` logic — and, unlike the raise lowering that used to
 share this file, it cannot move ahead of `cps`: the state procs and init
-wrappers `cps` GENERATES have const-ref params of their own and need the same
+wrappers `cps` generates have const-ref params of their own and need the same
 derefs as everyone else's. See `eraiser.nim`, which absorbed the half that left.
 
 ]##
@@ -53,12 +53,23 @@ type
     argConstRef     ## has to arrive as an address
     argCompileTime  ## `typedesc`/`static`: a value with no runtime existence
 
-proc nextArgRole*(fnType: var Cursor; ptrSize: int; cache: var SizeofCache): ArgRole =
+  ArgWalker* = object
+    ## Walks the formal parameters of a call's callee in step with its actuals.
+    formals: Cursor   ## the formals not consumed yet
+    byRefFirst: bool  ## the next formal is the first one and the routine
+                      ## returns a location in it (`firstParamPassedByRef`)
+
+proc initArgWalker*(params: Cursor): ArgWalker =
+  ## `params` is the `(params …)` of the callee's type. It is only peeked
+  ## into, never left.
+  ArgWalker(formals: sub(params), byRefFirst: firstParamPassedByRef(params))
+
+proc nextArgRole*(w: var ArgWalker; ptrSize: int; cache: var SizeofCache): ArgRole =
   ## Classify the next actual against the formal parameter list, advancing
-  ## `fnType` past the formal it consumed.
+  ## past the formal it consumed.
   ##
   ## Answers "how does this actual reach the callee?" — and `argConstRef` is
-  ## the interesting one: the callee gets an ADDRESS, so the actual needs
+  ## the interesting one: the callee gets an address, so the actual needs
   ## storage to have an address of.
   ##
   ## Two walkers need this and must agree exactly, because both walk formals
@@ -68,33 +79,44 @@ proc nextArgRole*(fnType: var Cursor; ptrSize: int; cache: var SizeofCache): Arg
   ## lacks does not fail — it silently pairs an argument with the wrong
   ## parameter from that point on. So the rules live here once: a `varargs`
   ## formal serves every remaining actual and must not be advanced past; a
-  ## closure's environment actual has no formal at all; and the const-ref
-  ## question is asked before the compile-time one. What the two walkers *do*
+  ## closure's environment actual has no formal at all; the first parameter of
+  ## a routine returning a location in it (`var T`, `lent T`, a view) arrives
+  ## by reference; and the const-ref question is asked before the
+  ## compile-time one. What the two walkers *do*
   ## with a role is where they are allowed to differ.
-  if not fnType.hasMore: return argPlain
-  assert fnType.isTagLit
-  let previousFormalParam = fnType
-  let param = takeLocal(fnType, SkipFinalParRi)
-  let pk = param.typ.typeKind
-  if pk in {MutT, OutT, LentT}:
-    result = argPlain
-  elif pk == VarargsT:
-    fnType = previousFormalParam
-    result = argPlain
-  elif passByConstRef(param.typ, param.pragmas, ptrSize, cache):
-    result = argConstRef
-  elif pk in {TypedescT, StaticT}:
-    result = argCompileTime
+  if w.formals.hasMore:
+    assert w.formals.isTagLit
+    let previousFormalParam = w.formals
+    let param = takeLocal(w.formals, SkipFinalParRi)
+    let pk = param.typ.typeKind
+    let forced = w.byRefFirst
+    w.byRefFirst = false
+    if forced:
+      result = argConstRef
+    elif pk in {MutT, OutT, LentT}:
+      result = argPlain
+    elif pk == VarargsT:
+      w.formals = previousFormalParam
+      result = argPlain
+    elif passByConstRef(param.typ, param.pragmas, ptrSize, cache):
+      result = argConstRef
+    elif pk in {TypedescT, StaticT}:
+      result = argCompileTime
+    else:
+      result = argPlain
   else:
     result = argPlain
 
 proc rememberConstRefParams(c: var Context; params: Cursor) =
   if not params.isTagLit: return
+  var byRefFirst = firstParamPassedByRef(params)
   var n = params
   n = sub(n) # skips (params; bounds the walk under vpr
   while n.hasMore:
     let r = takeLocal(n, SkipFinalParRi)
-    if r.name.kind == SymbolDef and passByConstRef(c, r.typ, r.pragmas):
+    let forced = byRefFirst
+    byRefFirst = false
+    if r.name.kind == SymbolDef and (forced or passByConstRef(c, r.typ, r.pragmas)):
       c.constRefParams.incl r.name.symId
 
 proc trProcDecl(c: var Context; dest: var TokenBuf; n: var Cursor) =
@@ -109,6 +131,8 @@ proc trProcDecl(c: var Context; dest: var TokenBuf; n: var Cursor) =
       let symId = r.name.symId
       if isLocalDecl(symId):
         c2.typeCache.registerLocal(symId, r.kind, decl)
+    if isConcrete and n.kind != DotToken:
+      # No body (`.`): an importc or forward declaration stays bodyless.
       c2.typeCache.openScope()
       rememberConstRefParams c2, r.params
       let info = n.info
@@ -126,8 +150,8 @@ proc trProcDecl(c: var Context; dest: var TokenBuf; n: var Cursor) =
   c.sizeofCache = move(c2.sizeofCache)
   c.needsXelim = c2.needsXelim
 
-proc yieldsAddress(n: Cursor): bool =
-  ## Does this expression already EVALUATE to an address? Not the same question
+func yieldsAddress(n: Cursor): bool =
+  ## Does this expression already evaluate to an address? Not the same question
   ## as "is its head an `addr`": `coro_transform`'s lifetime extension hands us
   ## `(expr (stmts (var tmp ...)) (haddr tmp))`, whose value is an address even
   ## though the tree it sits in is an `expr`.
@@ -141,7 +165,7 @@ proc trConstRef(c: var Context; dest: var TokenBuf; n: var Cursor) =
   let info = n.info
   if yieldsAddress(n):
     # Already carries an address: this call is inside a coroutine, and
-    # `coro_transform` gave the argument storage in the FRAME rather than let
+    # `coro_transform` gave the argument storage in the frame rather than let
     # us put it on a state proc's stack, which dies at the next suspension.
     tr c, dest, n
   elif constructsValue(n):
@@ -172,9 +196,9 @@ proc trCall(c: var Context; dest: var TokenBuf; n: var Cursor) =
   n.into: # skip `(call)`
     tr c, dest, n # handle `fn`
 
-    fnType = sub(fnType) # peek only, never left
+    var w = initArgWalker(fnType)
     while n.hasMore:
-      case nextArgRole(fnType, c.ptrSize, c.sizeofCache)
+      case nextArgRole(w, c.ptrSize, c.sizeofCache)
       of argPlain: tr c, dest, n
       of argConstRef: trConstRef c, dest, n
       of argCompileTime: skip n  # a compile-time value produces no code
@@ -197,21 +221,16 @@ proc trScope(c: var Context; dest: var TokenBuf; n: var Cursor) =
 
 proc trPragmaBlock(c: var Context; dest: var TokenBuf; n: var Cursor) =
   n.into: # pragmax
-    let pragmasStart = n # pragmas
-    n = sub(n)
-    if n.pragmaKind == KeepOverflowFlagP:
-      skip n # keepOverflowFlag
-      n = pragmasStart; skip n # pragmas
-      let oldKeepOverflowFlag = c.keepOverflowFlag
-      c.keepOverflowFlag = true
-      tr(c, dest, n)
-      c.keepOverflowFlag = oldKeepOverflowFlag
-    elif n.pragmaKind == CastP:
-      skip n # cast pragma
-      n = pragmasStart; skip n # pragmas
-      tr(c, dest, n)
-    else:
-      bug "unknown pragma block: " & toString(n, false)
+    let oldKeepOverflowFlag = c.keepOverflowFlag
+    n.into: # pragmas
+      while n.hasMore:
+        if n.pragmaKind == KeepOverflowFlagP:
+          c.keepOverflowFlag = true
+        elif n.pragmaKind != CastP:
+          bug "unknown pragma block: " & toString(n, false)
+        skip n
+    tr(c, dest, n)
+    c.keepOverflowFlag = oldKeepOverflowFlag
 
 proc checkedArithOp(c: var Context; dest: var TokenBuf; n: var Cursor) =
   let info = n.info
@@ -272,7 +291,11 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
     of PragmaxX:
       trPragmaBlock c, dest, n
     of AddX, SubX, MulX, DivX, ModX:
-      if c.keepOverflowFlag:
+      # `overflowFlag()` reports the last signed `+`, `-` or `*`
+      # (`doc/language.md`, "Signed overflow"): `div`, `mod`, unsigned and
+      # float arithmetic stay plain, as outside the block.
+      if c.keepOverflowFlag and ek in {AddX, SubX, MulX} and
+          toTypeImpl(n.childCursor).typeKind == IntT:
         checkedArithOp c, dest, n
       else:
         copyInto dest, n:
@@ -297,9 +320,9 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
       of CallS, CmdS, IteratorS, BlockS, EmitS, AsgnS, IfS, WhenS, BreakS,
          ContinueS, ForS, WhileS, CoroforS, CaseS, RetS, RaiseS, TryS,
          YldS, StmtsS, AlwaysS,
-         PragmasS, PragmaxS, InclS, ExclS, IncludeS, ImportS,
+         PragmasS, PragmaxS, InclS, ExclS, IncS, DecS, IncludeS, ImportS,
          ImportasS, FromimportS, ImportexceptS, ExportS, ExportexceptS,
-         CommentS, DiscardS, UnpackdeclS, AssumeS, AssertS, CallstrlitS,
+         CommentS, DiscardS, UnpackdeclS, AssumeS, AssertS, InvariantS, CallstrlitS,
          InfixS, PrefixS, HcallS, StaticstmtS, BindS, MixinS, UsingS,
          AsmS, DeferS, LabS, JmpS, NoStmt:
         # generic container: copy the head and recurse into the children

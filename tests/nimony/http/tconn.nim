@@ -3,7 +3,10 @@ when defined(windows):
   echo "server saw GET /hello keepalive=true"
   echo "second request on the same connection: /again"
   echo "read past a dead peer: EndOfStreamError"
+  echo "write to a dead peer: IOError"
+  echo "socket write to a dead peer: IOError"
   echo "idle connection timed out: TimeoutError"
+  echo "per-call deadlines do not stick: 3 bytes"
   echo "client got 200 len=12 body=hello world!"
   echo "client got 404 len=0"
   echo "chunked body: Hello, world!"
@@ -11,7 +14,7 @@ else:
   # An end-to-end run over a real socket pair, through the ring, with the
   # server and the client each a `.passive` chain resumed by pool workers.
   import std / [http/httpconn, http/httpmsg, http/httpparse, socket,
-                ioring, threadpool, atomics, assertions, syncio]
+                ioring, threadpool, atomics, assertions, syncio, os]
   import std/posix/posix
   let tags = newHttpTags()   # this test's own tag space
   let hApiKey = registerHeader(tags, "x-api-key")   # the header this test indexes on
@@ -99,7 +102,7 @@ else:
       c.readResponse(res)
       let n = res.contentLength
       var body = default(array[64, char])
-      let got = c.readBody(toOpenArray(body, 0, n - 1))
+      let got = c.readBody(toMutOpenArray(body, 0, n - 1))
       var s = ""
       for i in 0..<got: s.add body[i]
       clientLog.add "client got " & $res.statusOf & " len=" & $n &
@@ -161,7 +164,7 @@ else:
       var body = ""
       var piece = default(array[4, char])   # smaller than a chunk, on purpose
       while true:
-        let n = c.readChunked(toOpenArray(piece, 0, 3))
+        let n = c.readChunked(toMutOpenArray(piece, 0, 3))
         if n == 0: break                    # the body ended, cleanly
         for i in 0..<n: body.add piece[i]
       clientLog.add "chunked body: " & body & "\n"
@@ -199,6 +202,41 @@ else:
     submit(delay(readsDeadPeer()), 0)
     awaitFlag(serverDone)           # `a` belongs to the connection
 
+  # ---- writing to a peer that has gone (SIGPIPE ended the process) -------
+
+  var goneFd: cint
+
+  when defined(linux):
+    # The default action for SIGPIPE, which ends the process, whatever the
+    # runner inherited: a write to a gone peer must not raise it.
+    proc c_signal(sig: cint; handler: nil pointer): nil pointer {.
+      importc: "signal", header: "<signal.h>".}
+    discard c_signal(13, nil)   # SIGPIPE, SIG_DFL
+
+  proc writesDeadPeer() {.passive.} =
+    var c = initHttpConn(goneFd, afterMs(5000), tags)
+    try:
+      c.respond(200, "hello")
+      serverLog.add "write to a dead peer: no error\n"
+    except ErrorCode as e:
+      serverLog.add "write to a dead peer: " & $e & "\n"
+    let (a, b) = mkPair()
+    closeFd(b)
+    var s = initSocket(a, afterMs(5000))
+    try:
+      s.write("hello")
+      serverLog.add "socket write to a dead peer: no error\n"
+    except ErrorCode as e:
+      serverLog.add "socket write to a dead peer: " & $e & "\n"
+    atomicStore(serverDone, 1, moRelease)
+
+  block deadPeerWrite:
+    let (a, b) = mkPair()
+    closeFd(b)
+    goneFd = a
+    submit(delay(writesDeadPeer()), 0)
+    awaitFlag(serverDone)
+
   # ---- the peer goes quiet ------------------------------------------------
 
   var idleFd: cint
@@ -219,6 +257,46 @@ else:
     let (a, b) = mkPair()
     idleFd = a
     submit(delay(readsIdlePeer()), 0)
+    awaitFlag(serverDone)
+    closeFd(b)                     # `a` belongs to the connection
+
+  # ---- a per-call deadline is about that call ------------------------------
+
+  var slowFd: cint
+
+  proc readsSlowBody() {.passive.} =
+    # Each read gets 1500ms, and the bytes arrive 1000ms apart. The budget has
+    # to sit between one gap and two: a per-call deadline that stuck to the
+    # connection runs out 1500ms after the *first* call and so times the third
+    # read out (the third byte is 2000ms away), while a fresh one has 500ms of
+    # slack for a peer that writes late.
+    #
+    # The slack is the point. With 300ms over 200ms gaps both margins were
+    # 100ms, and a `sleep` in a parallel test run is not that punctual: a
+    # machine that overslept by more than 100ms made the second read time out
+    # ("TimeoutError after 1") with nothing wrong — reliably enough on macOS
+    # CI to look like a library bug.
+    var c = initHttpConn(slowFd, afterMs(5000), tags)
+    var got = 0
+    try:
+      var buf = default(array[1, char])
+      while got < 3:
+        if c.readBody(buf, afterMs(1500)) == 0: break
+        inc got
+      serverLog.add "per-call deadlines do not stick: " & $got & " bytes\n"
+    except ErrorCode as e:
+      serverLog.add "per-call deadlines do not stick: " & $e & " after " &
+                    $got & "\n"
+    atomicStore(serverDone, 1, moRelease)
+
+  block perCallDeadline:
+    let (a, b) = mkPair()
+    slowFd = a
+    submit(delay(readsSlowBody()), 0)
+    for i in 0 ..< 3:
+      if i > 0: sleep 1000
+      var x = 'x'
+      discard write(b, addr x, 1)
     awaitFlag(serverDone)
     closeFd(b)                     # `a` belongs to the connection
 

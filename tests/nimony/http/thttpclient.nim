@@ -22,7 +22,7 @@ proc awaitFlag(flag: var int) =
   assert atomicLoad(flag, moAcquire) == 1, "a passive chain never finished"
   atomicStore(flag, 0, moRelease)
 
-proc bigText(): string =
+func bigText(): string =
   result = ""
   for i in 0 ..< 400: result.add "line " & $i & " of a compressible body\n"
 
@@ -50,7 +50,7 @@ proc handle(c: sink HttpConnection) {.passive.} =
 var gServer = 0
 
 proc serverChain() {.passive.} =
-  var s = listenHttp(0'u16, tags)
+  var s = try: listenHttp(0'u16, tags) except ErrorCode: quit "listen failed"
   s.serverName = "t"
   s.compression = true
   gPort = int(boundPort(s.fd))
@@ -105,6 +105,17 @@ proc clientChain() {.passive.} =
     except ErrorCode as e:
       log.add "[7] reserved header: " & $e & "\n"
     log.add "[8] " & h.get("x-trace") & "\n"
+    for i, bad in ["/a b", "/a\r\nX-Injected: 1", "/?q=\r\n", "/\t"]:
+      try:
+        discard httpGet(url(bad))
+        log.add "[9." & $i & "] no error\n"
+      except ErrorCode as e:
+        log.add "[9." & $i & "] request-line injection: " & $e & "\n"
+    try:
+      discard httpGet(url("/"), HttpHeaders("X-A: 1\nInjected: yes\r\n"))
+      log.add "[10] no error\n"
+    except ErrorCode as e:
+      log.add "[10] raw header block: " & $e & "\n"
   except ErrorCode as e:
     log.add "CLIENT FAILED: " & $e & "\n"
   atomicStore(clientDone, 1, moRelease)

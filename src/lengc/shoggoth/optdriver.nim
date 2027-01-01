@@ -17,7 +17,7 @@
 ## per-body passes (`induction_variables`, …) are still being ported and plug
 ## into `optimizeBody`, which is currently an identity stage.
 
-import std / [os, assertions, strutils, syncio, sets, envvars]
+import std / [os, assertions, strutils, syncio, sets, envvars, tables]
 import ".." / ".." / "lib" / nifcoreparse   # parse/serialize; re-exports nifcore
 import ".." / ".." / "lib" / nifcdecl        # createLengTagPool, stmtKind, takeProcDecl
 import ".." / ".." / "lib" / lengiface       # writeLengInterface (`.oc.idx.nif`)
@@ -25,18 +25,38 @@ import induction_variables                     # runInductionVariables (live pas
 import cse                                     # runCSE + collectFunctionSummaries
 import scalarizer                              # runScalarize (object → field scalars / SROA)
 import copyprop                                # runCopyProp (copy prop + dead-store elim)
-import unswitch                                # runUnswitch (loop unswitching)
-import imi_bridge                             # runImi/parseModule (inter-module inliner)
-import vectorizer                             # runVectorizer (map loops -> (instr ...))
+import imi_bridge                             # runImiOn/parseModule (inter-module inliner)
+import vectorizer                             # runLoopOpts (vectorization + unswitching)
 export VecMode                                # the driver flag's type, for shoggoth.nim
 import vmrewriter                              # the DFA rewrite engine (arith.rewrite.nif)
 import tailcalls                              # runTailCalls (the tail-call encoding)
+import coldguards                             # runColdGuards (guard arms to the body's end)
+import memidioms                              # runMemIdioms (zero-fill loops -> zeroMemIns)
+import ".." / ".." / "lib" / intrinsics       # IntrinsicOp (Stats.memOps)
+export MemOpts                                # the driver flags' type, for shoggoth.nim
 import ".." / nifmodules                      # MainModule + load (type context for aliasing)
 import ".." / typenav                         # registerParams / scopes
 
 include ".." / ".." / "lib" / compat2          # onRaiseQuit
 
 const ArithRules = slurp("rules/arith.rewrite.nif")
+
+type
+  Target* = object
+    ## What the passes may assume about the machine the module is built for.
+    ## `shoggoth opt` fills it from its command line (`--cpu:`, `--vectorize`, ...).
+    vecMode*: VecMode         ## the loop vectorizer's rows (128- or 256-bit), or `vecOff`
+    mem*: MemOpts             ## which memory idioms the back end lowers
+    scaledIndex*: bool        ## `base + index*size` is one addressing mode, so
+                              ## `a[i]` costs no more than `p[]` (see
+                              ## `induction_variables`)
+    intBits*: int             ## the machine `int` width, what `(i -1)` means
+
+func hasScaledIndex*(cpu: string): bool =
+  ## x86 and ARM address `[base + index*size]` in one operand (Thumb-2 as
+  ## `[rn, rm, lsl #n]`); RISC-V, MIPS, AVR and the rest add first.
+  cpu in ["i386", "amd64", "arm32", "arm64"]
+
 
 let disabledPasses = block:
   ## `SHOGGOTH_DISABLE=rewrite,cse,…` turns individual optimization passes off.
@@ -50,7 +70,8 @@ let disabledPasses = block:
   ## one pass; it stays, spelled `vectorize` here as well.
   ##
   ## Names: imi, rewrite, ctorproj, scalarize, copyprop, unswitch, indvars, cse,
-  ## vectorize, sinkret, tailcall.
+  ## memidioms (both stages), memloops (only the loop idioms before the
+  ## inliner), vectorize, sinkret, tailcall, coldguards.
   var res = initHashSet[string]()
   for part in getEnv("SHOGGOTH_DISABLE").split(','):
     let name = part.strip()
@@ -66,8 +87,9 @@ type
     procs*, bodies*, intermodChanged*: int
     checksRemoved*: int
     vectorized*: int
+    memOps*: set[IntrinsicOp]                 ## the mem rows memidioms emitted
 
-proc extractModuleSuffix(filename: string): string =
+func extractModuleSuffix(filename: string): string =
   ## Pure copy of `nifreader.extractModuleSuffix` (basename up to the first
   ## `.`), reimplemented here so this module need not pull the nifcursors world
   ## in just for one string helper.
@@ -82,69 +104,139 @@ proc extractModuleSuffix(filename: string): string =
     elif not skip:
       result.add c
 
+const
+  MaxCleanupRounds = 3
+    ## Bound of the cleanup fixpoint. Most bodies converge in two rounds (the
+    ## second confirms); a third catches the chains the second exposes. More
+    ## buys nothing measurable on the benchmarks and costs compile time.
+
+type
+  CleanupStage = enum
+    ## The cleanup pipeline's stages, in round order.
+    stRewrite, stCtorProj, stScalarize, stCopyProp, stRefold, stCse
+
+  Fixpoint = object
+    ## State of one body's cleanup fixpoint.
+    clean: set[CleanupStage]
+      ## Stages whose last run is still current: nothing changed the body since.
+    changed: bool             ## the current round changed the body
+    sroa, iv, cse: int
+      ## The temp counters of the passes that mint locals. A pass that runs
+      ## again in a later round continues its own numbering, so it never
+      ## declares a name an earlier round already declared.
+
+const
+  IdempotentStages = {stRewrite, stCtorProj, stRefold, stCse}
+    ## Stages whose run on their own output is a no-op, so they are skipped
+    ## when nothing changed the body since. The rewriter is a
+    ## fixpoint itself. Copy propagation and scalarization are the
+    ## exceptions: one copy-propagation run deletes only the last link of a
+    ## dead-store chain (`x = bytes and 255` over `bytes = b.bytes`), and one
+    ## scalarization run splits one aggregate layer, leaving a field that is
+    ## itself an object as a new local for the next run. Both run every round.
+
+func mutated(f: var Fixpoint) {.inline.} =
+  ## The body changed: every stage has something new to look at.
+  f.changed = true
+  f.clean = {}
+
+template stage(f: var Fixpoint; s: CleanupStage; enabled: bool; pass: untyped) =
+  ## Runs `pass`, which returns whether it changed the body, unless the stage
+  ## is idempotent and the body is still what its last run left behind.
+  if enabled and s notin f.clean:
+    if pass: mutated(f)
+    if s in IdempotentStages: f.clean.incl s
+
+proc runPipelineRound(buf: var TokenBuf; f: var Fixpoint; st: var Stats;
+                      summaries: ptr FunctionSummaryTable; m: ptr MainModule;
+                      params: Cursor; eng: Engine) =
+  ## One round of the cleanup pipeline. Each pass leaves work for the next:
+  ## the rewriter's `deref_addr` folds un-poison locals for SROA, SROA's scalar
+  ## copies are what copy propagation deletes, and CSE's temps are
+  ## bindings copy propagation can see through on the next round.
+  f.changed = false
+  let rw = eng != nil and passOn("rewrite")
+  stage(f, stRewrite, rw): runRewritesFix(eng, buf) > 0
+  stage(f, stCtorProj, passOn("ctorproj")): runConstructorProjection(buf, m)
+  stage(f, stScalarize, passOn("scalarize")): runScalarize(buf, m, f.sroa)
+  stage(f, stCopyProp, passOn("copyprop")): runCopyProp(buf, params, summaries, m)
+  # Copy propagation substitutes values into expressions;
+  # `(add T x 0)` and `(lt 14 14)` that only now became foldable fold here,
+  # before CSE keys on them.
+  stage(f, stRefold, rw): runRewritesFix(eng, buf) > 0
+  stage(f, stCse, passOn("cse")):
+    runCSE(buf, summaries, m, params, f.cse, st.checksRemoved)
+
+proc cleanupFixpoint(buf: var TokenBuf; f: var Fixpoint; st: var Stats;
+                     summaries: ptr FunctionSummaryTable; m: ptr MainModule;
+                     params: Cursor; eng: Engine) =
+  for round in 1 .. MaxCleanupRounds:
+    runPipelineRound(buf, f, st, summaries, m, params, eng)
+    if not f.changed: break
+
 proc optimizeBody(buf: var TokenBuf; suffix: string; st: var Stats;
                   summaries: ptr FunctionSummaryTable; m: ptr MainModule;
                   params: Cursor = default(Cursor); eng: Engine = nil;
-                  vecMode = vecOff) =
+                  target = Target(mem: MemOpts(intrinsics: true));
+                  isVoid = false) =
   ## Per-body optimization pipeline. The nifcore passes plug in here as they
   ## are ported.
   ##
-  ## The temps these passes mint are LOCALS of the body, so they are named like
+  ## The temps these passes mint are locals of the body, so they are named like
   ## locals -- `` `sroa.1 ``, `` `cse.1 `` -- and two bodies' first temps do
-  ## share a pool symbol. That is what a local name IS: every proc in the module
+  ## share a pool symbol. That is what a local name is: every proc in the module
   ## already has its own `result.0`, and both backends scope a local to its
   ## function. This used to paste a per-body `<module>.<n>` after the counter to
-  ## avoid the sharing, which made the module suffix a MIDDLE segment of the
+  ## avoid the sharing, which made the module suffix a middle segment of the
   ## symbol (nimony#2457) -- a global's spelling for something that is not one.
-  # The structural rewriter runs FIRST so its `deref_addr` rules fold the
+  # The structural rewriter runs first so its `deref_addr` rules fold the
   # inliner's by-address residue — `inc i` splices as `(deref (haddr i))` — before
   # anything else looks at the body. Removing those `addr` nodes un-poisons the
   # locals for every later pass (SROA and copyprop treat address-taken locals as
   # untouchable) and for both backends' register allocation.
-  if eng != nil and passOn("rewrite"):
-    runRewritesFix(eng, buf)
-  # SROA first: fold field projections off inline constructors (`T(f: a).f` → `a`),
-  # then explode non-escaping local objects into per-field scalars; copy
-  # propagation then cleans up the resulting scalar copies and dead stores, so the
-  # later passes see simpler, scalar code.
-  if passOn("ctorproj"): runConstructorProjection(buf)
-  if passOn("scalarize"): runScalarize(buf, m)
-  if passOn("copyprop"): runCopyProp(buf, params, summaries, m)
-  # Hoist loop-invariant `if` conditions out of small loops by duplicating them
-  # (loop unswitching): an inlined string accessor's SSO test runs once instead
-  # of per character. AFTER copyprop so propagated copies make structurally
-  # identical conditions actually identical.
-  if passOn("unswitch") and runUnswitch(buf) > 0 and passOn("copyprop"):
-    # A specialized copy no longer READS the temps that fed the hoisted test —
-    # but it still computes them, once per iteration, which is most of what the
-    # unswitch was meant to remove. Copy propagation's dead-store elimination is
-    # what actually deletes them, so it has to see the loop again. They come in
-    # CHAINS (`x = bytes and 255` over `bytes = b.bytes`) and one round only
-    # deletes the last link, so run until the body stops shrinking.
-    for _ in 0 ..< 3:
-      let before = buf.len
-      runCopyProp(buf, params, summaries, m)
-      if buf.len >= before: break
-  # Copy-prop inlines symbol and literal bindings; re-run the rewriter so
-  # `(add T x 0)` / `(mul T x 1)` / `(add T 1 2)` that only became foldable
-  # after those substitutions actually fold. Cheap: the DFA walk is linear
-  # and a miss is a no-op.
-  if eng != nil and passOn("rewrite"):
-    runRewritesFix(eng, buf)
-  if passOn("indvars"): runInductionVariables(buf, m)
-  # CSE also deletes index checks a dominating identical check already made:
-  # same expression keys, same invalidation, same walk (see `cse.guardCondition`).
-  if passOn("cse"):
-    st.checksRemoved += runCSE(buf, summaries, m, params)
-  # The vectorizer runs last of the passes that OPTIMIZE: its emitted
-  # `(instr ...)` applications are final (selection-final by the tag's contract)
-  # and no later pass needs to look at them; the scalar remainder loop it leaves
-  # behind was already optimized by everything above. Only the encoding passes
-  # below follow it, and they rewrite `ret`s, which it never emits.
-  if vecMode != vecOff and passOn("vectorize"):
-    if runVectorizer(buf, "vec." & suffix):
-      inc st.vectorized
-  # The tail-call encoding runs after EVERYTHING, the vectorizer included.
+  # The loops come first, on the inliner's output: there an element access
+  # is still a pointer temp bound once per iteration, `(asgn p (haddr (pat a i)))`
+  # read as `(deref p)`, which is the shape the vectorizer matches and which copy
+  # propagation folds away. Its `(instr ...)` rows are final (selection-final by
+  # the tag's contract), and the cleanup below optimizes the scalar remainder
+  # loop it leaves behind like any other loop. Vectorization and unswitching are
+  # one pass because each decides what the other can do, see `runLoopOpts`.
+  # It types the element width of a store such as `dst[i] = v` through
+  # typenav, so it vectorizes only with a type context, like `memidioms`.
+  var loops = LoopOpts(vecSuffix: "vec." & suffix, unswitch: passOn("unswitch"),
+                       vecMode: if passOn("vectorize"): target.vecMode else: vecOff)
+  # The inliner's by-address residue is folded first. A `var seq` read
+  # through `[]` arrives as `(dot (deref (haddr (deref c))) data)` while the
+  # `[]=` of the same loop writes `(dot (deref c) data)`: the first is not a
+  # base the matcher takes for invariant, and two spellings of one base fail
+  # the vectorizer's "same access" test, so its runtime disjointness guard
+  # would compare `c` against itself and never pass.
+  let rw = eng != nil and passOn("rewrite")
+  if rw: discard runRewritesFix(eng, buf)
+  var f = Fixpoint()
+  if not runLoopOpts(buf, m, loops) and rw: f.clean.incl stRewrite
+  if loops.vectorized: inc st.vectorized
+  cleanupFixpoint(buf, f, st, summaries, m, params, eng)
+  # Strength reduction is a lowering, not a cleanup: it is not idempotent (a
+  # second run reduces its own pointer IVs again), so it runs exactly once, on
+  # the cleaned-up loops. What it leaves behind is cleanup work again —
+  # `` `x = haddr (pat `iv.q `iv.j) `` is a binding copy propagation can
+  # substitute into `(deref `x)` and the rewriter then folds — so the fixpoint
+  # resumes when it changed anything.
+  if passOn("indvars") and runInductionVariables(buf, m, target.scaledIndex, f.iv, target.intBits):
+    mutated(f)
+    cleanupFixpoint(buf, f, st, summaries, m, params, eng)
+  # `target.mem.mergeWordBytes` enables merging adjacent constant field
+  # stores, native back end only. The loop idioms ran before the inliner
+  # (`recognizeMemLoops`), so a fill or copy loop is a `zeroMemIns`/`copyMemIns`
+  # row by the time the vectorizer looks, not vector stores; what is left
+  # to do here is merging adjacent constant field stores, which wants the
+  # inlined, scalarized code.
+  if target.mem.mergeWordBytes > 0 and passOn("memidioms"):
+    var late = target.mem
+    late.intrinsics = false
+    discard runMemIdioms(buf, m, params, late, "mem." & suffix, st.memOps)
+  # The tail-call encoding runs after everything.
   # `(ret (call …))` deliberately violates the Leng rule that calls are bound and
   # do not nest: it is a directive to the backend ("do the tail call"), not an
   # expression. Minting it last is what keeps every pass above from having to
@@ -157,8 +249,13 @@ proc optimizeBody(buf: var TokenBuf; suffix: string; st: var Stats;
   if passOn("sinkret"): tailRules.incl trSink
   if passOn("tailcall"): tailRules.incl trFold
   if tailRules != {}: runTailCalls(buf, tailRules)
+  # Guards' failure arms move to the end of the body last of all: CSE and the
+  # redundant-guard elimination read a guard as a fact, which its `jmp` form no
+  # longer is, and the tail-call encoding reads the body's final statement.
+  if passOn("coldguards"):
+    discard runColdGuards(buf, summaries, m, params, isVoid)
 
-proc isAssemblerProc(pragmas: Cursor): bool =
+func isAssemblerProc(pragmas: Cursor): bool =
   ## An `{.assembler.}` body is a one-to-one transcription of machine code
   ## whose locals are pinned to registers, so the passes' view of it is wrong:
   ## copy propagation, for one, cannot see that a write to `rdx` clobbers
@@ -171,15 +268,33 @@ proc isAssemblerProc(pragmas: Cursor): bool =
       result = true
     skip p
 
+type
+  Stage = enum
+    stLoopIdioms   ## before the inliner: only the memory-loop idioms
+    stOptimize     ## after it: the whole per-body pipeline
+
+proc recognizeMemLoopsInBody(buf: var TokenBuf; suffix: string; st: var Stats;
+                             m: ptr MainModule; params: Cursor; target: Target) =
+  ## Zero-fill and copy loops become `zeroMemIns`/`copyMemIns` BEFORE the
+  ## inliner gets to the module. It runs first so that no later pass can hide a
+  ## loop from it: the induction-variable pass rewrites a counted loop into the
+  ## pointer walk the matcher does not know. The price is the loops that only
+  ## appear by inlining a callee, which stay loops; a fill or a copy is written
+  ## where the data lives, rarely in a helper small enough to be spliced.
+  var early = target.mem
+  early.mergeWordBytes = 0
+  discard runMemIdioms(buf, m, params, early, "mem." & suffix, st.memOps)
+
 proc rebuildTree(dest: var TokenBuf; n: var Cursor; suffix: string; st: var Stats;
                  summaries: ptr FunctionSummaryTable; m: ptr MainModule;
-                 eng: Engine = nil; vecMode = vecOff) =
+                 eng: Engine = nil; target = Target(mem: MemOpts(intrinsics: true));
+                 stage = stOptimize) =
   ## Copy the tree/token at `n` into `dest`, replacing each proc body with its
   ## optimized version. `dest` shares `n`'s pool+tags, so `addSubtree` is a
   ## bulk, line-info-preserving copy; reopened tags re-stamp their own info.
   if n.kind == TagLit:
     if n.stmtKind == ProcS:
-      inc st.procs
+      if stage == stOptimize: inc st.procs
       let tag = n.cursorTagId
       let li = rawLineInfo(n)
       let d = takeProcDecl(n)            # advances n past the whole proc
@@ -189,8 +304,12 @@ proc rebuildTree(dest: var TokenBuf; n: var Cursor; suffix: string; st: var Stat
       dest.addSubtree d.params
       dest.addSubtree d.returnType
       dest.addSubtree d.pragmas
-      if d.body.kind == TagLit and not isAssemblerProc(d.pragmas):
-        inc st.bodies
+      # A body whose `emit` names a location is left as written, like an
+      # assembler one: its C text may write, or take the address of, the
+      # location, which no pass models.
+      if d.body.kind == TagLit and not isAssemblerProc(d.pragmas) and
+          not summaries[].getOrDefault(symId(d.name)).emit:
+        if stage == stOptimize: inc st.bodies
         # Open a typenav scope for this proc and register its params, so the
         # alias pass's `getType` can resolve param/local types (mirrors how the C
         # backend's `genProcDecl` drives the scopes).
@@ -199,7 +318,12 @@ proc rebuildTree(dest: var TokenBuf; n: var Cursor; suffix: string; st: var Stat
           m[].registerParams(d.params)
         var body = createTokenBuf(64, dest.pool, dest.tags)
         body.addSubtree d.body
-        optimizeBody(body, suffix, st, summaries, m, d.params, eng, vecMode)
+        case stage
+        of stOptimize:
+          optimizeBody(body, suffix, st, summaries, m, d.params, eng, target,
+                       isVoid = d.returnType.kind == DotToken)
+        of stLoopIdioms:
+          recognizeMemLoopsInBody(body, suffix, st, m, d.params, target)
         if m != nil: m[].closeScope()
         var rb = body.beginRead()
         dest.addSubtree rb
@@ -213,7 +337,7 @@ proc rebuildTree(dest: var TokenBuf; n: var Cursor; suffix: string; st: var Stat
       if li.isValid: dest.appendLineInfo li
       n.into:
         while n.hasMore:
-          rebuildTree(dest, n, suffix, st, summaries, m, eng, vecMode)
+          rebuildTree(dest, n, suffix, st, summaries, m, eng, target, stage)
       dest.closeTag()
   else:
     dest.addSubtree n
@@ -221,31 +345,46 @@ proc rebuildTree(dest: var TokenBuf; n: var Cursor; suffix: string; st: var Stat
 
 proc optimizeModule*(src: var TokenBuf; suffix: string; st: var Stats;
                      m: ptr MainModule = nil; eng: Engine = nil;
-                     vecMode = vecOff): TokenBuf =
+                     target = Target(mem: MemOpts(intrinsics: true))): TokenBuf =
   ## Rebuild the single module-level root tree (`(stmts …)`), optimizing bodies.
   ## `m` is the module type context for the alias pass (nil ⇒ coarse aliasing);
   ## `eng` the structural rewrite engine (nil ⇒ the rewriter stage is skipped);
-  ## `vecMode` enables the 128-bit loop vectorizer: `vecNeon` on native
+  ## `target.vecMode` enables the 128-bit loop vectorizer: `vecNeon` on native
   ## AArch64, `vecSse` on native x86-64. Both emit the same target-neutral rows
   ## today; the mode names the back end that lowers them.
   var summaries = collectFunctionSummaries(src)   # once per module; cse runs per body
   result = createTokenBuf(src.len + src.len div 8, src.pool, src.tags)
   var n = src.beginRead()
-  if vecMode != vecOff and n.kind == TagLit and n.stmtKind == StmtsS:
-    # Open the root by hand so the vectorizer's intrinsic declarations can be
-    # appended INSIDE it once every body is processed.
+  if n.kind == TagLit and n.stmtKind == StmtsS:
+    # Open the root by hand so the intrinsic declarations the vectorizer and
+    # memidioms need can be appended inside it once every body is processed.
     let tag = n.cursorTagId
     let li = rawLineInfo(n)
     result.openTag tag
     if li.isValid: result.appendLineInfo li
     n.into:
       while n.hasMore:
-        rebuildTree(result, n, suffix, st, addr summaries, m, eng, vecMode)
+        rebuildTree(result, n, suffix, st, addr summaries, m, eng, target)
     if st.vectorized > 0:
-      addVecIntrinsicDecls(result, "vec." & suffix)
+      addVecIntrinsicDecls(result, "vec." & suffix,
+                           wide = target.vecMode == vecAvx2)
+    if ZeroMemOp in st.memOps: addMemIntrinsicDecl(result, "mem." & suffix, ZeroMemOp)
+    if CopyMemOp in st.memOps: addMemIntrinsicDecl(result, "mem." & suffix, CopyMemOp)
     result.closeTag()
   else:
-    rebuildTree(result, n, suffix, st, addr summaries, m, eng, vecMode)
+    rebuildTree(result, n, suffix, st, addr summaries, m, eng, target)
+
+proc recognizeMemLoops(src: var TokenBuf; suffix: string; st: var Stats;
+                       m: ptr MainModule; target: Target) =
+  ## `recognizeMemLoopsInBody` over every proc of the module. The intrinsic
+  ## declarations the rows need are added by `optimizeModule`, from `st.memOps`.
+  var dest = createTokenBuf(src.len + src.len div 32, src.pool, src.tags)
+  var summaries = collectFunctionSummaries(src)   # the stage reads `emit` only
+  var n = src.beginRead()
+  while n.hasMore:
+    rebuildTree(dest, n, suffix, st, addr summaries, m, nil, target, stLoopIdioms)
+  endRead n
+  src = ensureMove(dest)
 
 proc checkWellFormed(buf: var TokenBuf) =
   ## Drain every top-level tree to exhaustion; `skip` would crash on a
@@ -254,34 +393,49 @@ proc checkWellFormed(buf: var TokenBuf) =
   while n.hasMore: skip n
 
 proc processFile*(input, output: string; verify = false;
-                  vecMode = vecOff): Stats =
+                  target = Target(mem: MemOpts(intrinsics: true))): Stats =
   ## Optimize one NIFC file. Seeds the tag pool so `cursorTagId` aligns with the
   ## master NIFC tag ordinals (`stmtKind`/`takeProcDecl` rely on it).
   let suffix = extractModuleSuffix(input)
   var st = Stats()
-  # 1. Whole-module inter-module inlining runs first (via the bridge, which
-  #    owns the nifpools surface the inliner is written against).
-  var imiChanged = false
-  var src = block:
-    var inlined =
-      if passOn("imi"): runImi(input, suffix, splitFile(input).dir, imiChanged)
-      else: parseModule(input)
-    # The inliner works on dense line info; the per-body passes were calibrated
-    # on the sparse form a plain parse stores (unswitch bounds loops in raw
-    # tokens, suffixes included), and CSE's temp order follows token positions.
-    # An in-memory copy keeps them seeing exactly the tokens they always saw.
-    withSparseLineInfo(inlined)
-  if imiChanged: inc st.intermodChanged
-  # 2. Load the module as a typenav context (for type-precise aliasing), in the
-  #    SAME pools as `src`, so symbol ids line up between the type context and
+  # 1. Load the module as a typenav context (for type-precise aliasing), in the
+  #    same pools as `src`, so symbol ids line up between the type context and
   #    the optimization buffer. This used to serialize the inliner's result to
   #    NIF text and re-parse it into the context's pools: on `sem.nim` that
   #    round trip was 9.7 % of the whole run.
+  var src = parseModule(input)
   var typeCtx = load(input, src.pool, src.tags)
+  # 2. Memory-loop idioms, before anything can reshape the loops they match
+  #    (see `recognizeMemLoopsInBody`).
+  if target.mem.intrinsics and passOn("memidioms") and passOn("memloops"):
+    recognizeMemLoops(src, suffix, st, addr typeCtx, target)
+  # 3. Whole-module inter-module inlining (via the bridge, which owns the
+  #    nifpools surface the inliner is written against).
+  if passOn("imi") and runImiOn(src, suffix, splitFile(input).dir):
+    inc st.intermodChanged
+  # The inliner works on dense line info; the per-body passes were calibrated
+  # on the sparse form a plain parse stores (unswitch bounds loops in raw
+  # tokens, suffixes included), and CSE's temp order follows token positions.
+  # An in-memory copy keeps them seeing exactly the tokens they always saw.
+  src = withSparseLineInfo(src)
   # The rewrite engine shares the module's pool/tags so its compiled patterns'
   # tag ids coincide with the buffers it rewrites.
   var eng = newEngine(ArithRules, typeCtx.pool, typeCtx.tags)
-  var optimized = optimizeModule(src, suffix, st, addr typeCtx, eng, vecMode)
+  # The vectorizer and the memory-loop idioms run before the cleanup passes,
+  # which ask the type context about every call and `(instr …)` they see: their
+  # intrinsics must be known by then. They are appended to the module only if
+  # something used them (`optimizeModule`).
+  var intrinsicDecls = createTokenBuf(256, src.pool, src.tags)
+  if target.vecMode != vecOff:
+    addVecIntrinsicDecls(intrinsicDecls, "vec." & suffix,
+                         wide = target.vecMode == vecAvx2)
+  if ZeroMemOp in st.memOps: addMemIntrinsicDecl(intrinsicDecls, "mem." & suffix, ZeroMemOp)
+  if CopyMemOp in st.memOps: addMemIntrinsicDecl(intrinsicDecls, "mem." & suffix, CopyMemOp)
+  var d = beginRead(intrinsicDecls)
+  while d.hasMore:
+    typeCtx.registerProcDecl(d)
+    skip d
+  var optimized = optimizeModule(src, suffix, st, addr typeCtx, eng, target)
   checkWellFormed(optimized)
   onRaiseQuit writeFile(output, toModuleString(optimized, "." & extractModuleSuffix(output)))
   onRaiseQuit writeLengInterface(optimized, output)
@@ -301,6 +455,19 @@ when isMainModule:
     var st = Stats()
     var o = optimizeModule(b, "t", st)
     toString(o)
+  proc testTypeCtx(b: TokenBuf; intrinsics: var TokenBuf): MainModule =
+    ## An empty type context in `b`'s pools that knows the vectorizer's
+    ## intrinsic rows, as `processFile` registers them before optimizing.
+    ## `intrinsics` holds those declarations and must outlive the result.
+    result = MainModule(pool: b.pool, tags: b.tags,
+                        builtinTypes: initTable[string, Cursor](),
+                        current: TypeScope(locals: initTable[SymId, Cursor]()))
+    intrinsics = createTokenBuf(256, b.pool, b.tags)
+    addVecIntrinsicDecls(intrinsics, "vec.t")
+    var di = beginRead(intrinsics)
+    while di.hasMore:
+      result.registerProcDecl(di)
+      skip di
 
   for s in [
     "(stmts (call foo +42 \"hi\") (asgn x 3.14) (ret -7))",
@@ -311,4 +478,117 @@ when isMainModule:
     let a = origText(s)
     let b = rebuiltText(s)
     doAssert a == b, "round-trip MISMATCH\n  orig:    " & a & "\n  rebuilt: " & b
+  block nested_aggregate_scalarized_across_rounds:
+    # The scalarizer splits one aggregate layer per run: `o` becomes a scalar
+    # per field, and the field that holds a `U` becomes a local of type `U`
+    # that only the next run can split. Nothing else changes the body, so the
+    # fixpoint must not take the scalarizer's own change as "done".
+    var b = parseFromBuffer(
+      "(stmts (var :o.0.t . . (oconstr T.0.t (kv f.0.t (oconstr U.0.t (kv a.0.t 1))))) " &
+      "(asgn x.0.t (dot (dot o.0.t f.0.t) a.0.t)))",
+      "t", 100, sharedTags = createLengTagPool())
+    var f = Fixpoint()
+    var st = Stats()
+    cleanupFixpoint(b, f, st, nil, nil, default(Cursor), nil)
+    let got = toString(b)
+    doAssert "oconstr" notin got, "nested aggregate left unsplit: " & got
+  block vectorizer_sees_folded_bases:
+    # `c[i] = c[i] + av * b[i]` over a `var seq` and a `seq`, as the inliner
+    # leaves it: the loads go through `[]`'s by-address parameter.
+    var b = parseFromBuffer(
+      "(stmts (var :c.0 . (ptr (object . (fld :data.0.t . (ptr (f 64))))) .) " &
+      "(var :i.0 . (i 64) 0) " &
+      "(ite (lt i.0 n.0) (stmts (loop (stmts (stmts (scope " &
+      "(var :p.0 . (ptr (f 64)) .) " &
+      "(scope (stmts (asgn p.0 (haddr (pat (dot (deref (haddr (deref (haddr " &
+      "(deref c.0))))) data.0.t 0) i.0))))) " &
+      "(var :q.0 . (ptr (f 64)) .) " &
+      "(scope (stmts (asgn q.0 (haddr (pat (dot (deref (haddr (deref (haddr " &
+      "b.0)))) data.0.t 0) i.0))))) " &
+      "(scope (var :e.0 . (f 64) (add (f 64) (deref p.0) " &
+      "(mul (f 64) av.0 (deref q.0)))) " &
+      "(scope (stmts (asgn (pat (dot (deref c.0) data.0.t 0) i.0) e.0)))) " &
+      "(asgn i.0 (add (i 64) i.0 1)))) " &
+      "(continue (lt i.0 n.0))))) .))",
+      "t", 100, sharedTags = createLengTagPool())
+    var st = Stats()
+    let eng = newEngine(ArithRules, b.pool, b.tags)
+    var intrinsics: TokenBuf
+    var m = testTypeCtx(b, intrinsics)
+    optimizeBody(b, "t", st, nil, addr m, default(Cursor), eng,
+                 Target(vecMode: vecSse, mem: MemOpts(intrinsics: true)))
+    let got = toString(b)
+    doAssert st.vectorized == 1, "loop not vectorized: " & got
+  block vectorizer_typed_fills_and_ptr_stores:
+    # `dst[i] = value` needs the parameter's type from typenav, and an inlined
+    # `[]=` stores through a bound pointer temp. Both shapes must reach the
+    # vectorizer when `optimizeModule` runs with a type context.
+    var b = parseFromBuffer(
+      "(stmts " &
+      "(proc :fill.0 " &
+      "(params (param :a.0 . (ptr (f 64))) " &
+      "(param :v.0 . (f 64)) " &
+      "(param :n.0 . (i 64))) " &
+      ". . (stmts (var :i.0 . (i 64) 0) " &
+      "(ite (lt i.0 n.0) (stmts (loop (stmts " &
+      "(asgn (pat a.0 i.0) v.0) " &
+      "(asgn i.0 (add (i 64) i.0 1)) " &
+      "(continue (lt i.0 n.0))))) .))) " &
+      "(proc :store.0 " &
+      "(params (param :a.0 . (ptr (f 64))) " &
+      "(param :b.0 . (ptr (f 64))) " &
+      "(param :n.0 . (i 64))) " &
+      ". . (stmts (var :i.0 . (i 64) 0) " &
+      "(ite (lt i.0 n.0) (stmts (loop (stmts " &
+      "(var :ld.0 . (ptr (f 64)) .) " &
+      "(asgn ld.0 (haddr (pat b.0 i.0))) " &
+      "(var :st.0 . (ptr (f 64)) .) " &
+      "(asgn st.0 (haddr (pat a.0 i.0))) " &
+      "(var :e.0 . (f 64) (add (f 64) (deref ld.0) 1.0)) " &
+      "(asgn (deref st.0) e.0) " &
+      "(asgn i.0 (add (i 64) i.0 1)) " &
+      "(continue (lt i.0 n.0))))) .))))",
+      "t", 500, sharedTags = createLengTagPool())
+    var st = Stats()
+    var intrinsics: TokenBuf
+    var m = testTypeCtx(b, intrinsics)
+    var optimized = optimizeModule(b, "t", st, addr m, nil,
+                                   Target(vecMode: vecSse,
+                                          mem: MemOpts(intrinsics: true)))
+    doAssert st.vectorized == 2,
+      "expected both loops vectorized, got " & $st.vectorized & ": " &
+      toString(optimized)
+  block vectorizer_int_loops:
+    # Integer fills and adds: the rows both 128-bit targets have, at every lane
+    # width; AVX2 has none, so there the loops stay scalar.
+    proc vectorized(typ, stmts: string; mode: VecMode; got: var string): bool =
+      var b = parseFromBuffer(
+        ("(stmts (proc :f.0 (params (param :r.0 . (ptr T)) (param :a.0 . (ptr T)) " &
+         "(param :k.0 . T) (param :n.0 . (i 64))) . . (stmts (var :i.0 . (i 64) 0) " &
+         "(ite (lt i.0 n.0) (stmts (loop (stmts " & stmts &
+         " (asgn i.0 (add (i 64) i.0 1)) (continue (lt i.0 n.0))))) .))))"
+        ).replace("T", typ), "t", 500, sharedTags = createLengTagPool())
+      var st = Stats()
+      var intrinsics = default(TokenBuf)
+      var m = testTypeCtx(b, intrinsics)
+      var optimized = optimizeModule(b, "t", st, addr m, nil,
+                                     Target(vecMode: mode, mem: MemOpts(intrinsics: true)))
+      got = toString(optimized)
+      result = st.vectorized == 1
+    const loops = [
+      ("fill", "(asgn (pat r.0 i.0) k.0)"),
+      ("fill literal", "(asgn (pat r.0 i.0) (conv T 5))"),
+      ("add", "(asgn (pat r.0 i.0) (add T (pat a.0 i.0) k.0))"),
+      ("add in place", "(var :p.0 . (ptr T) (addr (pat r.0 i.0))) " &
+        "(var :q.0 . (ptr T) (addr (deref p.0))) " &
+        "(asgn (deref q.0) (add T (deref q.0) 5))")]
+    for bits in ["8", "16", "32", "64"]:
+      for (name, stmts) in loops:
+        for mode in [vecSse, vecNeon, vecAvx2]:
+          var got = ""
+          let ok = vectorized("(i " & bits & ")", stmts, mode, got)
+          doAssert ok == (mode != vecAvx2), name & " " & bits & " " & $mode & ": " & got
+          if ok:
+            doAssert "(instr vdupi." in got, got
+            doAssert ("(instr vaddi." in got) == name.startsWith("add"), got
   echo "optdriver self-tests passed"

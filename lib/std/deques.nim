@@ -29,13 +29,15 @@ type
     head, tail, count, mask: int
 
 
-func nextPowerOfTwo(x: int): int =
+func nextPowerOfTwo(x: int): int {.ensures: result > 0.} =
   ## Smallest power of two `>= x` (at least 1).
   result = 1
   while result < x:
     result = result shl 1
+  # `x` is a container size, so the power of two above it fits `int`
+  {.assume: result > 0.}
 
-func newRingBuf[T](cap: int): seq[T] =
+func newRingBuf[T](cap: int): seq[T] {.requires: cap >= 0.} =
   ## Allocates a ring buffer of `cap` uninitialized slots and marks every slot
   ## moved-out. This is the buffer's invariant: a *dead* slot always stays in
   ## the moved-from state, so it is safe to destroy and safe to overwrite via
@@ -43,7 +45,8 @@ func newRingBuf[T](cap: int): seq[T] =
   ## A slot only holds a real value while it is live, i.e. in `[head, head+count)`.
   ## Because the elements are never default-initialized, `T` needs no default.
   result = newSeqUninit[T](cap)
-  for i in 0 ..< cap:
+  # `result.len`: 0 when the allocation was refused.
+  for i in 0 ..< result.len:
     `=wasMoved`(result[i])
 
 func initDeque*[T](initialSize: int = defaultInitialSize): Deque[T] =
@@ -61,14 +64,17 @@ func len*[T](d: Deque[T]): int {.inline.} =
   ## Returns the number of elements of `d`.
   d.count
 
-func growIfNeeded[T](d: var Deque[T]) =
+func growIfNeeded[T: HasDefault](d: var Deque[T]): bool =
   ## Doubles the capacity if the ring buffer is full, re-laying the elements
-  ## out contiguously starting at index 0.
+  ## out contiguously starting at index 0. `false` when the buffer is full and
+  ## could not grow: `d` is left exactly as it was.
   if d.count < d.data.len:
-    return
+    return true
   let oldCap = d.data.len
   let newCap = if oldCap == 0: defaultInitialSize else: oldCap * 2
   var newData = newRingBuf[T](newCap)
+  if newData.len < newCap:
+    return false
   var i = 0
   var j = d.head
   while i < d.count:
@@ -79,25 +85,27 @@ func growIfNeeded[T](d: var Deque[T]) =
   d.head = 0
   d.tail = d.count
   d.mask = newCap - 1
+  result = true
 
-func addLast*[T](d: var Deque[T]; item: sink T) =
+func addLast*[T: HasDefault](d: var Deque[T]; item: sink T) =
   ## Adds an `item` to the end of `d`.
   runnableExamples:
     var a = initDeque[int]()
     for i in 1 .. 3: a.addLast(i)
     assert $a == "[1, 2, 3]"
-  growIfNeeded(d)
+  # out of memory: `item` is not added (and is destroyed as an unused sink)
+  if not growIfNeeded(d): return
   d.data[d.tail] = item
   d.tail = (d.tail + 1) and d.mask
   inc d.count
 
-func addFirst*[T](d: var Deque[T]; item: sink T) =
+func addFirst*[T: HasDefault](d: var Deque[T]; item: sink T) =
   ## Adds an `item` to the beginning of `d`.
   runnableExamples:
     var a = initDeque[int]()
     for i in 1 .. 3: a.addFirst(i)
     assert $a == "[3, 2, 1]"
-  growIfNeeded(d)
+  if not growIfNeeded(d): return
   d.head = (d.head - 1) and d.mask
   d.data[d.head] = item
   inc d.count
@@ -110,13 +118,13 @@ func peekLast*[T](d: Deque[T]): var T {.requires: d.count > 0.} =
   ## Returns the last element of `d`. Requires `d` to be non-empty.
   result = d.data[(d.tail - 1) and d.mask]
 
-func popFirst*[T](d: var Deque[T]): T {.requires: d.count > 0.} =
+func popFirst*[T: HasDefault](d: var Deque[T]): T {.requires: d.count > 0.} =
   ## Removes and returns the first element of `d`. Requires `d` to be non-empty.
   result = move(d.data[d.head])
   d.head = (d.head + 1) and d.mask
   dec d.count
 
-func popLast*[T](d: var Deque[T]): T {.requires: d.count > 0.} =
+func popLast*[T: HasDefault](d: var Deque[T]): T {.requires: d.count > 0.} =
   ## Removes and returns the last element of `d`. Requires `d` to be non-empty.
   d.tail = (d.tail - 1) and d.mask
   result = move(d.data[d.tail])
@@ -157,6 +165,24 @@ func contains*[T: Equatable](d: Deque[T]; item: T): bool =
       return true
   result = false
 
+func `==`*[T: Equatable](a, b: Deque[T]): bool =
+  ## True if `a` and `b` hold equal elements in the same order, however each
+  ## was built.
+  runnableExamples:
+    var a = initDeque[int]()
+    a.addLast 1
+    a.addLast 2
+    var b = initDeque[int]()
+    b.addFirst 2
+    b.addFirst 1
+    assert a == b
+  if a.count != b.count:
+    return false
+  for i in 0 ..< a.count:
+    if a.data[(a.head + i) and a.mask] != b.data[(b.head + i) and b.mask]:
+      return false
+  result = true
+
 iterator items*[T](d: Deque[T]): var T =
   ## Yields every element of `d`, from first to last.
   for i in 0 ..< d.count:
@@ -183,7 +209,7 @@ func `$`*[T: Stringable](d: Deque[T]): string =
     result.add $d.data[(d.head + i) and d.mask]
   result.add "]"
 
-func toDeque*[T](xs: openArray[T]): Deque[T] =
+func toDeque*[T: HasDefault](xs: openArray[T]): Deque[T] =
   ## Creates a new `Deque` containing the elements of `xs`, in order.
   runnableExamples:
     let a = toDeque([1, 2, 3])

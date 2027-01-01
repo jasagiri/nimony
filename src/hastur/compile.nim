@@ -7,22 +7,24 @@ import ".." / gear2 / modnames
 import context, category, markers
 
 export modnames.BackendDirC, modnames.BackendDirLLVM,
-       modnames.BackendDirNative, modnames.BackendDirWasm
+       modnames.BackendDirNative, modnames.BackendDirWasm, modnames.BackendDirJs
 
 proc execNimony*(cmd: string; cat: Category): (string, int) =
   let cacheArg =
     if nimcacheDir != "nimcache": "--nimcache:" & quoteShell(nimcacheDir) & " "
     else: ""
-  result = execLocal("nimony", toCommand(cat) & " " & cacheArg & cmd)
+  result = execLocal("nimony", toCommand(cat) & " " & parallelBuildFlag() &
+                     cacheArg & cmd)
 
 proc execNimonyNative*(cmd: string): (string, int) =
-  ## Compile with the C-FREE NATIVE backend (`nimony n` → arkham emits typed asm-NIF,
+  ## Compile with the C-free native backend (`nimony n` → arkham emits typed asm-NIF,
   ## nifasm links a static libc-free executable). Mirrors `execNimony` but selects the
   ## `n` command instead of `c`/`m`.
   let cacheArg =
     if nimcacheDir != "nimcache": "--nimcache:" & quoteShell(nimcacheDir) & " "
     else: ""
-  result = execLocal("nimony", "n --silentMake --isMain " & cacheArg & cmd)
+  result = execLocal("nimony", "n --silentMake --isMain " & parallelBuildFlag() &
+                     cacheArg & cmd)
 
 proc pathsForFile(file: string): seq[string] =
   result = @[]
@@ -62,7 +64,7 @@ proc nimonyCmdFor*(file: string; cat: Category; forward: string): string =
   ## in the same `nimcache/`, and differing flags would thrash it.
   result = "--isMain"
   case cat
-  of Normal, Valgrind, Optimized, Bench, Skip: discard
+  of Normal, Valgrind, Optimized, Bench, Skip, Check, CheckFull: discard
   of Basics:
     result.add " --noSystem"
   of Tracked:
@@ -92,7 +94,7 @@ proc nimonyCmdFor*(file: string; cat: Category; forward: string): string =
     result.add " "
 
 proc nimonyNativeCmdFor*(forward: string): string =
-  ## The flags a NATIVE tree-walk compile takes, minus the file. Deliberately
+  ## The flags a native tree-walk compile takes, minus the file. Deliberately
   ## only `--forward`'s: `execNimonyNative` already supplies
   ## `n --silentMake --isMain`, and every flag `nimonyCmdFor` adds beyond that
   ## names something the native path does not have (`-d:useLibc` picks the libc

@@ -20,17 +20,17 @@
 ## `indexOffset` are raw host-endian dumps and BIF is *defined* to be
 ## little-endian (every supported target is), so the `Magic` carries a fixed
 ## endianness byte (`0` = little) plus a version, and a mismatched/foreign file is
-## rejected rather than misread. The host word size does NOT appear — a token is
+## rejected rather than misread. The host word size does not appear — a token is
 ## always `uint32`. Every integer is a SQLite-style `varint`
 ## (`std/varints`) — most counts and lengths are small, so the header and the
-## per-string/-entry length prefixes shrink to a byte or two. The SOLE exception
+## per-string/-entry length prefixes shrink to a byte or two. The sole exception
 ## is `indexOffset`, which is a **fixed 8-byte** little integer: it is written as
 ## a placeholder and patched in place once the tail offset is known, so it must
 ## keep a constant width (a varint would change size when patched):
 ##
 ## ```
 ##   Magic            8 bytes  ("NIFBIN" + endianness byte (0=little) + Version)
-##   indexOffset      u64      -- FIXED 8 bytes; BYTE offset of the index (patched)
+##   indexOffset      u64      -- fixed 8 bytes; byte offset of the index (patched)
 ##   tokenCount       varint
 ##   nTags            varint
 ##   nStrings         varint
@@ -49,7 +49,7 @@
 ##
 ## The `index` is the binary analogue of a text NIF's embedded `(.index …)`:
 ## global `SymbolDef` -> declaration token position + visibility, so a loaded
-## buffer can locate one symbol without scanning. It is ALWAYS present (a cache
+## buffer can locate one symbol without scanning. It is always present (a cache
 ## with no index would force a full rescan to find any declaration) and lives at
 ## the **end** of the file, exactly like the text format's trailing index. The
 ## single `indexOffset` header field is the binary `(.indexat …)`: the fixed
@@ -68,26 +68,35 @@
 ## id order and re-interned in order on load, reproducing identical ids, so the
 ## raw token words stay valid **without any patching**.
 ##
-## INVARIANT (important): that zero-patch property holds *only* because `load`
+## Invariant (important): that zero-patch property holds *only* because `load`
 ## interns into **empty, freshly minted** pools, so the first `getOrIncl` returns
 ## id 1 again. `load` therefore never loads into a shared/pre-populated pool:
 ## doing so would assign different ids to the same strings while the token words
 ## still carry the old ids — silent corruption.
 ##
-## A consumer that must share ONE pool across modules — the compiler frontend
+## A consumer that must share a single pool across modules — the compiler frontend
 ## uses `SymId` *equality* as symbol identity, so every buffer of one
 ## compilation has to speak the same pool — uses `loadInto` instead: it takes
 ## the caller's pools, maps the file's ids onto them (one `getOrIncl` per pool
-## ENTRY, not per token) and translates the token stream through those maps. See
+## entry, not per token) and translates the token stream through those maps. See
 ## "loading into caller-supplied pools" below. `nifcore.addSubtree` also
 ## re-interns properly, but decodes and re-hashes every literal.
 
 when defined(nimony):
   {.feature: "lenientnils".}
 
-import std / [syncio, assertions, strutils, varints]
+import std / [syncio, assertions, strutils, varints, bitops]
 import nifcore
 import vfs
+
+when not declared(byteSwap):
+  func byteSwap(x: uint64): uint64 =
+    ## Nim 2.4.4 and older have no `bitops.byteSwap`.
+    result = ((x and 0x00FF00FF00FF00FF'u64) shl 8) or
+             ((x shr 8) and 0x00FF00FF00FF00FF'u64)
+    result = ((result and 0x0000FFFF0000FFFF'u64) shl 16) or
+             ((result shr 16) and 0x0000FFFF0000FFFF'u64)
+    result = (result shl 32) or (result shr 32)
 
 include compat2   # `onRaiseQuit`: run a raising call and `quit` on failure; identity under Nim
 
@@ -107,6 +116,9 @@ when not defined(nimony):
       else: cast[ptr UncheckedArray[char]](addr(s[start]))
   when not declared(endStore):
     proc endStore*(s: var string) {.inline.} = discard
+  when not compiles((var dummy = ""; endStore(dummy, 0))):
+    proc endStore(s: var string; start: int) {.inline.} =
+      endStore(s)
 
 const
   UnusedNameTag* = "unusedname"
@@ -132,10 +144,10 @@ const
 
 # ── embedded index ──────────────────────────────────────────────────────────
 # A text NIF carries a trailing `(.index …)` mapping every *global* `SymbolDef`
-# to the BYTE offset of its declaration, so a reader can seek straight to one
+# to the byte offset of its declaration, so a reader can seek straight to one
 # symbol without scanning. Byte offsets are meaningless in the binary token
-# world, so `bif` persists its OWN index: each global symbol's SymId, the TOKEN
-# POSITION of its declaration's enclosing tag, and its visibility. This is what
+# world, so `bif` persists its own index: each global symbol's SymId, the token
+# position of its declaration's enclosing tag, and its visibility. This is what
 # lets a `bif`-loaded buffer back an on-demand symbol loader (no full scan).
 
 type
@@ -167,7 +179,7 @@ iterator declarations*(module: var BifModule):
     yield (symString(module.buf.pool, entry.sym), entry.vis,
       module.buf.cursorAt(entry.pos))
 
-proc isGlobalSymbol(s, dottedSuffix: string): bool =
+func isGlobalSymbol(s, dottedSuffix: string): bool =
   ## Mirror of `nifbuilder.addSymbolDefRetIsGlobal`: a symbol is "global" (gets
   ## an index entry) when its name — with a self-module `dottedSuffix` compressed
   ## to a single trailing dot — has >= 2 dots (`addSymbolImpl` counts dots from
@@ -207,7 +219,7 @@ proc buildIndex*(b: var TokenBuf; dottedSuffix = ""): seq[IndexEntry] =
       inc c
   c.endRead()
 
-proc magic(): array[MagicLen, char] =
+func magic(): array[MagicLen, char] =
   result = ['N', 'I', 'F', 'B', 'I', 'N', char(LittleEndianTag), char(Version)]
 
 # A `.bif` file is a machine-local cache; a read/write/seek error is unrecoverable
@@ -230,7 +242,7 @@ proc readExact(f: File; p: pointer; n: int) =
 
 proc isBifFile*(filename: string): bool =
   ## Cheap format probe: does `filename` start with the BIF magic name? Only the
-  ## 6 name bytes are compared — NOT endianness/version — so that a
+  ## 6 name bytes are compared — not endianness/version — so that a
   ## wrong-version `.bif` is still routed to `load` and rejected with the
   ## precise "bad magic / incompatible" message instead of being fed to the
   ## text parser. Pipeline files keep their `.nif` names regardless of content;
@@ -256,7 +268,7 @@ proc readU64(f: File): uint64 =
 # Everything else is a varint. `varintLen` recovers a varint's total byte length
 # from its first byte (mirrors `readVu64`'s `int(z[0]-246)` length check), so a
 # file reader can pull the first byte, then the remaining `n-1`, then decode.
-proc varintLen(b0: byte): int =
+func varintLen(b0: byte): int =
   if b0 <= 240: 1
   elif b0 <= 248: 2
   else: int(b0) - 246
@@ -270,19 +282,26 @@ proc readVarint(f: File): uint64 =
   result = 0'u64
   discard readVu64(buf, result)
 
+proc readCount(f: File; elemSize = 1): int =
+  ## A count or length from the file. A corrupt one must not wrap around when
+  ## it is converted to `int` or multiplied by `elemSize`.
+  let v = readVarint(f)
+  assert v <= uint64(high(int) div elemSize), "bif: corrupt count"
+  result = int(v)
+
 proc readStr(f: File): string =
-  let n = int readVarint(f)
+  let n = readCount(f)
   result = newString(n)
   if n > 0:
     readExact(f, cast[pointer](beginStore(result, n)), n)
     endStore(result)
 
-proc tokenPad(pos: int): int =
+func tokenPad(pos: int): int =
   ## Number of zero bytes to insert after the (variable-width varint) header so
   ## the token block begins `NifToken`-aligned. The mmap loader borrows that block
   ## in place and `adoptForeignTokens` asserts it is aligned; the fixed-header
   ## format got this for free, but a varint header can end on any byte. Writer and
-  ## every reader compute this from the SAME post-header position, so they agree.
+  ## every reader compute this from the same post-header position, so they agree.
   let a = sizeof(NifToken)
   (a - (pos and (a - 1))) and (a - 1)
 
@@ -293,25 +312,22 @@ proc tokenPad(pos: int): int =
 # bytes *before* a filename is known — the compiler checksums a plugin input
 # to derive its content-addressed cache filename.
 
-proc appendRaw(s: var string; p: pointer; n: int) =
+func appendRaw(s: var string; p: pointer; n: int) =
   if n > 0:
     let old = s.len
     copyMem(cast[pointer](beginStore(s, old + n, old)), p, n)
-    # Writing at `old` is past the 7-byte inline prefix once the string is long,
-    # so `endStore` would recopy a prefix that did not change.
-    if old < 8:
-      endStore(s)
+    endStore(s, old)
 
-proc appendU64(s: var string; x: uint64) =
+func appendU64(s: var string; x: uint64) =
   var v = x
   appendRaw(s, addr v, 8)
 
-proc appendVarint(s: var string; x: uint64) =
+func appendVarint(s: var string; x: uint64) =
   var buf = default(array[maxVarIntLen, byte])
   let n = writeVu64(buf, x)
   appendRaw(s, addr buf[0], n)
 
-proc appendStr(s: var string; v: string) =
+func appendStr(s: var string; v: string) =
   appendVarint(s, uint64 v.len)
   if v.len > 0:
     appendRaw(s, cast[pointer](readRawData(v)), v.len)
@@ -322,7 +338,7 @@ proc storeToString*(b: var TokenBuf; dottedSuffix = ""): string =
   ## shares a pool with other buffers, the *entire* shared pool is written
   ## (still correct — ids stay dense and load reproduces them — but larger
   ## than this module needs). For a compact, self-contained result — and for
-  ## DETERMINISTIC bytes, which content-addressed callers require — build the
+  ## deterministic bytes, which content-addressed callers require — build the
   ## buffer against its own private pool. `dottedSuffix` is the self-module
   ## suffix used to decide which symbols are global (it gets the same
   ## compression as the text writer).
@@ -366,7 +382,7 @@ proc storeToString*(b: var TokenBuf; dottedSuffix = ""): string =
   # Patch the fixed-width header slot to point at the index.
   var io = uint64 indexOffset
   copyMem(cast[pointer](beginStore(result, result.len, MagicLen)), addr io, 8)
-  endStore(result)
+  endStore(result, MagicLen)
 
 proc storeToFile*(b: var TokenBuf; f: File; dottedSuffix = "") =
   ## Write `b` (token stream + pools + symbol index) to an already-open binary
@@ -391,7 +407,7 @@ proc checkMagic(f: File) =
 proc readIndex(f: File): seq[IndexEntry] =
   ## Read the self-contained index section (`nIndex` followed by the entries),
   ## assuming `f` is already positioned at its start.
-  let nIndex = int readVarint(f)
+  let nIndex = readCount(f)
   result = newSeq[IndexEntry](nIndex)
   for i in 0 ..< nIndex:
     let sym = SymId readVarint(f)
@@ -400,10 +416,10 @@ proc readIndex(f: File): seq[IndexEntry] =
     result[i] = IndexEntry(sym: sym, pos: pos, vis: IndexVis(v))
 
 proc loadIndexFromFile*(f: File): seq[IndexEntry] =
-  ## Read ONLY the symbol index, by following the header's `indexOffset` and
+  ## Read only the symbol index, by following the header's `indexOffset` and
   ## seeking straight to the trailing index section — the token block and pools
   ## are never touched. This is the binary analogue of `nifindexes` jumping to a
-  ## text NIF's `(.indexat …)` target. NOTE: each entry's `sym` is a `SymId`
+  ## text NIF's `(.indexat …)` target. Note: each entry's `sym` is a `SymId`
   ## that is only meaningful together with the buffer's `syms` pool, so a fully
   ## standalone consumer must also load that pool (or use the names another way).
   checkMagic(f)
@@ -419,13 +435,13 @@ proc loadIndex*(filename: string): seq[IndexEntry] =
 
 proc containsSym*(filename, name: string): bool =
   ## Cheap membership probe: does the `.bif` at `filename` reference the symbol
-  ## `name`? Reads ONLY the trailing symbol table — seeking past the (large) token
+  ## `name`? Reads only the trailing symbol table — seeking past the (large) token
   ## block and the tags/strings tables to reach `syms`, which it scans comparing
   ## just the equal-length entries. No token block is mapped and no pool `BiTable`
   ## is built, so a module that never mentions `name` is rejected far more cheaply
   ## than a full `load`.
   ##
-  ## NOTE: nothing calls this yet. It exists for a whole-project symbol query
+  ## Note: nothing calls this yet. It exists for a whole-project symbol query
   ## (`idetools.usages` is the candidate — it currently scans every file it is
   ## handed) and is covered by the self-test below, not by a consumer.
   ##
@@ -440,20 +456,20 @@ proc containsSym*(filename, name: string): bool =
     var m = default(array[MagicLen, char])
     if readBytes(f, addr m[0], MagicLen) != MagicLen or m != magic(): return false
     discard readU64(f)                  # indexOffset (fixed 8 bytes)
-    let tokenCount = int readVarint(f)
-    let nTags      = int readVarint(f)
-    let nStrings   = int readVarint(f)
-    let nSyms      = int readVarint(f)
+    let tokenCount = readCount(f, sizeof(NifToken))
+    let nTags      = readCount(f)
+    let nStrings   = readCount(f)
+    let nSyms      = readCount(f)
     discard readVarint(f)               # nFiles
     # Skip the alignment pad, the token block and the tags/strings tables to reach `syms`.
     let pad = tokenPad(int getPos(f))
     setPos(f, getPos(f) + int64(pad) + int64(tokenCount) * sizeof(NifToken))
     for _ in 1 .. nTags + nStrings:
-      let n = int readVarint(f)         # read length first, THEN skip the bytes
+      let n = readCount(f)              # read length first, then skip the bytes
       setPos(f, getPos(f) + n)
     # Scan the syms table; only entries of matching length can be `name`.
     for _ in 1 .. nSyms:
-      let n = int readVarint(f)
+      let n = readCount(f)
       if n == name.len:
         var s = newString(n)
         if n > 0:
@@ -468,7 +484,7 @@ proc containsSym*(filename, name: string): bool =
 
 proc loadFromFile*(f: File): BifModule =
   ## Read a `BifModule` (token buffer + symbol index) from an already-open binary
-  ## file. Always mints FRESH pools — see the INVARIANT in the module doc: the
+  ## file. Always mints fresh pools — see the invariant in the module doc: the
   ## raw token words embed pool ids that are only reproduced by interning into
   ## empty pools from id 1, so loading into a shared/pre-populated pool is
   ## deliberately not supported. Quits on a magic/version mismatch.
@@ -476,16 +492,16 @@ proc loadFromFile*(f: File): BifModule =
   checkMagic(f)
   discard readU64(f)               # indexOffset — only `loadIndex*` follows it;
                                    # a full load reaches the index sequentially.
-  let tokenCount = int readVarint(f)
-  let nTags      = int readVarint(f)
-  let nStrings   = int readVarint(f)
-  let nSyms      = int readVarint(f)
-  let nFiles     = int readVarint(f)
+  let tokenCount = readCount(f, sizeof(NifToken))
+  let nTags      = readCount(f)
+  let nStrings   = readCount(f)
+  let nSyms      = readCount(f)
+  let nFiles     = readCount(f)
   # Skip the alignment pad the writer inserted before the token block.
   let pad = tokenPad(int getPos(f))
   if pad > 0: setPos(f, getPos(f) + int64(pad))
 
-  result.buf = createTokenBuf(max(tokenCount, 16))   # fresh pools — see INVARIANT
+  result.buf = createTokenBuf(max(tokenCount, 16))   # fresh pools — see the invariant
   # token stream: read straight into the storage in one block.
   if tokenCount > 0:
     let dest = result.buf.growRawUninit(tokenCount)
@@ -503,7 +519,7 @@ proc loadFromFile*(f: File): BifModule =
   result.index = readIndex(f)
 
 # ── mmap-backed load (zero-copy token block) ────────────────────────────────
-# `load` maps the whole `.bif` with `vfs.vfsOpenMmap` and BORROWS its token block
+# `load` maps the whole `.bif` with `vfs.vfsOpenMmap` and borrows its token block
 # straight into the returned `TokenBuf` via `adoptForeignTokens` — no multi-hundred
 # -MB `readBuffer` into the heap. The pages are file-backed and read-only, so every
 # process that maps the same cache file shares one physical copy (the whole point
@@ -518,28 +534,55 @@ type
     pos: int       # cursor within [0, size)
     size: int
 
-proc rU64(r: var BifReader): uint64 =
+func rU64(r: var BifReader): uint64 =
   assert r.pos + 8 <= r.size, "bif: truncated header"
   result = cast[ptr uint64](r.base + uint(r.pos))[]
   r.pos += 8
 
-proc rVarint(r: var BifReader): uint64 =
+func rVarint(r: var BifReader): uint64 =
+  ## Decoded straight out of the mapping. The long forms carry their payload
+  ## big-endian, so one little-endian word load (when the file has eight bytes
+  ## left to over-read) plus a byte swap and a shift replaces the per-byte
+  ## branch chain; a byte-copy into a stack array first is half the decode
+  ## cost on the native backend, and clang nearly elides that copy.
   assert r.pos + 1 <= r.size, "bif: truncated varint"
-  let b0 = cast[ptr byte](r.base + uint(r.pos))[]
-  let n = varintLen(b0)
+  let p = cast[ptr UncheckedArray[byte]](r.base + uint(r.pos))
+  let b0 = p[0]
+  if b0 <= 240:
+    r.pos += 1
+    return uint64 b0
+  if b0 <= 248:
+    assert r.pos + 2 <= r.size, "bif: truncated varint"
+    r.pos += 2
+    return (uint64(p[0]) - 241) * 256 + uint64(p[1]) + 240
+  let n = int(b0) - 246          # total bytes, 3..9
   assert r.pos + n <= r.size, "bif: truncated varint"
-  var buf = default(array[maxVarIntLen, byte])
-  var i = 0
-  while i < n:
-    buf[i] = cast[ptr byte](r.base + uint(r.pos + i))[]
-    inc i
+  if r.pos + 9 <= r.size:
+    let x = cast[ptr uint64](cast[uint](p) + 1)[]
+    # the n-1 payload bytes are the most significant ones of the big-endian word
+    let be = byteSwap(x)
+    result = (be shr ((9 - n) * 8)) + (if n == 3: 2288'u64 else: 0'u64)
+  else:
+    var buf = default(array[maxVarIntLen, byte])
+    var i = 0
+    while i < n:
+      buf[i] = p[i]
+      inc i
+    result = 0'u64
+    discard readVu64(buf, result)
   r.pos += n
-  result = 0'u64
-  discard readVu64(buf, result)
 
-proc rStr(r: var BifReader): string =
-  let n = int rVarint(r)
-  assert r.pos + n <= r.size, "bif: truncated string"
+func rCount(r: var BifReader; elemSize = 1): int =
+  ## A count or length from the file, checked against the bytes that are left:
+  ## every element takes at least `elemSize` of them, so a larger count is a
+  ## corrupt file — and checked by division, not by `pos + n * elemSize`,
+  ## which a corrupt count would overflow.
+  let v = rVarint(r)
+  assert v <= uint64((r.size - r.pos) div elemSize), "bif: count exceeds file"
+  result = int(v)
+
+func rStr(r: var BifReader): string =
+  let n = rCount(r)
   # `newString(n)` zeros the payload that we immediately overwrite; GCC DSE's
   # that store, arkham emits both. `newStringOfCap` reserves without zeroing.
   result = newStringOfCap(n)
@@ -549,9 +592,9 @@ proc rStr(r: var BifReader): string =
     r.pos += n
 
 proc load*(filename: string): BifModule =
-  ## Read a `BifModule` from a binary `.bif` file, memory-mapping it and BORROWING
+  ## Read a `BifModule` from a binary `.bif` file, memory-mapping it and borrowing
   ## the token block (zero-copy — see `adoptForeignTokens`). Mints fresh pools (the
-  ## bif INVARIANT). The mapping stays resident for the process lifetime.
+  ## bif invariant). The mapping stays resident for the process lifetime.
   let blob = vfsOpenMmap(filename)          # left mapped for the buffer's lifetime
   var r = BifReader(base: cast[uint](blob.data), pos: 0, size: blob.size)
   block:                                    # magic
@@ -562,18 +605,19 @@ proc load*(filename: string): BifModule =
         quit "bif: bad magic / incompatible format or word size"
   r.pos = MagicLen
   discard rU64(r)                  # indexOffset — a full load reaches it linearly
-  let tokenCount = int rVarint(r)
-  let nTags      = int rVarint(r)
-  let nStrings   = int rVarint(r)
-  let nSyms      = int rVarint(r)
-  let nFiles     = int rVarint(r)
+  let tokenCount = rCount(r, sizeof(NifToken))
+  let nTags      = rCount(r)
+  let nStrings   = rCount(r)
+  let nSyms      = rCount(r)
+  let nFiles     = rCount(r)
   # Skip the alignment pad so the borrowed token block is NifToken-aligned. The
   # mapping's base is page-aligned, so aligning `r.pos` aligns the absolute address.
   r.pos += tokenPad(r.pos)
   # token block follows the varint header and is borrowed straight from the mapping.
   result = BifModule()
+  assert r.pos <= r.size and tokenCount <= (r.size - r.pos) div sizeof(NifToken),
+    "bif: truncated token block"
   let tokenBytes = tokenCount * sizeof(NifToken)
-  assert r.pos + tokenBytes <= r.size, "bif: truncated token block"
   result.buf = adoptForeignTokens(cast[pointer](r.base + uint(r.pos)), tokenCount)
   r.pos += tokenBytes
   # pools: append in stored (id) order so ids 1,2,… match the token refs. No
@@ -585,7 +629,7 @@ proc load*(filename: string): BifModule =
     discard result.buf.pool.symbols.addOrdered(symRecord(result.buf.pool, rStr(r)))
   for _ in 1 .. nFiles:   discard result.buf.pool.filenames.addOrdered(rStr(r))
   # symbol index (we are now positioned exactly at indexOffset).
-  let nIndex = int rVarint(r)
+  let nIndex = rCount(r)
   result.index = newSeq[IndexEntry](nIndex)
   for i in 0 ..< nIndex:
     let sym = SymId rVarint(r)
@@ -595,12 +639,12 @@ proc load*(filename: string): BifModule =
 
 # ── loading into caller-supplied pools ──────────────────────────────────────
 # `load` mints fresh pools because the stored token words carry raw pool ids
-# (see the INVARIANT). The compiler frontend cannot use that: it compares
+# (see the invariant). The compiler frontend cannot use that: it compares
 # `SymId`s for symbol identity, so all its buffers must share one `Pool` (and
 # one `TagPool`, since `kind` queries cast a `TagId` straight to a tag enum).
 #
 # `loadInto` bridges the two worlds. It maps the file's pools onto the caller's
-# — one `getOrIncl` per stored pool ENTRY, i.e. per distinct string, not per
+# — one `getOrIncl` per stored pool entry, i.e. per distinct string, not per
 # token — and then rewrites the token stream through those maps.
 #
 # Rewriting cannot be an in-place patch of the id fields: a `LineInfoLit` packs
@@ -706,7 +750,7 @@ type
     k: int                     ## entries resolved so far
     srcBase: uint              ## address of source token 0
 
-proc noteTagPos(t: var Translator; c: Cursor; destPos: int) =
+func noteTagPos(t: var Translator; c: Cursor; destPos: int) =
   ## Called just before the `TagLit` at `c` is re-emitted at `destPos`. Index
   ## entries point at the enclosing tag of a declaration, `buildIndex` records
   ## them in forward order, and this walk visits every tag in that same order —
@@ -803,7 +847,7 @@ proc remapInto(raw: var BifModule; pool: Pool; tags: TagPool;
                                  pos: t.newPos[i], vis: raw.index[i].vis)
 
 proc loadInto*(filename: string; pool: Pool; tags: TagPool): BifModule =
-  ## Read a `.bif` and translate it into the CALLER's pools, so the result can
+  ## Read a `.bif` and translate it into the caller's pools, so the result can
   ## share one `Pool`/`TagPool` with every other buffer of the run — which is
   ## what makes `SymId` equality a valid symbol-identity test across modules.
   ## The returned `index` is translated too (its `sym`s are caller-pool ids, its
@@ -825,6 +869,7 @@ proc loadFromFileInto*(f: File; pool: Pool; tags: TagPool): BifModule =
 # ── self-test ───────────────────────────────────────────────────────────────
 
 when isMainModule:
+  import std / os
   when defined(nimony):
     # Nimony's `system` has `assert` but not `doAssert`; the self-test wants an
     # always-on check, so provide the two arities it uses.
@@ -894,7 +939,7 @@ when isMainModule:
         src.addFloatLit 3.14
         src.addIdent "ident_name"
 
-    let tmp = "/tmp/bif_selftest.bif"
+    let tmp = getTempDir() / "bif_selftest.bif"
     store(src, tmp)
     var m = load(tmp)
     doAssert sameTokens(src, m.buf), "token streams differ after round-trip"
@@ -924,7 +969,7 @@ when isMainModule:
 
   block embedded_index:
     # A module-shaped buffer: a global exported def, a global hidden def, and a
-    # purely-local def (< 2 dots) which must NOT be indexed.
+    # purely-local def (< 2 dots) which must not be indexed.
     var src = createTokenBuf(16)
     let tStmts = src.tags.registerTag("stmts")
     let tSdef = src.tags.registerTag("sdef")
@@ -939,7 +984,7 @@ when isMainModule:
         src.addSymDef "loc.0"
         src.addIdent "x"
 
-    let tmp = "/tmp/bif_index_selftest.bif"
+    let tmp = getTempDir() / "bif_index_selftest.bif"
     store(src, tmp, dottedSuffix = ".mymod")
     var m = load(tmp)
     doAssert m.index.len == 2, "expected 2 global syms, got " & $m.index.len
@@ -1000,7 +1045,7 @@ when isMainModule:
 
   block remap_into_shared_pools:
     var src = buildModule("foo.3.mymod", "shared.1.othermod", "some/where.nim")
-    let tmp = "/tmp/bif_remap_selftest.bif"
+    let tmp = getTempDir() / "bif_remap_selftest.bif"
     store(src, tmp, dottedSuffix = ".mymod")
 
     # Pools that are already busy, so no id can line up by accident. The 200
@@ -1029,7 +1074,7 @@ when isMainModule:
     doAssert m.buf.len > src.len,
              "line infos did not widen — the remap path was not exercised"
 
-    # The point of the exercise: ids in the loaded buffer ARE the caller pool's
+    # The point of the exercise: ids in the loaded buffer are the caller pool's
     # ids, so `SymId` equality is a valid identity test against anything else
     # interned there.
     doAssert m.index.len == 1, "expected 1 global sym, got " & $m.index.len
@@ -1042,10 +1087,10 @@ when isMainModule:
     doAssert body.kind == SymbolDef
     doAssert symId(body, pool) == m.index[0].sym
 
-    # A second module translated into the SAME pools must agree on the symbol
+    # A second module translated into the same pools must agree on the symbol
     # they share — the relation the whole translation exists for.
     var src2 = buildModule("bar.7.other", "shared.1.othermod", "else/where.nim")
-    let tmp2 = "/tmp/bif_remap_selftest2.bif"
+    let tmp2 = getTempDir() / "bif_remap_selftest2.bif"
     store(src2, tmp2, dottedSuffix = ".other")
     var m2 = loadInto(tmp2, pool, tags)
     proc firstSymUse(mo: var BifModule): SymId =
@@ -1064,7 +1109,7 @@ when isMainModule:
     # …and the tag pools agree too, which is what makes `cursorTagId` castable.
     doAssert m2.buf.tags == tags
     # Guard against a vacuous comparator: two genuinely different modules must
-    # NOT compare equal.
+    # not compare equal.
     var d1 = src.beginRead()
     var d2 = m2.buf.beginRead()
     doAssert not sameTree(d1, d2), "sameTree does not detect a difference"
@@ -1074,7 +1119,7 @@ when isMainModule:
   block remap_identity_and_file_reader:
     # Empty target pools: the file's ids are reproduced exactly, so the token
     # stream is handed over untouched (and the mmap block is borrowed).
-    let tmp = "/tmp/bif_remap_selftest.bif"
+    let tmp = getTempDir() / "bif_remap_selftest.bif"
     let pool = newPool()
     let tags = newTagPool()
     var m = loadInto(tmp, pool, tags)
@@ -1086,7 +1131,7 @@ when isMainModule:
       doAssert m.index[i].pos == plain.index[i].pos
     doAssert m.buf.pool == pool
 
-    # The file (non-mmap) reader must reach the same result, and must NOT hand
+    # The file (non-mmap) reader must reach the same result, and must not hand
     # out a token block that dies with the temporary buffer.
     let pool2 = newPool()
     let tags2 = newTagPool()

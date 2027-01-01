@@ -298,7 +298,7 @@ proc acceptLoop() {.passive.} =
   while true:
     let c = s.accept()
     if c.isClosed: break                           # `s.close()` said stop
-    submit(delay(handle(c)), -1)
+    spawn handle(c)
 ```
 
 Same shape — a pull, no callbacks, `next` is `waitEvent` with the parsing done
@@ -331,7 +331,7 @@ escaped styles are the same code:
 
 ```nim
 c.respond(200, "hi")                    # inline
-submit(delay(finishLater(c, …)), -1)    # escaped, answers through the same proc
+spawn finishLater(c, …)                 # escaped, answers through the same proc
 ```
 
 ### What the driver is actually for
@@ -534,7 +534,7 @@ Two injection seams, both invisible to the code in §2:
 | `std/http/httpcoding` | content codings: `Accept-Encoding` negotiation, `readContent`. **Done** for gzip and deflate. |
 | `std/compress/*` | DEFLATE, gzip/zlib containers, CRC-32/Adler-32. Pure Nim, streaming both ways. No HTTP. **Done**. |
 | `std/httpserver` | the loop of §2, and the protocol rules above framing. **Done**. |
-| `std/httpclient` | the other direction, on `std/streamio` (#2635): `httpGet`/`httpPost`/`httpPut` return the body as a `Reader`. **Done** for one request per connection. |
+| `std/httpclient` | the other direction, on `std/streamio` (#2635): `httpGet`/`httpPost`/`httpPut` return the body as a `Reader`; `httpRequest` returns a response of any status, follows redirects (RFC 9110 §15.4) and takes a deadline that bounds everything up to the response head. **Done** for one request per connection. |
 
 Mirrors `std/ioring.nim` plus `std/ioring/`.
 
@@ -716,12 +716,15 @@ candidates that a byte compare settles — no hashing, and nothing that needs a
 
 Serializing keeps its `i`, because there it is not a restatement of where
 `dest` begins — it is the cursor a caller threads from one writer to the next.
-`write(dest, i, …) -> int` answers the index just past what it wrote, or
-`WriteFull`, **and passes a negative `i` through untouched**, so a head is
+`write(dest, i, …) -> int` answers the index just past what it wrote,
+`WriteFull` when `dest` does not have enough room, or `WriteBad` when the head
+itself is malformed (CR/LF/control byte in a value, non-token header name, bad
+request target), **and passes a negative `i` through untouched**, so a head is
 written as the chain it reads as and one test at the end of it says whether the
-whole thing fitted. Writers are all-or-nothing, so a refused call leaves nothing
-to unpick — the caller retries from the same `i` with more room, and `headLen`
-says exactly how much room that is, so the usual path never retries at all. Nothing is built in a temporary and copied
+whole thing succeeded. Writers are all-or-nothing, so a refused call leaves nothing
+to unpick — on `WriteFull` the caller retries from the same `i` with more room,
+and `headLen` says exactly how much room that is, so the usual path never retries
+at all. Nothing is built in a temporary and copied
 over: names are borrowed from the tag pool, values from the message's own
 pool, and integers are formatted straight into `dest`.
 

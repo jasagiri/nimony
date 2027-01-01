@@ -82,7 +82,7 @@ func readTlv(d: openArray[byte]; pos, limit: int; t: var Tlv): bool =
   ## One DER element at `pos`, which must end at or before `limit`. Only the
   ## definite length forms DER allows, and lengths below 2^24.
   result = false
-  if limit > d.len or pos < 0 or pos + 2 > limit: return
+  if limit > d.len or limit < 2 or pos < 0 or pos > limit - 2: return
   let tag = d[pos]
   let b = int(d[pos + 1])
   var p = pos + 2
@@ -343,7 +343,7 @@ func parseExtension(d: openArray[byte]; ext: Tlv; c: var Certificate): bool =
 
 func parseCertificate*(der: openArray[byte]; c: var Certificate): bool =
   ## Parses one DER certificate. Checks structure only — nothing here says
-  ## whether to TRUST it; that is `verifyChain`.
+  ## whether to trust it; that is `verifyChain`.
   result = false
   c = Certificate(der: @[], tbsStart: 0, tbsLen: 0, sigAlg: saUnknown,
                   signature: @[], issuer: @[], subject: @[], notBefore: 0,
@@ -496,7 +496,7 @@ func matchesHost*(c: Certificate; host: string): bool =
 
 # ------------------------------------------------------------- trust store --
 
-proc addPem*(store: var TrustStore; pem: string): int =
+func addPem*(store: var TrustStore; pem: string): int =
   ## Adds every certificate in a PEM bundle; returns how many parsed. Ones
   ## that do not parse are skipped: a system bundle may well carry a root
   ## with an algorithm this module does not speak.
@@ -504,7 +504,7 @@ proc addPem*(store: var TrustStore; pem: string): int =
     Begin = "-----BEGIN CERTIFICATE-----"
     End = "-----END CERTIFICATE-----"
   result = 0
-  var pos = 0
+  var pos: Natural = 0
   while true:
     let a = pem.find(Begin, pos)
     if a < 0: break
@@ -526,7 +526,7 @@ proc addPem*(store: var TrustStore; pem: string): int =
 
 const MaxChainDepth = 8
 
-proc validAt(c: Certificate; now: int64): bool {.inline.} =
+func validAt(c: Certificate; now: int64): bool {.inline.} =
   now >= c.notBefore and now <= c.notAfter
 
 proc verifyChain*(store: TrustStore; chain: openArray[Certificate]; host: string;
