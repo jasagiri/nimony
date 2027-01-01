@@ -112,7 +112,6 @@ proc scanStackArgArea(n: var Cursor; ctx: var GenContext; scope: sink Scope; acc
 proc pass2Proc*(n: var Cursor; ctx: var GenContext) =
   let oldScope = ctx.scope
   ctx.scope = newScope(oldScope)
-  let decl = n
 
   # `into` bounds the cursor to the proc's own children, so walking to the body
   # can never run into the following decls (the main module's buffer continues

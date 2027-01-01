@@ -24,7 +24,7 @@ proc externName(a: GenContext; ext: ExtProcInfo): string =
   for lib in a.imports:
     if lib.ordinal == ext.libOrdinal: return lib.name & result
 
-proc writePatch(a: var GenContext; outfile: string) =
+proc writePatch(a: var GenContext; outfile: string) {.canRaise.} =
   ## Not an image but the difference to a running one: the code, slots for the externs it
   ## calls, and the initial bytes of the globals the program does not have yet (the old
   ## ones record none). Everything has its address already, there are no sections.
