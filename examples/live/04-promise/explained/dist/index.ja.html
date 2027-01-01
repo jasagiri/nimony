@@ -96,17 +96,17 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   pause()
 </code></pre>
 <p>前の注文は前の手順で、新しい注文は新しい手順で終わる。混ざらない。</p>
-<pre><code> 10.86 | old recipe: bake, cool, pack
+<pre><code> 10.85 | old recipe: bake, cool, pack
  11.02   the changed source is saved
- 11.57 $ nifexec reload nimcache/n/prowzjoja1/prowzjoja1.asm.nif
-         applied in 539.2 ms (build 399.9 ms, link 134.6 ms, program stopped 4.6 ms)
+ 11.75 | old recipe: bake, cool, pack
+ 11.96 $ nifexec reload nimcache/n/prowzjoja1/prowzjoja1.asm.nif
+         applied in 928.6 ms (build 190.6 ms, link 81.1 ms, program stopped 1.5 ms)
          changed: takeOrder.0.prowzjoja1
          changed: order
          changed: order.0.prowzjoja1
          note: passive proc `order` changed: calls that are suspended now finish in the old version
          exit code 0
- 11.76 | old recipe: bake, cool, pack
- 12.67 | old recipe: bake, cool, pack
+ 12.65 | old recipe: bake, cool, pack
  14.37 | new recipe: mix, bake, glaze, pack
 </code></pre>
 <h2>なぜ続けられるか</h2>
@@ -115,7 +115,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <ul>
 <li>古いコードの場所は解放されない。</li>
 <li>待っている呼び出しが使う型は、別の名前を付けないと変えられない。</li>
-<li>出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは <code>maybeHotCodeReload</code> を呼んでいない。</li>
 </ul>
 <p>05 や 16 のような番号は、ほかの例を指す: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01〜14</a>、<a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15〜22</a>。</p>
 <h2>理解度チェック</h2>

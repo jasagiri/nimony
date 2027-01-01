@@ -50,7 +50,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <text x="30" y="218" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">2</text>
 <text x="96" y="70" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">1. 数えている</text>
 <line x1="80" y1="101" x2="92" y2="101" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">tick 18</text>
+<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">tick 17</text>
 <line x1="96" y1="126" x2="504" y2="126" stroke="#d0d7de"/>
 <text x="96" y="152" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">2. 表示を時計にする</text>
 <rect x="96" y="166" width="214.66" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -60,7 +60,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <path d="M48 208 L40 213 L48 218 Z" fill="#1a7f37"/>
 <text x="160" y="218" font-size="15" fill="#1a7f37" font-weight="700" xml:space="preserve">適用</text>
 <line x1="80" y1="243" x2="92" y2="243" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="248" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">clock 0:19</text>
+<text x="96" y="248" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">clock 0:20</text>
 </svg>
 <figcaption>上から下へ順に並べた手順と、途切れない 2 本の帯 (使っているコードと、データ)</figcaption></figure>
 <p>左の帯はコードで、数字は「これから呼ぶと、どの段のコードに届くか」。右の帯はデータ。どちらも、上から下まで動き続ける 1 つのプロセスのもの。</p>
@@ -90,21 +90,26 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   echo &quot;clock &quot;, hands()
 </code></pre>
 <p>同じプロセスのまま、数も続いている。替わったのはコードだけ。</p>
-<pre><code>  8.57 | tick 18
-  8.87 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
-         applied in 348.0 ms (build 298.5 ms, link 48.0 ms, program stopped 1.5 ms)
+<pre><code>  8.06 | tick 17
+  8.52   the changed source is saved
+  8.57 | tick 18
+  9.08 | clock 0:19
+  9.08 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
+         applied in 548.2 ms (build 192.2 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: show.0.clo8qd7k91
          exit code 0
-  9.07 | clock 0:19
   9.58 | clock 0:20
+ 10.08 | clock 0:21
 </code></pre>
 <h2>なぜ続けられるか</h2>
-<p>どの手続きも nop で始まる。差し替えは、新しいプログラムのコード全体を古いものの横に写し、古い手続きの nop を新しい版への jump に変える。ループの先頭にも nop があるので、<code>main</code> も次の周から新しいコードで続く。呼ぶ側を書き換える必要は無い。</p>
+<p>どの手続きも nop で始まる。差し替えは、新しいプログラムのコード全体を古いものの横に写し、古い手続きの nop を新しい版への jump に変える。それをするのは、<code>main</code> が <code>maybeHotCodeReload</code> の中で待っている間。<code>main</code> 自体は古いコードのまま続き、次に <code>show</code> を呼ぶと新しい版に着く。</p>
 <h2>どこまでできるか</h2>
 <ul>
 <li>既にある大域変数は値を保ち、モジュールの直下のコードはもう一度は走らない。<code>ticks</code> の初期値を書き換えても、動いているプログラムには届かない。</li>
-<li>実行中の呼び出しは、古いコードのまま最後まで進む。ただし、新しい版に移れるループの中なら、次の周から移る (03)。</li>
-<li>出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>実行中の呼び出しは、古いコードのまま最後まで進む。<code>main</code> のループも同じ (03)。</li>
+<li>2 秒以内に <code>maybeHotCodeReload</code> を呼ばないプログラムは替わらない。差し替えは断られる。</li>
+<li>出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは <code>maybeHotCodeReload</code> を呼んでいない。</li>
 </ul>
 <p>05 や 16 のような番号は、ほかの例を指す: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01〜14</a>、<a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15〜22</a>。</p>
 <h2>理解度チェック</h2>
@@ -117,7 +122,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <details><summary>答え</summary>無い。古い <code>show</code> を呼んでも、先頭の jump で新しい <code>show</code> に着く。</details><ol start="3">
 <li>返事には合計の時間と、括弧の中に内訳が 3 つ出ている。プログラムが止まっていたのは、内訳のどれか。</li>
 </ol>
-<details><summary>答え</summary>最後の <code>program stopped</code> だけ。コンパイルとリンクの間も、プログラムは動き続けている。</details><h2>動かしてみる</h2>
+<details><summary>答え</summary>最後の <code>program stopped</code> だけ。コンパイルとリンクの間も、プログラムは動き続けている。内訳の合計が全体に届かない分は、<code>maybeHotCodeReload</code> が呼ばれるのを待った時間。</details><h2>動かしてみる</h2>
 <p>Linux x86-64 か macOS arm64 で、Nim・C コンパイラ・git・curl を使う:</p>
 <pre><code>git clone -b live-examples https://github.com/jasagiri/nimony
 cd nimony

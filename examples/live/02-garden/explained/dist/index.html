@@ -52,7 +52,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <text x="30" y="360" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">3</text>
 <text x="96" y="70" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">1. Two plants grow</text>
 <line x1="80" y1="101" x2="92" y2="101" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">fern 28, rose 82</text>
+<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">fern 27, rose 79</text>
 <line x1="96" y1="126" x2="504" y2="126" stroke="#d0d7de"/>
 <text x="96" y="152" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">2. Add a color, before the height</text>
 <rect x="96" y="166" width="124.36" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -72,8 +72,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <path d="M48 350 L40 355 L48 360 Z" fill="#1a7f37"/>
 <text x="160" y="360" font-size="15" fill="#1a7f37" font-weight="700" xml:space="preserve">applied</text>
 <line x1="80" y1="385" x2="92" y2="385" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="390" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">fern red 68 with 1 fruits, rose red 202 with</text>
-<text x="96" y="410" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">  1 fruits</text>
+<text x="96" y="390" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">fern red 66 with 2 fruits, rose red 196 with</text>
+<text x="96" y="410" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">  2 fruits</text>
 </svg>
 <figcaption>The steps from top to bottom, beside two lanes that never break: the code in use and the data</figcaption></figure>
 <p>The left lane is the code: the number is the step whose code new calls reach. The right lane is the data. Both belong to one process, which runs from top to bottom.</p>
@@ -110,10 +110,11 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   $p.color &amp; &quot; &quot; &amp; $p.height
 </code></pre>
 <p>The heights were carried over by name. The plants grow on.</p>
-<pre><code>  9.19 | fern 28, rose 82
-  9.84 | fern green 29, rose green 85
-  9.84 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
-         applied in 814.7 ms (build 278.3 ms, link 111.1 ms, program stopped 425.2 ms)
+<pre><code>  8.89 | fern 27, rose 79
+  9.03   the changed source is saved
+  9.29 | fern green 28, rose green 82
+  9.29 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
+         applied in 255.5 ms (build 149.8 ms, link 30.0 ms, program stopped 40.8 ms)
          changed: day.0.garry91ny1
          changed: grow.0.garry91ny1
          changed: draw.0.garry91ny1
@@ -121,8 +122,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
          note: global variable `fern.0.garry91ny1` has a new layout and keeps its value; new: `color.0`
          note: global variable `rose.0.garry91ny1` has a new layout and keeps its value; new: `color.0`
          exit code 0
- 10.20 | fern yellow 30, rose green 88
- 10.55 | fern yellow 31, rose green 91
+  9.65 | fern green 29, rose green 85
+ 10.01 | fern yellow 30, rose green 88
 </code></pre>
 <h3>3. Add fruits, change the order</h3>
 <p>Once more: fruits, and another order of the fields.</p>
@@ -138,9 +139,11 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   $p.color &amp; &quot; &quot; &amp; $p.height &amp; &quot; with &quot; &amp; $p.fruits &amp; &quot; fruits&quot;
 </code></pre>
 <p>Height and color are kept, though <code>fruits</code> now stands where <code>color</code> was.</p>
-<pre><code> 23.30 | fern red 67, rose red 199
- 23.64 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
-         applied in 774.6 ms (build 385.1 ms, link 57.2 ms, program stopped 332.0 ms)
+<pre><code> 22.16 | fern red 64, rose red 190
+ 22.31   the changed source is saved
+ 22.55 | fern red 65 with 1 fruits, rose red 193 with 1 fruits
+ 22.56 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
+         applied in 235.3 ms (build 142.6 ms, link 30.9 ms, program stopped 40.5 ms)
          changed: day.0.garry91ny1
          changed: grow.0.garry91ny1
          changed: draw.0.garry91ny1
@@ -148,8 +151,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
          note: global variable `fern.0.garry91ny1` has a new layout and keeps its value; new: `fruits.0`
          note: global variable `rose.0.garry91ny1` has a new layout and keeps its value; new: `fruits.0`
          exit code 0
- 23.66 | fern red 68 with 1 fruits, rose red 202 with 1 fruits
- 24.01 | fern red 69 with 2 fruits, rose red 205 with 2 fruits
+ 22.91 | fern red 66 with 2 fruits, rose red 196 with 2 fruits
+ 23.27 | fern red 67 with 3 fruits, rose red 199 with 3 fruits
 </code></pre>
 <h2>Why it goes on</h2>
 <p><code>nifexec</code> stops the program and looks for a moment when no address of the old place is in the registers, the stacks, the globals or the heap. Then it copies the fields and lets the program go on. Reading all that memory is why the program stands still longer than in 01.</p>
@@ -157,7 +160,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <ul>
 <li>Values behind a <code>ref</code> or in a <code>seq</code> cannot be found that way, so the same change is refused for them (05). 06 and 14 show two ways around it.</li>
 <li>If no such moment comes within two seconds, the reload is refused. The loop in <code>main</code> must not hold a <code>Plant</code> in a local variable.</li>
-<li>The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call <code>maybeHotCodeReload</code>.</li>
 </ul>
 <p>Numbers such as 05 or 16 are other examples: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01 to 14</a>, <a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15 to 22</a>.</p>
 <h2>Check yourself</h2>

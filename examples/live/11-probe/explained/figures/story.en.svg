@@ -11,7 +11,7 @@
 <text x="30" y="332" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">3</text>
 <text x="96" y="70" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">1. Some requests are slow</text>
 <line x1="80" y1="101" x2="92" y2="101" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 38</text>
+<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 36</text>
 <line x1="96" y1="126" x2="504" y2="126" stroke="#d0d7de"/>
 <text x="96" y="152" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">2. Put a probe in</text>
 <rect x="96" y="166" width="304.96" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -28,5 +28,5 @@
 <path d="M48 322 L40 327 L48 332 Z" fill="#1a7f37"/>
 <text x="160" y="332" font-size="15" fill="#1a7f37" font-weight="700" xml:space="preserve">applied</text>
 <line x1="80" y1="357" x2="92" y2="357" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="362" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 88</text>
+<text x="96" y="362" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 86</text>
 </svg>

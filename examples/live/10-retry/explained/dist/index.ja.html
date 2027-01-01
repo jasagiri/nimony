@@ -86,20 +86,24 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <pre><code class="language-diff">&gt;   if job.startsWith(&quot;a dozen &quot;): return 12
 </code></pre>
 <p>待っていた仕事が、新しいコードで済んだ。ほかの 3 件を数え直してはいない。</p>
-<pre><code> 10.08 | total 12, waiting 1
- 10.08 $ nifexec reload nimcache/n/retmpr8ra1/retmpr8ra1.asm.nif
-         applied in 558.2 ms (build 426.4 ms, link 130.7 ms, program stopped 1.1 ms)
+<pre><code>  9.11 | total 12, waiting 1
+  9.52   the changed source is saved
+  9.62 | total 12, waiting 1
+ 10.13 | total 24, waiting 0
+ 10.13 $ nifexec reload nimcache/n/retmpr8ra1/retmpr8ra1.asm.nif
+         applied in 599.7 ms (build 180.5 ms, link 35.7 ms, program stopped 0.6 ms)
          changed: count.0.retmpr8ra1
          exit code 0
- 10.58 | total 24, waiting 0
- 11.09 | total 24, waiting 0
+ 10.63 | total 24, waiting 0
+ 11.13 | total 24, waiting 0
 </code></pre>
 <h2>なぜ続けられるか</h2>
 <p><code>work</code> は、<code>count</code> が読めなかった仕事を <code>waiting</code> に戻し、次の周にまた試す。だから差し替えのあとに何かを始め直す必要はない。次の周が、新しい <code>count</code> を呼ぶだけ。</p>
 <h2>どこまでできるか</h2>
 <ul>
 <li>差し替えが仕事をやり直すことはない。もう一度試したいものは、プログラムが残しておく。</li>
-<li>出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは <code>maybeHotCodeReload</code> を呼んでいない。</li>
 </ul>
 <p>05 や 16 のような番号は、ほかの例を指す: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01〜14</a>、<a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15〜22</a>。</p>
 <h2>理解度チェック</h2>

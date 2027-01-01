@@ -33,45 +33,51 @@ This is how it writes the missing line and reloads itself:
 ```nim
     let source = readFile(paramStr(2))
     writeFile paramStr(2), source.replace(place, "  of '" & op & "': $(a " & op & " b)\n" & place)
-    let (said, code) = execCmdEx(quoteShell(paramStr(1)) & " reload " &
-                                 quoteShell(paramStr(0).changeFileExt("asm.nif")))
-    echo said.splitLines[0]
-    result = code == 0
+    let p = startProcess(paramStr(1), args = ["reload", paramStr(0).changeFileExt("asm.nif")],
+                         options = {poUsePath, poStdErrToStdOut})
+    # The code changes in this loop, while the program waits for its own reload.
+    while p.running:
+      maybeHotCodeReload()
+      sleep 1
+    echo p.outputStream.readLine
+    result = p.peekExitCode == 0
+    p.close
 ```
 
 <!-- source: recorded.txt -->
 ```
-  2.50 | 6 * 7: I cannot do that yet
-  5.51 | applied in 484.6 ms (build 357.3 ms, link 124.4 ms, program stopped 2.9 ms)
-  7.02 | 6 * 7 = 42 (answer 2)
+  2.51 | 6 * 7: I cannot do that yet
+  5.32 | applied in 284.8 ms (build 207.7 ms, link 74.7 ms, program stopped 0.9 ms)
+  6.83 | 6 * 7 = 42 (answer 2)
 ```
 
 ### 3. The same for minus
 
 <!-- source: recorded.txt -->
 ```
-  9.52 | 9 - 4: I cannot do that yet
- 12.63 | applied in 584.9 ms (build 343.8 ms, link 238.7 ms, program stopped 2.4 ms)
- 14.13 | 9 - 4 = 5 (answer 3)
+  9.34 | 9 - 4: I cannot do that yet
+ 12.15 | applied in 287.3 ms (build 209.3 ms, link 75.6 ms, program stopped 0.8 ms)
+ 13.66 | 9 - 4 = 5 (answer 3)
 ```
 
 ### 4. Now it knows both
 
 <!-- source: recorded.txt -->
 ```
- 16.63 | 5 * 5 = 25 (answer 4)
- 19.14 | answers: 5 42 5 25
+ 16.16 | 5 * 5 = 25 (answer 4)
+ 18.67 | answers: 5 42 5 25
 ```
 
 ## Why it goes on
 
-While the program waits for the command it has started, its code is replaced. The line it writes is fixed in the program and stands for what a person or a model would write.
+While the program waits for the command it has started, it calls `maybeHotCodeReload` again and again, and there its code is replaced. If it only waited, the reload would be refused. The line it writes is fixed in the program and stands for what a person or a model would write.
 
 ## Where it ends
 
 - What is written here runs in the program at once. With lines from a model, check them first.
 - If the reload fails, `learn` returns `false` and the answer stays empty.
-- The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. Times and counts differ from run to run.
+- The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. Times and counts differ from run to run.
+- The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call `maybeHotCodeReload`.
 
 Numbers such as 05 or 16 are other examples: [01 to 14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live), [15 to 22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263).
 

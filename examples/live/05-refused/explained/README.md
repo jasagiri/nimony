@@ -39,14 +39,16 @@ It does not compile. The program runs on.
 
 <!-- source: recorded.txt -->
 ```
-  6.55 | one: 14
-  6.64 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+  6.08 | one: 13
+  6.51   the changed source is saved
+  6.58 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
          the build failed, the program runs on unchanged
          refused.nim(11, 17) Error: undeclared field: 'length' for type seq[ref Coin.Obj not nil]
-         [left out here: 2 lines with the commands of the build]
+         FAILURE: /private/tmp/claude-501/s/243663955114/scratchpad/rectree/bin/nifmake --base:. -j run --done:0,50 nimcache/ref8smyu.build.nif
+         [left out here: 1 lines with the commands of the build]
          exit code 1
-  7.05 | one: 15
-  7.55 | one: 16
+  6.58 | one: 14
+  7.09 | one: 15
 ```
 
 ### 3. A field for coins on the heap
@@ -68,13 +70,14 @@ Refused, with the reason. Nothing is broken, nothing is lost.
 
 <!-- source: recorded.txt -->
 ```
- 14.60 | one: 30
- 14.65   the changed source is saved
- 15.05 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+ 14.18 | one: 29
+ 14.60   the changed source is saved
+ 14.68 | one: 30
+ 14.81 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
          refused: type `Coin.Obj.0.ref8smyu` changed: field `shiny.0` is new. There can be values of it on the heap, as the program has a `ref` to it
          exit code 3
- 15.10 | one: 31
- 15.61 | one: 32
+ 15.18 | one: 31
+ 15.69 | one: 32
 ```
 
 ### 4. A change that can be done
@@ -94,13 +97,16 @@ It applies, and the purse is still full.
 
 <!-- source: recorded.txt -->
 ```
- 24.67 | one: 50
- 24.92 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
-         applied in 356.9 ms (build 304.2 ms, link 51.1 ms, program stopped 1.6 ms)
+ 23.82 | one: 48
+ 24.32   the changed source is saved
+ 24.33 | one: 49
+ 24.83 | one: 250
+ 24.84 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+         applied in 506.7 ms (build 140.2 ms, link 30.8 ms, program stopped 1.2 ms)
          changed: earn.0.ref8smyu
          exit code 0
- 25.17 | one: 255
- 25.68 | one: 260
+ 25.33 | one: 255
+ 25.84 | one: 260
 ```
 
 ## Why it goes on
@@ -111,7 +117,8 @@ The new version is compiled first; that finds the typo. Then the types of the ol
 
 - It is refused because such values can exist. Whether there are any at the moment is not looked at.
 - The type can still change: under a new name with a conversion (14), or in the REPL (06).
-- The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call `maybeHotCodeReload`.
 
 Numbers such as 05 or 16 are other examples: [01 to 14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live), [15 to 22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263).
 

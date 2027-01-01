@@ -43,17 +43,17 @@
 
 <!-- source: recorded.txt -->
 ```
- 10.86 | old recipe: bake, cool, pack
+ 10.85 | old recipe: bake, cool, pack
  11.02   the changed source is saved
- 11.57 $ nifexec reload nimcache/n/prowzjoja1/prowzjoja1.asm.nif
-         applied in 539.2 ms (build 399.9 ms, link 134.6 ms, program stopped 4.6 ms)
+ 11.75 | old recipe: bake, cool, pack
+ 11.96 $ nifexec reload nimcache/n/prowzjoja1/prowzjoja1.asm.nif
+         applied in 928.6 ms (build 190.6 ms, link 81.1 ms, program stopped 1.5 ms)
          changed: takeOrder.0.prowzjoja1
          changed: order
          changed: order.0.prowzjoja1
          note: passive proc `order` changed: calls that are suspended now finish in the old version
          exit code 0
- 11.76 | old recipe: bake, cool, pack
- 12.67 | old recipe: bake, cool, pack
+ 12.65 | old recipe: bake, cool, pack
  14.37 | new recipe: mix, bake, glaze, pack
 ```
 
@@ -65,7 +65,8 @@
 
 - 古いコードの場所は解放されない。
 - 待っている呼び出しが使う型は、別の名前を付けないと変えられない。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

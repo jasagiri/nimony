@@ -4,24 +4,24 @@
    "name": "diff2",
    "cmd": "diff ../step1.nim ../step2.nim; true",
    "expect": [
-    "> proc singBass(p: pointer) {.nimcall.} =",
-    ">   while true:"
+    "> proc bassVerse() = atomicStore(bass, 1)",
+    "> proc singBass(p: pointer) {.nimcall.} ="
    ]
   },
   {
    "name": "diff3",
    "cmd": "diff ../step2.nim ../step3.nim; true",
    "expect": [
-    "<     atomicStore(alto, 1)",
-    ">     atomicStore(alto, 2)"
+    "< proc altoVerse() = atomicStore(alto, 1)",
+    "> proc altoVerse() = atomicStore(alto, 2)"
    ]
   },
   {
    "name": "diff4",
    "cmd": "diff ../step3.nim ../step4.nim; true",
    "expect": [
-    "<     atomicStore(bass, 1)",
-    ">     atomicStore(bass, 2)"
+    "< proc bassVerse() = atomicStore(bass, 1)",
+    "> proc bassVerse() = atomicStore(bass, 2)"
    ]
   }
  ]

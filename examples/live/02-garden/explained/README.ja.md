@@ -46,10 +46,11 @@
 
 <!-- source: recorded.txt -->
 ```
-  9.19 | fern 28, rose 82
-  9.84 | fern green 29, rose green 85
-  9.84 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
-         applied in 814.7 ms (build 278.3 ms, link 111.1 ms, program stopped 425.2 ms)
+  8.89 | fern 27, rose 79
+  9.03   the changed source is saved
+  9.29 | fern green 28, rose green 82
+  9.29 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
+         applied in 255.5 ms (build 149.8 ms, link 30.0 ms, program stopped 40.8 ms)
          changed: day.0.garry91ny1
          changed: grow.0.garry91ny1
          changed: draw.0.garry91ny1
@@ -57,8 +58,8 @@
          note: global variable `fern.0.garry91ny1` has a new layout and keeps its value; new: `color.0`
          note: global variable `rose.0.garry91ny1` has a new layout and keeps its value; new: `color.0`
          exit code 0
- 10.20 | fern yellow 30, rose green 88
- 10.55 | fern yellow 31, rose green 91
+  9.65 | fern green 29, rose green 85
+ 10.01 | fern yellow 30, rose green 88
 ```
 
 ### 3. 実を足し、順番も変える
@@ -83,9 +84,11 @@
 
 <!-- source: recorded.txt -->
 ```
- 23.30 | fern red 67, rose red 199
- 23.64 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
-         applied in 774.6 ms (build 385.1 ms, link 57.2 ms, program stopped 332.0 ms)
+ 22.16 | fern red 64, rose red 190
+ 22.31   the changed source is saved
+ 22.55 | fern red 65 with 1 fruits, rose red 193 with 1 fruits
+ 22.56 $ nifexec reload nimcache/n/garry91ny1/garry91ny1.asm.nif
+         applied in 235.3 ms (build 142.6 ms, link 30.9 ms, program stopped 40.5 ms)
          changed: day.0.garry91ny1
          changed: grow.0.garry91ny1
          changed: draw.0.garry91ny1
@@ -93,8 +96,8 @@
          note: global variable `fern.0.garry91ny1` has a new layout and keeps its value; new: `fruits.0`
          note: global variable `rose.0.garry91ny1` has a new layout and keeps its value; new: `fruits.0`
          exit code 0
- 23.66 | fern red 68 with 1 fruits, rose red 202 with 1 fruits
- 24.01 | fern red 69 with 2 fruits, rose red 205 with 2 fruits
+ 22.91 | fern red 66 with 2 fruits, rose red 196 with 2 fruits
+ 23.27 | fern red 67 with 3 fruits, rose red 199 with 3 fruits
 ```
 
 ## なぜ続けられるか
@@ -105,7 +108,8 @@
 
 - `ref` の先や `seq` の中の値は、この方法では見つけられない。その場合は断られる (05)。抜け道は 06 と 14 にある。
 - 2 秒待ってもその瞬間が来なければ断られる。`main` のループの中で、`Plant` を手元の変数に持ち続けてはいけない。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

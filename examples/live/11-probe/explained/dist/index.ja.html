@@ -52,7 +52,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <text x="30" y="332" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">3</text>
 <text x="96" y="70" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">1. 遅い要求がある</text>
 <line x1="80" y1="101" x2="92" y2="101" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 38</text>
+<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 36</text>
 <line x1="96" y1="126" x2="504" y2="126" stroke="#d0d7de"/>
 <text x="96" y="152" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">2. 調べるコードを入れる</text>
 <rect x="96" y="166" width="304.96" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -69,7 +69,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <path d="M48 322 L40 327 L48 332 Z" fill="#1a7f37"/>
 <text x="160" y="332" font-size="15" fill="#1a7f37" font-weight="700" xml:space="preserve">適用</text>
 <line x1="80" y1="357" x2="92" y2="357" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="362" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 88</text>
+<text x="96" y="362" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 86</text>
 </svg>
 <figcaption>上から下へ順に並べた手順と、途切れない 2 本の帯 (使っているコードと、データ)</figcaption></figure>
 <p>左の帯はコードで、数字は「これから呼ぶと、どの段のコードに届くか」。右の帯はデータ。どちらも、上から下まで動き続ける 1 つのプロセスのもの。</p>
@@ -99,19 +99,21 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;     if slow.len == 3: echo &quot;slow ones, modulo 7: &quot;, slow[0], &quot; &quot;, slow[1], &quot; &quot;, slow[2]
 </code></pre>
 <p>遅い要求を集める。どれも、番号を 7 で割ると 3 余る。</p>
-<pre><code>  9.39 | served 38
-  9.45 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
-         applied in 432.6 ms (build 377.1 ms, link 54.0 ms, program stopped 1.5 ms)
+<pre><code>  8.99 | served 36
+  9.02   the changed source is saved
+  9.24 | served 37
+  9.24 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
+         applied in 218.8 ms (build 149.8 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: `ini.0.probc0a6t1
          changed: handle.0.probc0a6t1
          note: new global variable `slow.0.probc0a6t1` starts zeroed: it has no constant initial value, and module-level code does not run again
          note: module-level code of `probc0a6t1` is not what this program ran when it started, and does not run again
          exit code 0
-  9.64 | served 39
-  9.89 | served 40
+  9.50 | served 38
+  9.76 | served 39
 </code></pre>
-<pre><code> 14.45 | served 58
- 14.71 | slow ones, modulo 7: 3 3 3
+<pre><code> 12.86 | served 51
+ 13.11 | slow ones, modulo 7: 3 3 3
 </code></pre>
 <h3>3. 外す</h3>
 <p>表示を外す。</p>
@@ -122,14 +124,17 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &lt;     if slow.len == 3: echo &quot;slow ones, modulo 7: &quot;, slow[0], &quot; &quot;, slow[1], &quot; &quot;, slow[2]
 </code></pre>
 <p>番号は続いている。一度も再起動していない。</p>
-<pre><code> 21.84 | served 87
- 22.01 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
-         applied in 535.1 ms (build 469.6 ms, link 64.1 ms, program stopped 1.4 ms)
+<pre><code> 21.05 | served 83
+ 21.26   the changed source is saved
+ 21.31 | served 84
+ 21.57 | served 85
+ 21.57 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
+         applied in 301.0 ms (build 142.9 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: `ini.0.probc0a6t1
          changed: handle.0.probc0a6t1
          exit code 0
- 22.10 | served 88
- 22.35 | served 89
+ 21.82 | served 86
+ 22.08 | served 87
 </code></pre>
 <h2>なぜ続けられるか</h2>
 <p>調べるコードは、遅い要求 3 件の番号を 7 で割った余りを取っておき、1 度だけ表示する。どれも 3 なので、遅さは偶然ではない。問題の起きているプログラムそのものを、今の状態のまま測れる。</p>
@@ -137,7 +142,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <ul>
 <li>入れたコードも普通のコードなので、まちがいがあれば、動いているプログラムのまちがいになる。</li>
 <li><code>slow</code> は step 3 のあともメモリーに残る。同じコードをもう一度入れても、もう 3 件あるので何も出ない。そのときは変数の名前を変える。</li>
-<li>出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは <code>maybeHotCodeReload</code> を呼んでいない。</li>
 </ul>
 <p>05 や 16 のような番号は、ほかの例を指す: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01〜14</a>、<a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15〜22</a>。</p>
 <h2>理解度チェック</h2>

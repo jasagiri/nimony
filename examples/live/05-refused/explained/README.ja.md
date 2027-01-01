@@ -39,14 +39,16 @@
 
 <!-- source: recorded.txt -->
 ```
-  6.55 | one: 14
-  6.64 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+  6.08 | one: 13
+  6.51   the changed source is saved
+  6.58 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
          the build failed, the program runs on unchanged
          refused.nim(11, 17) Error: undeclared field: 'length' for type seq[ref Coin.Obj not nil]
-         [left out here: 2 lines with the commands of the build]
+         FAILURE: /private/tmp/claude-501/s/243663955114/scratchpad/rectree/bin/nifmake --base:. -j run --done:0,50 nimcache/ref8smyu.build.nif
+         [left out here: 1 lines with the commands of the build]
          exit code 1
-  7.05 | one: 15
-  7.55 | one: 16
+  6.58 | one: 14
+  7.09 | one: 15
 ```
 
 ### 3. ヒープのコインに欄を足す
@@ -68,13 +70,14 @@
 
 <!-- source: recorded.txt -->
 ```
- 14.60 | one: 30
- 14.65   the changed source is saved
- 15.05 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+ 14.18 | one: 29
+ 14.60   the changed source is saved
+ 14.68 | one: 30
+ 14.81 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
          refused: type `Coin.Obj.0.ref8smyu` changed: field `shiny.0` is new. There can be values of it on the heap, as the program has a `ref` to it
          exit code 3
- 15.10 | one: 31
- 15.61 | one: 32
+ 15.18 | one: 31
+ 15.69 | one: 32
 ```
 
 ### 4. できる変更
@@ -94,13 +97,16 @@
 
 <!-- source: recorded.txt -->
 ```
- 24.67 | one: 50
- 24.92 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
-         applied in 356.9 ms (build 304.2 ms, link 51.1 ms, program stopped 1.6 ms)
+ 23.82 | one: 48
+ 24.32   the changed source is saved
+ 24.33 | one: 49
+ 24.83 | one: 250
+ 24.84 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+         applied in 506.7 ms (build 140.2 ms, link 30.8 ms, program stopped 1.2 ms)
          changed: earn.0.ref8smyu
          exit code 0
- 25.17 | one: 255
- 25.68 | one: 260
+ 25.33 | one: 255
+ 25.84 | one: 260
 ```
 
 ## なぜ続けられるか
@@ -111,7 +117,8 @@
 
 - 断る理由は「ありうる」こと。今そういう値が本当にあるかまでは調べない。
 - 型を変える道はある。別の名前の型を足して移す (14) か、REPL を使う (06)。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

@@ -92,27 +92,30 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   age &gt;= 18 and amount &lt; 100
 </code></pre>
 <p>Ten at a time are asked again. One of them is decided differently now.</p>
-<pre><code>  8.89 | 40 cases, rules 1
-  8.95 $ nifexec reload nimcache/n/reprju7tb1/reprju7tb1.asm.nif
-         applied in 418.9 ms (build 342.1 ms, link 75.7 ms, program stopped 1.1 ms)
+<pre><code>  8.13 | 40 cases, rules 1
+  8.52   the changed source is saved
+  8.54 | 40 cases, rules 1
+  8.94 | rules 2: asked 10 again, 0 changed
+  8.94 $ nifexec reload nimcache/n/reprju7tb1/reprju7tb1.asm.nif
+         applied in 414.8 ms (build 147.2 ms, link 32.3 ms, program stopped 1.3 ms)
          changed: step.0.reprju7tb1
          changed: allowed.0.reprju7tb1
          changed: decide.0.reprju7tb1
          changed: review.0.reprju7tb1
          exit code 0
-  9.29 | rules 2: asked 10 again, 0 changed
-  9.69 | rules 2: asked 10 again, 0 changed
- 10.09 | age 30, amount 100: true -&gt; false
+  9.34 | rules 2: asked 10 again, 0 changed
+  9.74 | age 30, amount 100: true -&gt; false
 </code></pre>
-<pre><code> 10.50 | rules 2: asked 10 again, 0 changed
- 10.90 | 40 cases, rules 2
+<pre><code> 10.15 | rules 2: asked 10 again, 0 changed
+ 10.56 | 40 cases, rules 2
 </code></pre>
 <h2>Why it goes on</h2>
 <p><code>review</code> compares the number in each case with <code>rules</code> and asks up to ten outdated cases per round, so that no single round takes long. New cases are decided once none is outdated. Of the cases it prints only those that are decided differently now, and one line of totals per round.</p>
 <h2>Where it ends</h2>
 <ul>
 <li>Somebody has to raise <code>rules</code> with every change of <code>allowed</code>. If it is forgotten, the old answers stay and nothing says so.</li>
-<li>The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call <code>maybeHotCodeReload</code>.</li>
 </ul>
 <p>Numbers such as 05 or 16 are other examples: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01 to 14</a>, <a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15 to 22</a>.</p>
 <h2>Check yourself</h2>

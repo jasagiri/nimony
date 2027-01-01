@@ -1,13 +1,13 @@
 {
  "labels": [
   "1. 遅い要求がある",
-  "served 38",
+  "served 36",
   "2. 調べるコードを入れる",
   "if result > 50 and slow.len < 3:",
   "適用",
   "slow ones, modulo 7: 3 3 3",
   "3. 外す",
-  "served 88",
+  "served 86",
   "コード",
   "データ"
  ]

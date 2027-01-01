@@ -36,15 +36,19 @@ sin を近似する式を探す。誤差が出る。標本の準備は、何分�
 
 <!-- source: recorded.txt -->
 ```
-  7.05 | error 158529, prepared 1 time
-  7.15 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
+  6.59 | error 158529, prepared 1 time
+  7.03   the changed source is saved
+  7.09 | error 158529, prepared 1 time
+  7.17 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
          the build failed, the program runs on unchanged
          proposals.nim(8, 9) Error: Type mismatch at [position]
          x ^ 3
-         [left out here: 3 lines with the commands of the build]
+         [1] expected: int64 but got: float64 (declared in /private/tmp/claude-501/s/243663955114/scratchpad/rectree/lib/std/system.nim(669, 1))
+         FAILURE: /private/tmp/claude-501/s/243663955114/scratchpad/rectree/bin/nifmake --base:. -j run --done:0,50 nimcache/pro0hpm831.build.nif
+         [left out here: 1 lines with the commands of the build]
          exit code 1
-  7.56 | error 158529, prepared 1 time
-  8.06 | error 158529, prepared 1 time
+  7.60 | error 158529, prepared 1 time
+  8.10 | error 158529, prepared 1 time
 ```
 
 ### 3. 書き方を変える
@@ -61,14 +65,15 @@ sin を近似する式を探す。誤差が出る。標本の準備は、何分�
 
 <!-- source: recorded.txt -->
 ```
- 14.10 | error 158529, prepared 1 time
- 14.16   the changed source is saved
- 14.53 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
-         applied in 357.9 ms (build 307.7 ms, link 49.1 ms, program stopped 1.1 ms)
+ 14.17 | error 158529, prepared 1 time
+ 14.19   the changed source is saved
+ 14.68 | error 8137, prepared 1 time
+ 14.68 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
+         applied in 478.6 ms (build 282.1 ms, link 48.8 ms, program stopped 1.1 ms)
          changed: guess.0.pro0hpm831
          exit code 0
- 14.59 | error 8137, prepared 1 time
- 15.10 | error 8137, prepared 1 time
+ 15.19 | error 8137, prepared 1 time
+ 15.69 | error 8137, prepared 1 time
 ```
 
 ### 4. 数を変える
@@ -85,13 +90,16 @@ sin を近似する式を探す。誤差が出る。標本の準備は、何分�
 
 <!-- source: recorded.txt -->
 ```
- 22.14 | error 8137, prepared 1 time
- 22.34 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
-         applied in 284.0 ms (build 233.0 ms, link 49.7 ms, program stopped 1.3 ms)
+ 21.75 | error 8137, prepared 1 time
+ 22.19   the changed source is saved
+ 22.25 | error 8137, prepared 1 time
+ 22.76 | error 41470, prepared 1 time
+ 22.76 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
+         applied in 555.2 ms (build 416.1 ms, link 41.4 ms, program stopped 1.1 ms)
          changed: guess.0.pro0hpm831
          exit code 0
- 22.64 | error 41470, prepared 1 time
- 23.15 | error 41470, prepared 1 time
+ 23.27 | error 41470, prepared 1 time
+ 23.77 | error 41470, prepared 1 time
 ```
 
 ### 5. 項を 1 つ増やす
@@ -109,14 +117,16 @@ sin を近似する式を探す。誤差が出る。標本の準備は、何分�
 
 <!-- source: recorded.txt -->
 ```
- 30.19 | error 41470, prepared 1 time
- 30.35   the changed source is saved
- 30.62 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
-         applied in 264.0 ms (build 216.1 ms, link 46.8 ms, program stopped 1.1 ms)
+ 30.37 | error 41470, prepared 1 time
+ 30.78   the changed source is saved
+ 30.88 | error 41470, prepared 1 time
+ 31.39 | error 195, prepared 1 time
+ 31.39 $ nifexec reload nimcache/n/pro0hpm831/pro0hpm831.asm.nif
+         applied in 601.0 ms (build 128.4 ms, link 33.6 ms, program stopped 0.7 ms)
          changed: guess.0.pro0hpm831
          exit code 0
- 30.70 | error 195, prepared 1 time
- 31.20 | error 195, prepared 1 time
+ 31.90 | error 195, prepared 1 time
+ 32.41 | error 195, prepared 1 time
 ```
 
 ## なぜ続けられるか
@@ -127,7 +137,8 @@ sin を近似する式を探す。誤差が出る。標本の準備は、何分�
 
 - `prepare` を直しても効かない。標本はもうあるので、呼ばれないから。
 - この例の準備は一瞬で終わる。何分もかかる読み込みの代わりに置いてある。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

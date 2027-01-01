@@ -42,12 +42,15 @@ seq の中の口座。単位はユーロ。これをセントにしたい。
 
 <!-- source: recorded.txt -->
 ```
-  8.05 | Bob 7 euros
-  8.39 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
+  7.61 | Bob 7 euros
+  8.03   the changed source is saved
+  8.12 | Ada 12 euros
+  8.12 | Bob 7 euros
+  8.31 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
          refused: type `Account.0.movg2pf3` changed: field `cents.0` is new, field `euros.0` is gone. There can be values of it on the heap, as global variable `accounts.0.movg2pf3` points to it
          exit code 3
-  8.56 | Ada 12 euros
-  8.56 | Bob 7 euros
+  8.63 | Ada 12 euros
+  8.63 | Bob 7 euros
 ```
 
 ### 3. 新しい型を足して移す
@@ -83,9 +86,13 @@ seq の中の口座。単位はユーロ。これをセントにしたい。
 
 <!-- source: recorded.txt -->
 ```
- 20.65 | Bob 7 euros
- 20.85 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
-         applied in 940.6 ms (build 720.3 ms, link 218.7 ms, program stopped 1.6 ms)
+ 19.76 | Bob 7 euros
+ 19.82   the changed source is saved
+ 20.27 | moved 2
+ 20.27 | Ada 1200 cents
+ 20.27 | Bob 700 cents
+ 20.27 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
+         applied in 445.5 ms (build 161.2 ms, link 43.5 ms, program stopped 0.6 ms)
          changed: `ini.0.movg2pf3
          changed: open.0.movg2pf3
          changed: step.0.movg2pf3
@@ -93,8 +100,8 @@ seq の中の口座。単位はユーロ。これをセントにしたい。
          note: new global variable `purses.0.movg2pf3` starts zeroed: it has no constant initial value, and module-level code does not run again
          note: module-level code of `movg2pf3` is not what this program ran when it started, and does not run again
          exit code 0
- 21.16 | moved 2
- 21.16 | Ada 1200 cents
+ 20.77 | Ada 1200 cents
+ 20.77 | Bob 700 cents
 ```
 
 ### 4. 古い型を外す
@@ -120,15 +127,20 @@ seq の中の口座。単位はユーロ。これをセントにしたい。
 
 <!-- source: recorded.txt -->
 ```
- 31.73 | Bob 700 cents
- 31.92 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
-         applied in 549.4 ms (build 490.5 ms, link 57.7 ms, program stopped 1.2 ms)
+ 30.38 | Bob 700 cents
+ 30.78   the changed source is saved
+ 30.89 | Ada 1200 cents
+ 30.89 | Bob 700 cents
+ 31.40 | Ada 1200 cents
+ 31.40 | Bob 700 cents
+ 31.40 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
+         applied in 595.9 ms (build 189.0 ms, link 32.8 ms, program stopped 3.4 ms)
          changed: step.0.movg2pf3
          changed: `ini.0.movg2pf3
          note: module-level code of `movg2pf3` is not what this program ran when it started, and does not run again
          exit code 0
- 32.23 | Ada 1200 cents
- 32.23 | Bob 700 cents
+ 31.90 | Ada 1200 cents
+ 31.90 | Bob 700 cents
 ```
 
 ## なぜ続けられるか
@@ -139,7 +151,8 @@ seq の中の口座。単位はユーロ。これをセントにしたい。
 
 - 大域変数が 2 つ要り、`move` を呼ぶのもプログラム自身になる。15 では `Slot` が 1 つで、いつ変換するかはライブラリが見分ける。ただし、状態を初めから `Slot` に入れておく必要があり、そのライブラリは PR には入っていない。
 - REPL (06) なら、名前の同じ欄は `move` を書かなくても引き継がれる。ここでは名前が変わる。`open` と `show` が `euros` を使っている間は、REPL も新しい型を断る。それらが無ければ `cents` は 0 から始まり、金額は消える。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

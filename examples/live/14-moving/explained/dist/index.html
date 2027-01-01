@@ -116,12 +116,15 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   for a in accounts: echo a.name, &quot; &quot;, a.cents, &quot; cents&quot;
 </code></pre>
 <p>Refused: the values are behind a seq, on the heap. Even directly in a global this change would be refused, as the field <code>euros</code> is gone.</p>
-<pre><code>  8.05 | Bob 7 euros
-  8.39 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
+<pre><code>  7.61 | Bob 7 euros
+  8.03   the changed source is saved
+  8.12 | Ada 12 euros
+  8.12 | Bob 7 euros
+  8.31 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
          refused: type `Account.0.movg2pf3` changed: field `cents.0` is new, field `euros.0` is gone. There can be values of it on the heap, as global variable `accounts.0.movg2pf3` points to it
          exit code 3
-  8.56 | Ada 12 euros
-  8.56 | Bob 7 euros
+  8.63 | Ada 12 euros
+  8.63 | Bob 7 euros
 </code></pre>
 <h3>3. New type, and move</h3>
 <p>So add a new type and a step that moves everything over once.</p>
@@ -148,9 +151,13 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   if purses.len == 0:
 </code></pre>
 <p>Both accounts were moved: 1200 and 700 cents.</p>
-<pre><code> 20.65 | Bob 7 euros
- 20.85 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
-         applied in 940.6 ms (build 720.3 ms, link 218.7 ms, program stopped 1.6 ms)
+<pre><code> 19.76 | Bob 7 euros
+ 19.82   the changed source is saved
+ 20.27 | moved 2
+ 20.27 | Ada 1200 cents
+ 20.27 | Bob 700 cents
+ 20.27 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
+         applied in 445.5 ms (build 161.2 ms, link 43.5 ms, program stopped 0.6 ms)
          changed: `ini.0.movg2pf3
          changed: open.0.movg2pf3
          changed: step.0.movg2pf3
@@ -158,8 +165,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
          note: new global variable `purses.0.movg2pf3` starts zeroed: it has no constant initial value, and module-level code does not run again
          note: module-level code of `movg2pf3` is not what this program ran when it started, and does not run again
          exit code 0
- 21.16 | moved 2
- 21.16 | Ada 1200 cents
+ 20.77 | Ada 1200 cents
+ 20.77 | Bob 700 cents
 </code></pre>
 <h3>4. Remove the old type</h3>
 <p>The old home is empty. Take it away.</p>
@@ -176,15 +183,20 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &lt;   if accounts.len &gt; 0: move()
 </code></pre>
 <p>Done, and the data is still there.</p>
-<pre><code> 31.73 | Bob 700 cents
- 31.92 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
-         applied in 549.4 ms (build 490.5 ms, link 57.7 ms, program stopped 1.2 ms)
+<pre><code> 30.38 | Bob 700 cents
+ 30.78   the changed source is saved
+ 30.89 | Ada 1200 cents
+ 30.89 | Bob 700 cents
+ 31.40 | Ada 1200 cents
+ 31.40 | Bob 700 cents
+ 31.40 $ nifexec reload nimcache/n/movg2pf3/movg2pf3.asm.nif
+         applied in 595.9 ms (build 189.0 ms, link 32.8 ms, program stopped 3.4 ms)
          changed: step.0.movg2pf3
          changed: `ini.0.movg2pf3
          note: module-level code of `movg2pf3` is not what this program ran when it started, and does not run again
          exit code 0
- 32.23 | Ada 1200 cents
- 32.23 | Bob 700 cents
+ 31.90 | Ada 1200 cents
+ 31.90 | Bob 700 cents
 </code></pre>
 <h2>Why it goes on</h2>
 <p>Only the program knows that a euro has 100 cents. So the conversion is not something a tool could guess: <code>move</code> says it. It empties <code>accounts</code>, and <code>step</code> calls it only while there is something in it, so it runs once.</p>
@@ -192,7 +204,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <ul>
 <li>This takes two globals, and the program has to call <code>move</code> itself. In 15 there is one <code>Slot</code> and the library sees when to convert, but the state has to be in it from the start, and the library is not part of the pull request.</li>
 <li>The REPL (06) carries over fields that keep their name, without a <code>move</code>. Here the name changes: as long as <code>open</code> and <code>show</code> use <code>euros</code>, the REPL refuses the new type. Without them <code>cents</code> would start at 0 and the amount would be gone.</li>
-<li>The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call <code>maybeHotCodeReload</code>.</li>
 </ul>
 <p>Numbers such as 05 or 16 are other examples: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01 to 14</a>, <a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15 to 22</a>.</p>
 <h2>Check yourself</h2>

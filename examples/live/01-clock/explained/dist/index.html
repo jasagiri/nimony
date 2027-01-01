@@ -50,7 +50,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <text x="30" y="218" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">2</text>
 <text x="96" y="70" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">1. It counts</text>
 <line x1="80" y1="101" x2="92" y2="101" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">tick 18</text>
+<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">tick 17</text>
 <line x1="96" y1="126" x2="504" y2="126" stroke="#d0d7de"/>
 <text x="96" y="152" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">2. Show it as a clock</text>
 <rect x="96" y="166" width="214.66" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -60,7 +60,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <path d="M48 208 L40 213 L48 218 Z" fill="#1a7f37"/>
 <text x="160" y="218" font-size="15" fill="#1a7f37" font-weight="700" xml:space="preserve">applied</text>
 <line x1="80" y1="243" x2="92" y2="243" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="248" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">clock 0:19</text>
+<text x="96" y="248" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">clock 0:20</text>
 </svg>
 <figcaption>The steps from top to bottom, beside two lanes that never break: the code in use and the data</figcaption></figure>
 <p>The left lane is the code: the number is the step whose code new calls reach. The right lane is the data. Both belong to one process, which runs from top to bottom.</p>
@@ -90,21 +90,26 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   echo &quot;clock &quot;, hands()
 </code></pre>
 <p>Same process, same count. Only the code is new.</p>
-<pre><code>  8.57 | tick 18
-  8.87 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
-         applied in 348.0 ms (build 298.5 ms, link 48.0 ms, program stopped 1.5 ms)
+<pre><code>  8.06 | tick 17
+  8.52   the changed source is saved
+  8.57 | tick 18
+  9.08 | clock 0:19
+  9.08 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
+         applied in 548.2 ms (build 192.2 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: show.0.clo8qd7k91
          exit code 0
-  9.07 | clock 0:19
   9.58 | clock 0:20
+ 10.08 | clock 0:21
 </code></pre>
 <h2>Why it goes on</h2>
-<p>Every proc begins with a nop. A reload copies the code of the whole new program into the process, beside the old one, and turns the nops of the old procs into jumps to the new versions. A loop has such a nop, too, so <code>main</code> goes on in the new code with its next round. Nobody has to call anything differently.</p>
+<p>Every proc begins with a nop. A reload copies the code of the whole new program into the process, beside the old one, and turns the nops of the old procs into jumps to the new versions. This is done while <code>main</code> waits in <code>maybeHotCodeReload</code>. <code>main</code> itself goes on in its old code, and its next call of <code>show</code> lands in the new one.</p>
 <h2>Where it ends</h2>
 <ul>
 <li>A global that exists keeps its value, and module-level code does not run again. A new initial value for <code>ticks</code> would not reach the running program.</li>
-<li>A call that is in progress finishes in its old code, unless it is in a loop that can go on in the new version (03).</li>
-<li>The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>A call that is in progress finishes in its old code. That goes for the loop in <code>main</code>, too (03).</li>
+<li>A program that does not call <code>maybeHotCodeReload</code> within two seconds is not changed: the reload is refused.</li>
+<li>The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call <code>maybeHotCodeReload</code>.</li>
 </ul>
 <p>Numbers such as 05 or 16 are other examples: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01 to 14</a>, <a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15 to 22</a>.</p>
 <h2>Check yourself</h2>
@@ -117,7 +122,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <details><summary>Answer</summary>No. A call of the old <code>show</code> lands in the new one through the jump.</details><ol start="3">
 <li>The answer names a total and, in brackets, three parts of it. During which part does the program stand still?</li>
 </ol>
-<details><summary>Answer</summary>Only during the last, <code>program stopped</code>. It is compiled and linked while the program runs on.</details><h2>Run it</h2>
+<details><summary>Answer</summary>Only during the last, <code>program stopped</code>. It is compiled and linked while the program runs on. What the three parts leave of the total is the wait for <code>maybeHotCodeReload</code>.</details><h2>Run it</h2>
 <p>Linux x86-64 or macOS arm64, with Nim, a C compiler, git and curl:</p>
 <pre><code>git clone -b live-examples https://github.com/jasagiri/nimony
 cd nimony

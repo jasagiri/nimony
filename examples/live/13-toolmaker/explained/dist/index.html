@@ -104,31 +104,37 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <p>This is how it writes the missing line and reloads itself:</p>
 <pre><code class="language-nim">    let source = readFile(paramStr(2))
     writeFile paramStr(2), source.replace(place, &quot;  of &#39;&quot; &amp; op &amp; &quot;&#39;: $(a &quot; &amp; op &amp; &quot; b)\n&quot; &amp; place)
-    let (said, code) = execCmdEx(quoteShell(paramStr(1)) &amp; &quot; reload &quot; &amp;
-                                 quoteShell(paramStr(0).changeFileExt(&quot;asm.nif&quot;)))
-    echo said.splitLines[0]
-    result = code == 0
+    let p = startProcess(paramStr(1), args = [&quot;reload&quot;, paramStr(0).changeFileExt(&quot;asm.nif&quot;)],
+                         options = {poUsePath, poStdErrToStdOut})
+    # The code changes in this loop, while the program waits for its own reload.
+    while p.running:
+      maybeHotCodeReload()
+      sleep 1
+    echo p.outputStream.readLine
+    result = p.peekExitCode == 0
+    p.close
 </code></pre>
-<pre><code>  2.50 | 6 * 7: I cannot do that yet
-  5.51 | applied in 484.6 ms (build 357.3 ms, link 124.4 ms, program stopped 2.9 ms)
-  7.02 | 6 * 7 = 42 (answer 2)
+<pre><code>  2.51 | 6 * 7: I cannot do that yet
+  5.32 | applied in 284.8 ms (build 207.7 ms, link 74.7 ms, program stopped 0.9 ms)
+  6.83 | 6 * 7 = 42 (answer 2)
 </code></pre>
 <h3>3. The same for minus</h3>
-<pre><code>  9.52 | 9 - 4: I cannot do that yet
- 12.63 | applied in 584.9 ms (build 343.8 ms, link 238.7 ms, program stopped 2.4 ms)
- 14.13 | 9 - 4 = 5 (answer 3)
+<pre><code>  9.34 | 9 - 4: I cannot do that yet
+ 12.15 | applied in 287.3 ms (build 209.3 ms, link 75.6 ms, program stopped 0.8 ms)
+ 13.66 | 9 - 4 = 5 (answer 3)
 </code></pre>
 <h3>4. Now it knows both</h3>
-<pre><code> 16.63 | 5 * 5 = 25 (answer 4)
- 19.14 | answers: 5 42 5 25
+<pre><code> 16.16 | 5 * 5 = 25 (answer 4)
+ 18.67 | answers: 5 42 5 25
 </code></pre>
 <h2>Why it goes on</h2>
-<p>While the program waits for the command it has started, its code is replaced. The line it writes is fixed in the program and stands for what a person or a model would write.</p>
+<p>While the program waits for the command it has started, it calls <code>maybeHotCodeReload</code> again and again, and there its code is replaced. If it only waited, the reload would be refused. The line it writes is fixed in the program and stands for what a person or a model would write.</p>
 <h2>Where it ends</h2>
 <ul>
 <li>What is written here runs in the program at once. With lines from a model, check them first.</li>
 <li>If the reload fails, <code>learn</code> returns <code>false</code> and the answer stays empty.</li>
-<li>The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. Times and counts differ from run to run.</li>
+<li>The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. Times and counts differ from run to run.</li>
+<li>The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call <code>maybeHotCodeReload</code>.</li>
 </ul>
 <p>Numbers such as 05 or 16 are other examples: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01 to 14</a>, <a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15 to 22</a>.</p>
 <h2>Check yourself</h2>

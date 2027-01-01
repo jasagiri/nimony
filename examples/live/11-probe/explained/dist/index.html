@@ -52,7 +52,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <text x="30" y="332" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">3</text>
 <text x="96" y="70" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">1. Some requests are slow</text>
 <line x1="80" y1="101" x2="92" y2="101" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 38</text>
+<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 36</text>
 <line x1="96" y1="126" x2="504" y2="126" stroke="#d0d7de"/>
 <text x="96" y="152" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">2. Put a probe in</text>
 <rect x="96" y="166" width="304.96" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -69,7 +69,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <path d="M48 322 L40 327 L48 332 Z" fill="#1a7f37"/>
 <text x="160" y="332" font-size="15" fill="#1a7f37" font-weight="700" xml:space="preserve">applied</text>
 <line x1="80" y1="357" x2="92" y2="357" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="362" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 88</text>
+<text x="96" y="362" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">served 86</text>
 </svg>
 <figcaption>The steps from top to bottom, beside two lanes that never break: the code in use and the data</figcaption></figure>
 <p>The left lane is the code: the number is the step whose code new calls reach. The right lane is the data. Both belong to one process, which runs from top to bottom.</p>
@@ -99,19 +99,21 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;     if slow.len == 3: echo &quot;slow ones, modulo 7: &quot;, slow[0], &quot; &quot;, slow[1], &quot; &quot;, slow[2]
 </code></pre>
 <p>It collects the slow ones: every time the number is 3 modulo 7.</p>
-<pre><code>  9.39 | served 38
-  9.45 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
-         applied in 432.6 ms (build 377.1 ms, link 54.0 ms, program stopped 1.5 ms)
+<pre><code>  8.99 | served 36
+  9.02   the changed source is saved
+  9.24 | served 37
+  9.24 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
+         applied in 218.8 ms (build 149.8 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: `ini.0.probc0a6t1
          changed: handle.0.probc0a6t1
          note: new global variable `slow.0.probc0a6t1` starts zeroed: it has no constant initial value, and module-level code does not run again
          note: module-level code of `probc0a6t1` is not what this program ran when it started, and does not run again
          exit code 0
-  9.64 | served 39
-  9.89 | served 40
+  9.50 | served 38
+  9.76 | served 39
 </code></pre>
-<pre><code> 14.45 | served 58
- 14.71 | slow ones, modulo 7: 3 3 3
+<pre><code> 12.86 | served 51
+ 13.11 | slow ones, modulo 7: 3 3 3
 </code></pre>
 <h3>3. Take it out again</h3>
 <p>Take the probe out again.</p>
@@ -122,14 +124,17 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &lt;     if slow.len == 3: echo &quot;slow ones, modulo 7: &quot;, slow[0], &quot; &quot;, slow[1], &quot; &quot;, slow[2]
 </code></pre>
 <p>The count goes on. Nothing was restarted.</p>
-<pre><code> 21.84 | served 87
- 22.01 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
-         applied in 535.1 ms (build 469.6 ms, link 64.1 ms, program stopped 1.4 ms)
+<pre><code> 21.05 | served 83
+ 21.26   the changed source is saved
+ 21.31 | served 84
+ 21.57 | served 85
+ 21.57 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
+         applied in 301.0 ms (build 142.9 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: `ini.0.probc0a6t1
          changed: handle.0.probc0a6t1
          exit code 0
- 22.10 | served 88
- 22.35 | served 89
+ 21.82 | served 86
+ 22.08 | served 87
 </code></pre>
 <h2>Why it goes on</h2>
 <p>The probe keeps the numbers of three slow requests, modulo 7, and prints them once. All are 3, so the slow requests are not random. The program that shows the problem is the one that is measured, in the state it is in.</p>
@@ -137,7 +142,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <ul>
 <li>The probe is code like any other: a mistake in it is a mistake in the running program.</li>
 <li><code>slow</code> stays in memory after step 3. The same probe put in again finds it full and prints nothing; give the global a new name then.</li>
-<li>The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call <code>maybeHotCodeReload</code>.</li>
 </ul>
 <p>Numbers such as 05 or 16 are other examples: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01 to 14</a>, <a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15 to 22</a>.</p>
 <h2>Check yourself</h2>

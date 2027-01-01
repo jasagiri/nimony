@@ -39,22 +39,24 @@
 
 <!-- source: recorded.txt -->
 ```
-  9.39 | served 38
-  9.45 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
-         applied in 432.6 ms (build 377.1 ms, link 54.0 ms, program stopped 1.5 ms)
+  8.99 | served 36
+  9.02   the changed source is saved
+  9.24 | served 37
+  9.24 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
+         applied in 218.8 ms (build 149.8 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: `ini.0.probc0a6t1
          changed: handle.0.probc0a6t1
          note: new global variable `slow.0.probc0a6t1` starts zeroed: it has no constant initial value, and module-level code does not run again
          note: module-level code of `probc0a6t1` is not what this program ran when it started, and does not run again
          exit code 0
-  9.64 | served 39
-  9.89 | served 40
+  9.50 | served 38
+  9.76 | served 39
 ```
 
 <!-- source: recorded.txt -->
 ```
- 14.45 | served 58
- 14.71 | slow ones, modulo 7: 3 3 3
+ 12.86 | served 51
+ 13.11 | slow ones, modulo 7: 3 3 3
 ```
 
 ### 3. 外す
@@ -74,14 +76,17 @@
 
 <!-- source: recorded.txt -->
 ```
- 21.84 | served 87
- 22.01 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
-         applied in 535.1 ms (build 469.6 ms, link 64.1 ms, program stopped 1.4 ms)
+ 21.05 | served 83
+ 21.26   the changed source is saved
+ 21.31 | served 84
+ 21.57 | served 85
+ 21.57 $ nifexec reload nimcache/n/probc0a6t1/probc0a6t1.asm.nif
+         applied in 301.0 ms (build 142.9 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: `ini.0.probc0a6t1
          changed: handle.0.probc0a6t1
          exit code 0
- 22.10 | served 88
- 22.35 | served 89
+ 21.82 | served 86
+ 22.08 | served 87
 ```
 
 ## なぜ続けられるか
@@ -92,7 +97,8 @@
 
 - 入れたコードも普通のコードなので、まちがいがあれば、動いているプログラムのまちがいになる。
 - `slow` は step 3 のあともメモリーに残る。同じコードをもう一度入れても、もう 3 件あるので何も出ない。そのときは変数の名前を変える。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

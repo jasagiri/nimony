@@ -36,13 +36,17 @@
 
 <!-- source: recorded.txt -->
 ```
-  9.58 | hello Ada
-  9.81 $ nifexec reload nimcache/n/conm5rge41/conm5rge41.asm.nif
-         applied in 780.3 ms (build 467.7 ms, link 304.7 ms, program stopped 8.0 ms)
+  8.64 | hello Ada
+  9.02   the changed source is saved
+  9.14 | hello Ada
+  9.65 | hello Ada
+ 10.15 | hello Ada
+ 10.27 $ nifexec reload nimcache/n/conm5rge41/conm5rge41.asm.nif
+         applied in 1229.6 ms (build 454.1 ms, link 718.2 ms, program stopped 4.4 ms)
          changed: answer.0.conm5rge41
          exit code 0
- 10.09 | hello Ada, welcome to version 2
- 10.59 | hello Ada, welcome to version 2
+ 10.66 | hello Ada, welcome to version 2
+ 11.16 | hello Ada, welcome to version 2
 ```
 
 ## なぜ続けられるか
@@ -54,7 +58,8 @@
 - `serve` 自体は、この接続が続く限り古い版のまま。
 - `answer` の引数と戻り値の型は変えないこと。変えても差し替えは通るが、古い `serve` は古い `answer` を呼び続ける。
 - 例を短くするため、ここではクライアントとサーバーが 1 つのプロセスにある。16 では 2 つに分かれる。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

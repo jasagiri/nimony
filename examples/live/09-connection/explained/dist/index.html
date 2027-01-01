@@ -87,13 +87,17 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   result = &quot;hello &quot; &amp; name &amp; &quot;, welcome to version 2&quot;
 </code></pre>
 <p>The same connection, and the server still knows Ada. Nobody logged in again.</p>
-<pre><code>  9.58 | hello Ada
-  9.81 $ nifexec reload nimcache/n/conm5rge41/conm5rge41.asm.nif
-         applied in 780.3 ms (build 467.7 ms, link 304.7 ms, program stopped 8.0 ms)
+<pre><code>  8.64 | hello Ada
+  9.02   the changed source is saved
+  9.14 | hello Ada
+  9.65 | hello Ada
+ 10.15 | hello Ada
+ 10.27 $ nifexec reload nimcache/n/conm5rge41/conm5rge41.asm.nif
+         applied in 1229.6 ms (build 454.1 ms, link 718.2 ms, program stopped 4.4 ms)
          changed: answer.0.conm5rge41
          exit code 0
- 10.09 | hello Ada, welcome to version 2
- 10.59 | hello Ada, welcome to version 2
+ 10.66 | hello Ada, welcome to version 2
+ 11.16 | hello Ada, welcome to version 2
 </code></pre>
 <h2>Why it goes on</h2>
 <p>04 showed that a waiting call keeps its version. The way out is to keep the waiting part small and to call an ordinary proc for the rest. The socket belongs to the process, and the process is still the same one.</p>
@@ -102,7 +106,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <li><code>serve</code> itself keeps its old version as long as this connection lasts.</li>
 <li><code>answer</code> must keep its signature. With another one, the old <code>serve</code> goes on calling the old <code>answer</code>.</li>
 <li>Client and server are one process here, to keep the example short. 16 has two.</li>
-<li>The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at <code>$</code> is when the answer came, not when the command was given. Times and counts differ from run to run.</li>
+<li>The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call <code>maybeHotCodeReload</code>.</li>
 </ul>
 <p>Numbers such as 05 or 16 are other examples: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01 to 14</a>, <a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15 to 22</a>.</p>
 <h2>Check yourself</h2>

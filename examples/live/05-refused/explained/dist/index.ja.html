@@ -50,7 +50,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <text x="30" y="502" font-size="15" fill="#ffffff" font-weight="700" text-anchor="middle">4</text>
 <text x="96" y="70" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">1. 財布にコインがたまる</text>
 <line x1="80" y1="101" x2="92" y2="101" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">one: 14</text>
+<text x="96" y="106" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">one: 13</text>
 <line x1="96" y1="126" x2="504" y2="126" stroke="#d0d7de"/>
 <text x="96" y="152" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">2. 書きまちがい</text>
 <rect x="96" y="166" width="205.63" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -60,7 +60,7 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <path d="M82 208 l10 10 m0 -10 l-10 10" stroke="#b42318" stroke-width="3" fill="none"/>
 <text x="160" y="218" font-size="15" fill="#b42318" font-weight="700" xml:space="preserve">ビルド失敗</text>
 <line x1="80" y1="243" x2="92" y2="243" stroke="#0550ae" stroke-width="1.5"/>
-<text x="96" y="248" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">one: 15</text>
+<text x="96" y="248" font-size="15" fill="#0550ae" font-family="ui-monospace, Menlo, monospace"  xml:space="preserve">one: 14</text>
 <line x1="96" y1="268" x2="504" y2="268" stroke="#d0d7de"/>
 <text x="96" y="294" font-size="17" fill="#1f2328" font-weight="700" xml:space="preserve">3. ヒープのコインに欄を足す</text>
 <rect x="96" y="308" width="115.33" height="28" fill="#f6f8fa" stroke="#57606a"/>
@@ -110,14 +110,16 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;     echo &quot;two: &quot;, earn()
 </code></pre>
 <p>コンパイルできない。プログラムは動き続ける。</p>
-<pre><code>  6.55 | one: 14
-  6.64 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+<pre><code>  6.08 | one: 13
+  6.51   the changed source is saved
+  6.58 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
          the build failed, the program runs on unchanged
          refused.nim(11, 17) Error: undeclared field: &#39;length&#39; for type seq[ref Coin.Obj not nil]
-         [left out here: 2 lines with the commands of the build]
+         FAILURE: /private/tmp/claude-501/s/243663955114/scratchpad/rectree/bin/nifmake --base:. -j run --done:0,50 nimcache/ref8smyu.build.nif
+         [left out here: 1 lines with the commands of the build]
          exit code 1
-  7.05 | one: 15
-  7.55 | one: 16
+  6.58 | one: 14
+  7.09 | one: 15
 </code></pre>
 <h3>3. ヒープのコインに欄を足す</h3>
 <p>次に、ヒープにあるコインの型に欄を足す。</p>
@@ -130,13 +132,14 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;     echo &quot;one: &quot;, earn()
 </code></pre>
 <p>理由を言って断られる。何も壊れず、何も失わない。</p>
-<pre><code> 14.60 | one: 30
- 14.65   the changed source is saved
- 15.05 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+<pre><code> 14.18 | one: 29
+ 14.60   the changed source is saved
+ 14.68 | one: 30
+ 14.81 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
          refused: type `Coin.Obj.0.ref8smyu` changed: field `shiny.0` is new. There can be values of it on the heap, as the program has a `ref` to it
          exit code 3
- 15.10 | one: 31
- 15.61 | one: 32
+ 15.18 | one: 31
+ 15.69 | one: 32
 </code></pre>
 <h3>4. できる変更</h3>
 <p>できる変更なら。</p>
@@ -147,13 +150,16 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 &gt;   for c in purse: result += c.value
 </code></pre>
 <p>替わる。財布の中身も残っている。</p>
-<pre><code> 24.67 | one: 50
- 24.92 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
-         applied in 356.9 ms (build 304.2 ms, link 51.1 ms, program stopped 1.6 ms)
+<pre><code> 23.82 | one: 48
+ 24.32   the changed source is saved
+ 24.33 | one: 49
+ 24.83 | one: 250
+ 24.84 $ nifexec reload nimcache/n/ref8smyu/ref8smyu.asm.nif
+         applied in 506.7 ms (build 140.2 ms, link 30.8 ms, program stopped 1.2 ms)
          changed: earn.0.ref8smyu
          exit code 0
- 25.17 | one: 255
- 25.68 | one: 260
+ 25.33 | one: 255
+ 25.84 | one: 260
 </code></pre>
 <h2>なぜ続けられるか</h2>
 <p>まず新しい版をコンパイルする。書きまちがいはここで見つかる。次に、新旧の版の型を比べる。<code>Coin</code> は <code>ref object</code> なので、古い形のコインがヒープのどこにあってもおかしくない。それだけで断る理由になる。</p>
@@ -161,7 +167,8 @@ nav.book { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 
 <ul>
 <li>断る理由は「ありうる」こと。今そういう値が本当にあるかまでは調べない。</li>
 <li>型を変える道はある。別の名前の型を足して移す (14) か、REPL を使う (06)。</li>
-<li>出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。<code>$</code> の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。</li>
+<li>動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは <code>maybeHotCodeReload</code> を呼んでいない。</li>
 </ul>
 <p>05 や 16 のような番号は、ほかの例を指す: <a href="https://github.com/jasagiri/nimony/tree/live-examples/examples/live">01〜14</a>、<a href="https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263">15〜22</a>。</p>
 <h2>理解度チェック</h2>

@@ -39,24 +39,29 @@ Same process, same count. Only the code is new.
 
 <!-- source: recorded.txt -->
 ```
+  8.06 | tick 17
+  8.52   the changed source is saved
   8.57 | tick 18
-  8.87 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
-         applied in 348.0 ms (build 298.5 ms, link 48.0 ms, program stopped 1.5 ms)
+  9.08 | clock 0:19
+  9.08 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
+         applied in 548.2 ms (build 192.2 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: show.0.clo8qd7k91
          exit code 0
-  9.07 | clock 0:19
   9.58 | clock 0:20
+ 10.08 | clock 0:21
 ```
 
 ## Why it goes on
 
-Every proc begins with a nop. A reload copies the code of the whole new program into the process, beside the old one, and turns the nops of the old procs into jumps to the new versions. A loop has such a nop, too, so `main` goes on in the new code with its next round. Nobody has to call anything differently.
+Every proc begins with a nop. A reload copies the code of the whole new program into the process, beside the old one, and turns the nops of the old procs into jumps to the new versions. This is done while `main` waits in `maybeHotCodeReload`. `main` itself goes on in its old code, and its next call of `show` lands in the new one.
 
 ## Where it ends
 
 - A global that exists keeps its value, and module-level code does not run again. A new initial value for `ticks` would not reach the running program.
-- A call that is in progress finishes in its old code, unless it is in a loop that can go on in the new version (03).
-- The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- A call that is in progress finishes in its old code. That goes for the loop in `main`, too (03).
+- A program that does not call `maybeHotCodeReload` within two seconds is not changed: the reload is refused.
+- The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call `maybeHotCodeReload`.
 
 Numbers such as 05 or 16 are other examples: [01 to 14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live), [15 to 22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263).
 
@@ -69,7 +74,7 @@ Numbers such as 05 or 16 are other examples: [01 to 14](https://github.com/jasag
 <details><summary>Answer</summary>No. A call of the old <code>show</code> lands in the new one through the jump.</details>
 
 3. The answer names a total and, in brackets, three parts of it. During which part does the program stand still?
-<details><summary>Answer</summary>Only during the last, <code>program stopped</code>. It is compiled and linked while the program runs on.</details>
+<details><summary>Answer</summary>Only during the last, <code>program stopped</code>. It is compiled and linked while the program runs on. What the three parts leave of the total is the wait for <code>maybeHotCodeReload</code>.</details>
 
 ## Run it
 

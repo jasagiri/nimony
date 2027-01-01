@@ -1,15 +1,15 @@
 {
  "labels": [
   "1. Two plants grow",
-  "fern 28, rose 82",
+  "fern 27, rose 79",
   "2. Add a color, before the height",
   "color: Color",
   "applied",
   "fern green 29, rose green 85",
   "3. Add fruits, change the order",
   "fruits: int",
-  "fern red 68 with 1 fruits, rose red 202 with",
-  "  1 fruits",
+  "fern red 66 with 2 fruits, rose red 196 with",
+  "  2 fruits",
   "code",
   "data"
  ]

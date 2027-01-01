@@ -36,13 +36,17 @@ The same connection, and the server still knows Ada. Nobody logged in again.
 
 <!-- source: recorded.txt -->
 ```
-  9.58 | hello Ada
-  9.81 $ nifexec reload nimcache/n/conm5rge41/conm5rge41.asm.nif
-         applied in 780.3 ms (build 467.7 ms, link 304.7 ms, program stopped 8.0 ms)
+  8.64 | hello Ada
+  9.02   the changed source is saved
+  9.14 | hello Ada
+  9.65 | hello Ada
+ 10.15 | hello Ada
+ 10.27 $ nifexec reload nimcache/n/conm5rge41/conm5rge41.asm.nif
+         applied in 1229.6 ms (build 454.1 ms, link 718.2 ms, program stopped 4.4 ms)
          changed: answer.0.conm5rge41
          exit code 0
- 10.09 | hello Ada, welcome to version 2
- 10.59 | hello Ada, welcome to version 2
+ 10.66 | hello Ada, welcome to version 2
+ 11.16 | hello Ada, welcome to version 2
 ```
 
 ## Why it goes on
@@ -54,7 +58,8 @@ The same connection, and the server still knows Ada. Nobody logged in again.
 - `serve` itself keeps its old version as long as this connection lasts.
 - `answer` must keep its signature. With another one, the old `serve` goes on calling the old `answer`.
 - Client and server are one process here, to keep the example short. 16 has two.
-- The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call `maybeHotCodeReload`.
 
 Numbers such as 05 or 16 are other examples: [01 to 14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live), [15 to 22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263).
 

@@ -35,13 +35,16 @@
 
 <!-- source: recorded.txt -->
 ```
- 10.08 | total 12, waiting 1
- 10.08 $ nifexec reload nimcache/n/retmpr8ra1/retmpr8ra1.asm.nif
-         applied in 558.2 ms (build 426.4 ms, link 130.7 ms, program stopped 1.1 ms)
+  9.11 | total 12, waiting 1
+  9.52   the changed source is saved
+  9.62 | total 12, waiting 1
+ 10.13 | total 24, waiting 0
+ 10.13 $ nifexec reload nimcache/n/retmpr8ra1/retmpr8ra1.asm.nif
+         applied in 599.7 ms (build 180.5 ms, link 35.7 ms, program stopped 0.6 ms)
          changed: count.0.retmpr8ra1
          exit code 0
- 10.58 | total 24, waiting 0
- 11.09 | total 24, waiting 0
+ 10.63 | total 24, waiting 0
+ 11.13 | total 24, waiting 0
 ```
 
 ## なぜ続けられるか
@@ -51,7 +54,8 @@
 ## どこまでできるか
 
 - 差し替えが仕事をやり直すことはない。もう一度試したいものは、プログラムが残しておく。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

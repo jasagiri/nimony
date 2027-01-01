@@ -33,45 +33,51 @@
 ```nim
     let source = readFile(paramStr(2))
     writeFile paramStr(2), source.replace(place, "  of '" & op & "': $(a " & op & " b)\n" & place)
-    let (said, code) = execCmdEx(quoteShell(paramStr(1)) & " reload " &
-                                 quoteShell(paramStr(0).changeFileExt("asm.nif")))
-    echo said.splitLines[0]
-    result = code == 0
+    let p = startProcess(paramStr(1), args = ["reload", paramStr(0).changeFileExt("asm.nif")],
+                         options = {poUsePath, poStdErrToStdOut})
+    # The code changes in this loop, while the program waits for its own reload.
+    while p.running:
+      maybeHotCodeReload()
+      sleep 1
+    echo p.outputStream.readLine
+    result = p.peekExitCode == 0
+    p.close
 ```
 
 <!-- source: recorded.txt -->
 ```
-  2.50 | 6 * 7: I cannot do that yet
-  5.51 | applied in 484.6 ms (build 357.3 ms, link 124.4 ms, program stopped 2.9 ms)
-  7.02 | 6 * 7 = 42 (answer 2)
+  2.51 | 6 * 7: I cannot do that yet
+  5.32 | applied in 284.8 ms (build 207.7 ms, link 74.7 ms, program stopped 0.9 ms)
+  6.83 | 6 * 7 = 42 (answer 2)
 ```
 
 ### 3. 引き算でも同じ
 
 <!-- source: recorded.txt -->
 ```
-  9.52 | 9 - 4: I cannot do that yet
- 12.63 | applied in 584.9 ms (build 343.8 ms, link 238.7 ms, program stopped 2.4 ms)
- 14.13 | 9 - 4 = 5 (answer 3)
+  9.34 | 9 - 4: I cannot do that yet
+ 12.15 | applied in 287.3 ms (build 209.3 ms, link 75.6 ms, program stopped 0.8 ms)
+ 13.66 | 9 - 4 = 5 (answer 3)
 ```
 
 ### 4. もう両方できる
 
 <!-- source: recorded.txt -->
 ```
- 16.63 | 5 * 5 = 25 (answer 4)
- 19.14 | answers: 5 42 5 25
+ 16.16 | 5 * 5 = 25 (answer 4)
+ 18.67 | answers: 5 42 5 25
 ```
 
 ## なぜ続けられるか
 
-プログラムが自分で始めたコマンドを待っている間に、そのコードが替わる。書き足す行はプログラムに決め打ちしてあり、人やモデルが書く分の代わりである。
+プログラムは、自分で始めたコマンドを待つ間に `maybeHotCodeReload` を繰り返し呼び、その中でコードが替わる。ただ待つだけなら、差し替えは断られる。書き足す行はプログラムに決め打ちしてあり、人やモデルが書く分の代わりである。
 
 ## どこまでできるか
 
 - 書いた行は、すぐにそのプログラムの中で動く。モデルに書かせるなら、先に確かめること。
 - 差し替えに失敗すると `learn` は `false` を返し、答えは空のままになる。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。時間や回数は、動かすたびに変わる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 

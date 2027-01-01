@@ -39,24 +39,29 @@
 
 <!-- source: recorded.txt -->
 ```
+  8.06 | tick 17
+  8.52   the changed source is saved
   8.57 | tick 18
-  8.87 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
-         applied in 348.0 ms (build 298.5 ms, link 48.0 ms, program stopped 1.5 ms)
+  9.08 | clock 0:19
+  9.08 $ nifexec reload nimcache/n/clo8qd7k91/clo8qd7k91.asm.nif
+         applied in 548.2 ms (build 192.2 ms, link 30.7 ms, program stopped 0.5 ms)
          changed: show.0.clo8qd7k91
          exit code 0
-  9.07 | clock 0:19
   9.58 | clock 0:20
+ 10.08 | clock 0:21
 ```
 
 ## なぜ続けられるか
 
-どの手続きも nop で始まる。差し替えは、新しいプログラムのコード全体を古いものの横に写し、古い手続きの nop を新しい版への jump に変える。ループの先頭にも nop があるので、`main` も次の周から新しいコードで続く。呼ぶ側を書き換える必要は無い。
+どの手続きも nop で始まる。差し替えは、新しいプログラムのコード全体を古いものの横に写し、古い手続きの nop を新しい版への jump に変える。それをするのは、`main` が `maybeHotCodeReload` の中で待っている間。`main` 自体は古いコードのまま続き、次に `show` を呼ぶと新しい版に着く。
 
 ## どこまでできるか
 
 - 既にある大域変数は値を保ち、モジュールの直下のコードはもう一度は走らない。`ticks` の初期値を書き換えても、動いているプログラムには届かない。
-- 実行中の呼び出しは、古いコードのまま最後まで進む。ただし、新しい版に移れるループの中なら、次の周から移る (03)。
-- 出力は動画の収録そのもの (macOS arm64)。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 実行中の呼び出しは、古いコードのまま最後まで進む。`main` のループも同じ (03)。
+- 2 秒以内に `maybeHotCodeReload` を呼ばないプログラムは替わらない。差し替えは断られる。
+- 出力は macOS arm64 で動かしたもの。目で追えるように、公開しているソースより間隔を長くしてある。`$` の行の時刻は、打った時でなく、答えが出た時。時間や回数は、動かすたびに変わる。
+- 動画は前の版で録ったもの。その版ではループの途中でもコードを替えられたので、プログラムは `maybeHotCodeReload` を呼んでいない。
 
 05 や 16 のような番号は、ほかの例を指す: [01〜14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live)、[15〜22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263)。
 
@@ -69,7 +74,7 @@
 <details><summary>答え</summary>無い。古い <code>show</code> を呼んでも、先頭の jump で新しい <code>show</code> に着く。</details>
 
 3. 返事には合計の時間と、括弧の中に内訳が 3 つ出ている。プログラムが止まっていたのは、内訳のどれか。
-<details><summary>答え</summary>最後の <code>program stopped</code> だけ。コンパイルとリンクの間も、プログラムは動き続けている。</details>
+<details><summary>答え</summary>最後の <code>program stopped</code> だけ。コンパイルとリンクの間も、プログラムは動き続けている。内訳の合計が全体に届かない分は、<code>maybeHotCodeReload</code> が呼ばれるのを待った時間。</details>
 
 ## 動かしてみる
 

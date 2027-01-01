@@ -39,23 +39,25 @@ Ten at a time are asked again. One of them is decided differently now.
 
 <!-- source: recorded.txt -->
 ```
-  8.89 | 40 cases, rules 1
-  8.95 $ nifexec reload nimcache/n/reprju7tb1/reprju7tb1.asm.nif
-         applied in 418.9 ms (build 342.1 ms, link 75.7 ms, program stopped 1.1 ms)
+  8.13 | 40 cases, rules 1
+  8.52   the changed source is saved
+  8.54 | 40 cases, rules 1
+  8.94 | rules 2: asked 10 again, 0 changed
+  8.94 $ nifexec reload nimcache/n/reprju7tb1/reprju7tb1.asm.nif
+         applied in 414.8 ms (build 147.2 ms, link 32.3 ms, program stopped 1.3 ms)
          changed: step.0.reprju7tb1
          changed: allowed.0.reprju7tb1
          changed: decide.0.reprju7tb1
          changed: review.0.reprju7tb1
          exit code 0
-  9.29 | rules 2: asked 10 again, 0 changed
-  9.69 | rules 2: asked 10 again, 0 changed
- 10.09 | age 30, amount 100: true -> false
+  9.34 | rules 2: asked 10 again, 0 changed
+  9.74 | age 30, amount 100: true -> false
 ```
 
 <!-- source: recorded.txt -->
 ```
- 10.50 | rules 2: asked 10 again, 0 changed
- 10.90 | 40 cases, rules 2
+ 10.15 | rules 2: asked 10 again, 0 changed
+ 10.56 | 40 cases, rules 2
 ```
 
 ## Why it goes on
@@ -65,7 +67,8 @@ Ten at a time are asked again. One of them is decided differently now.
 ## Where it ends
 
 - Somebody has to raise `rules` with every change of `allowed`. If it is forgotten, the old answers stay and nothing says so.
-- The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call `maybeHotCodeReload`.
 
 Numbers such as 05 or 16 are other examples: [01 to 14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live), [15 to 22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263).
 

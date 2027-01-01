@@ -35,13 +35,16 @@ The waiting job is done by the new code. The other three are not counted twice.
 
 <!-- source: recorded.txt -->
 ```
- 10.08 | total 12, waiting 1
- 10.08 $ nifexec reload nimcache/n/retmpr8ra1/retmpr8ra1.asm.nif
-         applied in 558.2 ms (build 426.4 ms, link 130.7 ms, program stopped 1.1 ms)
+  9.11 | total 12, waiting 1
+  9.52   the changed source is saved
+  9.62 | total 12, waiting 1
+ 10.13 | total 24, waiting 0
+ 10.13 $ nifexec reload nimcache/n/retmpr8ra1/retmpr8ra1.asm.nif
+         applied in 599.7 ms (build 180.5 ms, link 35.7 ms, program stopped 0.6 ms)
          changed: count.0.retmpr8ra1
          exit code 0
- 10.58 | total 24, waiting 0
- 11.09 | total 24, waiting 0
+ 10.63 | total 24, waiting 0
+ 11.13 | total 24, waiting 0
 ```
 
 ## Why it goes on
@@ -51,7 +54,8 @@ The waiting job is done by the new code. The other three are not counted twice.
 ## Where it ends
 
 - A reload never repeats work by itself. The program has to keep what it wants to try again.
-- The outputs are from the recording of the video (macOS arm64). Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The outputs are from a run on macOS arm64. Its pauses are longer than in the published source, so that one can follow. The time at `$` is when the answer came, not when the command was given. Times and counts differ from run to run.
+- The video shows an earlier version, which could also replace code in the middle of a loop. Its programs did not call `maybeHotCodeReload`.
 
 Numbers such as 05 or 16 are other examples: [01 to 14](https://github.com/jasagiri/nimony/tree/live-examples/examples/live), [15 to 22](https://github.com/nim-lang/nimony/pull/3651#issuecomment-8109041263).
 

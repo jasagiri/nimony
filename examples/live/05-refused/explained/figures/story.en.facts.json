@@ -1,11 +1,11 @@
 {
  "labels": [
   "1. A purse fills with coins",
-  "one: 14",
+  "one: 13",
   "2. A typo",
   "result = purse.length",
   "build failed",
-  "one: 15",
+  "one: 14",
   "3. A field for coins on the heap",
   "shiny: bool",
   "refused",
