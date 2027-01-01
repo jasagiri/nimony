@@ -3,7 +3,7 @@
 # everything over, and the next reload takes the old home away. (In the REPL one
 # declares the type again, and the values are carried over by themselves.)
 {.feature: "assumeSync".}   # only one thread uses the globals
-import std / [syncio, os]
+import std / [syncio, os, livereload]
 
 type Account = object
   name: string
@@ -40,5 +40,6 @@ proc main() =
     step()
     flushFile stdout
     sleep 20
+    maybeHotCodeReload()
 
 main()

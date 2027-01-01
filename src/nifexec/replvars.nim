@@ -12,8 +12,10 @@
 ## The type of `var x = e` is what the compiler found out, read from the `.s.nif` file.
 ## `typeof(e)` would change its meaning together with the names in `e`.
 
-import std / [strutils, tables, sets]
+import std / [strutils, syncio, tables, sets]
 import nifreader, stringviews
+
+include ".." / lib / compat2          # onRaiseQuit
 
 const Mark = "_repl"
 
@@ -33,7 +35,7 @@ proc plain*(s: string): string =
       result.add s[i]
       inc i
 
-proc literalEnd*(s: string; i: int): int =
+func literalEnd*(s: string; i: int): int =
   ## Behind the string, the character or the comment that starts at `i`; `i` if none does.
   result = i
   case s[i]
@@ -146,7 +148,7 @@ proc alias*(t: TypeDecl): string =
 # --------------------- what the compiler knows about the types ----------------
 
 type
-  Tree = ref object
+  Tree = object
     kind: NifKind
     s: string                 # the tag, the symbol or the literal
     kids: seq[Tree]
@@ -242,7 +244,7 @@ proc variableTypes*(nif, module: string): Table[string, string] =
   result = initTable[string, string]()
   var types = Types()
   types.modules.incl module
-  var r = open(nif)
+  var r = nifreader.open(nif)
   discard processDirectives(r)
   while true:
     var t = default(ExpandedToken)
@@ -324,7 +326,7 @@ proc moveProcs*(changed: seq[(TypeDecl, TypeDecl)]): string =
   for (old, new) in changed:
     let k = kind(new)
     if kind(old) == k and new.params.len == 0 and k in {ObjectType, RefType}:
-      let body = (if k == RefType: OfRef else: OfObject) % [Seen, versioned(old.name, old.version), versioned(new.name, new.version)]
+      let body = onRaiseQuit((if k == RefType: OfRef else: OfObject) % [Seen, versioned(old.name, old.version), versioned(new.name, new.version)])
       heads.add body.strip.splitLines[0].strip(chars = {' ', '='}) & "\n"
       bodies.add body
-  result = heads & Containers % [Seen] & bodies
+  result = heads & onRaiseQuit(Containers % [Seen]) & bodies

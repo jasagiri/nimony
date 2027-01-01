@@ -21,7 +21,6 @@ import tracedthreads, hostcalls
 include ".." / lib / compat2          # path
 
 # Nothing here comes from a C header, so that the native backend compiles it, too.
-# `livetester` compares the layout and the values with the headers.
 
 type
   UserRegs = object           ## `struct user_regs_struct`
@@ -122,7 +121,7 @@ proc start*(exe: string; args: seq[string]; ignoreInterrupt = false): Child =
   let pid = Pid(pcall fork())
   if pid < 0: die "fork: " & errorText(clong(pid))
   if pid == 0:
-    if ignoreInterrupt: signal(SIGINT, SIG_IGN)
+    if ignoreInterrupt: ignoreSignal(SIGINT)
     if pcall(ptrace(PTRACE_TRACEME, 0, 0, 0)) == 0: discard execv(path.toCString, raw(argv))
     exitnow 127
   result = Child(pid: pid, mem: -1, threads: toTable({pid: TracedThread(known: true)}))
@@ -262,8 +261,8 @@ proc firstThread*(c: Child): FirstThread =
   result.sp = uint64(regs.rsp)
   for line in lines(procFile(c, "maps")):
     let r = line.split(' ', 1)[0].split('-')
-    let last = uint64(parseHexInt(r[1]))
-    if uint64(parseHexInt(r[0])) <= result.sp and result.sp < last:
+    let last = hexNumber(r[1])
+    if hexNumber(r[0]) <= result.sp and result.sp < last:
       result.stack = newSeq[uint64](int(last - result.sp) div 8)
       if pread(c.mem, addr result.stack[0], result.stack.len * 8, Off(result.sp)) != result.stack.len * 8:
         die "cannot read the stack of the program"
@@ -306,7 +305,8 @@ proc touched(c: Child; at: uint64; pages: int): seq[bool] =
 iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] {.sideEffect.} =
   ## All the program can write to, without what is reserved for later (from `dataEnd`
   ## on), what is below the end of the first stack and what was never used. Nothing
-  ## at all stands for a part that cannot be read.
+  ## at all stands for a part that cannot be read. A stack the program made itself can
+  ## have anything below it, so there only the one of the system is cut.
   var regs = default(UserRegs)                     # all 0 when the first thread has ended
   if c.threads.getOrDefault(c.pid).stopped: check ptraceRegs(PTRACE_GETREGS, c.pid, 0, regs), "PTRACE_GETREGS"
   for line in lines(procFile(c, "maps")):
@@ -317,7 +317,8 @@ iterator writableMemory*(c: Child; dataEnd: uint64): seq[uint64] {.sideEffect.} 
       var last = hexNumber(r[1])
       if at >= LinuxLiveArea.dataBase and at < LinuxLiveArea.dataBase + LinuxLiveArea.dataSize:
         last = min(last, dataEnd)
-      if uint64(regs.rsp) >= at and uint64(regs.rsp) < last: at = uint64(regs.rsp) and not 7'u64
+      if f.len > 5 and f[5] == "[stack]" and uint64(regs.rsp) >= at and uint64(regs.rsp) < last:
+        at = uint64(regs.rsp) and not 7'u64
       let anonymous = f[4] == "0"
       while at < last:
         # As much as one call can tell about, then the used runs in it.

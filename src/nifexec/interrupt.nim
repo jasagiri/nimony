@@ -28,6 +28,8 @@ elif defined(macosx) and defined(arm64): import child_macos
 const
   LoopProc* = "replLoop"
   StepProc* = "replStep"
+  ReloadReady* = "\6" ## printed when a new version waits for `maybeHotCodeReload`
+  ReloadDone* = "\7"  ## printed when a reload was answered
 
 type
   Region = object
@@ -38,13 +40,15 @@ type
   Place = enum
     Idle, Left, WillLeave, NotNow
 
+proc initRegion(module, name: string; start, stop: uint64; uses: LiveUses): Region =
+  Region(start: start, stop: stop, name: name, uses: uses,
+         isOwn: name.endsWith("." & module) and name.count('.') == 2 and name[0] != '=')
+
 proc regions(state, module: string; old: seq[OldCode]): seq[Region] =
   result = @[]
-  proc region(name: string; start, stop: uint64; uses: LiveUses): Region =
-    Region(start: start, stop: stop, name: name, uses: uses,
-           isOwn: name.endsWith("." & module) and name.count('.') == 2 and name[0] != '=')
-  for name, p in load(state).procs: result.add region(name, p.vaddr, p.vaddr + uint64(p.size), p.uses)
-  for o in old: result.add region(o.name, o.start, o.stop, o.uses)
+  for name, p in load(state).procs:
+    result.add initRegion(module, name, p.vaddr, p.vaddr + uint64(p.size), p.uses)
+  for o in old: result.add initRegion(module, o.name, o.start, o.stop, o.uses)
 
 proc find(rs: seq[Region]; address: uint64): int =
   for i, r in rs:

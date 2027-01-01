@@ -27,7 +27,7 @@ import "../core" / [asmslots, machinedesc, analyser, planner, programs, asmbuf,
                     layout, stress]
 import machine_a64 as machine
 import "../core" / lengcheck
-import "../../lib/platform"
+import platform
 from machine_cortexm import nil
 from machine_rv32 import nil
 import emit, value, frame, stmt, asmproc
@@ -342,7 +342,7 @@ proc generateCortexM*(buf: var TokenBuf; inputPath: string; tags: TagPool;
 
 proc generateRv32*(buf: var TokenBuf; inputPath: string; tags: TagPool;
                    board = layout.Layout(); facts: seq[string] = @[];
-                   strict = false; extensions: set[CpuExtensionKind] = {}): string =
+                   strict = false; extensions: set[CpuExtension] = {}): string =
   ## Compile a parsed Leng module to RV32IMAFD asm-NIF, which nifasm's `riscv32`
   ## target assembles into a bare-metal firmware image. `extensions` are
   ## the optional CPU extensions the caller asserted (`zbb` for `cpop`/
@@ -411,7 +411,7 @@ proc generateRv32*(buf: var TokenBuf; inputPath: string; tags: TagPool;
 
 proc generateA64*(buf: var TokenBuf; inputPath: string; tags: TagPool;
                   linux = false; crtEntry = false; facts: seq[string] = @[];
-                  strict = false; reloadable = false): string =
+                  strict = false): string =
   ## Compile a parsed Leng module to AArch64 asm-NIF text — Darwin/Mach-O by
   ## default, or Linux/ELF when `linux` (svc-based syscalls, static, no dyld/TLV),
   ## which `nifasm`'s `linux_arm64` target assembles to a qemu-runnable ELF.
@@ -431,7 +431,6 @@ proc generateA64*(buf: var TokenBuf; inputPath: string; tags: TagPool;
   g.prog = collect(buf, inputPath, tags, darwin = not linux, crtEntry = crt,
                    facts = facts)
   g.prog.strictLeng = strict
-  g.prog.reloadable = reloadable
   g.adoptProgram()
   g.ab.tree StmtsA64:
     g.ab.tree ArchD: g.ab.ident (if linux: "linux_arm64" else: "arm64")

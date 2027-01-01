@@ -89,6 +89,15 @@ import std / [syncio, assertions, strutils, varints, bitops]
 import nifcore
 import vfs
 
+when not declared(byteSwap):
+  func byteSwap(x: uint64): uint64 =
+    ## Nim 2.4.4 and older have no `bitops.byteSwap`.
+    result = ((x and 0x00FF00FF00FF00FF'u64) shl 8) or
+             ((x shr 8) and 0x00FF00FF00FF00FF'u64)
+    result = ((result and 0x0000FFFF0000FFFF'u64) shl 16) or
+             ((result shr 16) and 0x0000FFFF0000FFFF'u64)
+    result = (result shl 32) or (result shr 32)
+
 include compat2   # `onRaiseQuit`: run a raising call and `quit` on failure; identity under Nim
 
 # Bulk string data access. Under Nimony these come from `system`; a `string`'s
@@ -107,6 +116,9 @@ when not defined(nimony):
       else: cast[ptr UncheckedArray[char]](addr(s[start]))
   when not declared(endStore):
     proc endStore*(s: var string) {.inline.} = discard
+  when not compiles((var dummy = ""; endStore(dummy, 0))):
+    proc endStore(s: var string; start: int) {.inline.} =
+      endStore(s)
 
 const
   UnusedNameTag* = "unusedname"
@@ -304,10 +316,7 @@ func appendRaw(s: var string; p: pointer; n: int) =
   if n > 0:
     let old = s.len
     copyMem(cast[pointer](beginStore(s, old + n, old)), p, n)
-    # Writing at `old` is past the 7-byte inline prefix once the string is long,
-    # so `endStore` would recopy a prefix that did not change.
-    if old < 8:
-      endStore(s)
+    endStore(s, old)
 
 func appendU64(s: var string; x: uint64) =
   var v = x
@@ -373,7 +382,7 @@ proc storeToString*(b: var TokenBuf; dottedSuffix = ""): string =
   # Patch the fixed-width header slot to point at the index.
   var io = uint64 indexOffset
   copyMem(cast[pointer](beginStore(result, result.len, MagicLen)), addr io, 8)
-  endStore(result)
+  endStore(result, MagicLen)
 
 proc storeToFile*(b: var TokenBuf; f: File; dottedSuffix = "") =
   ## Write `b` (token stream + pools + symbol index) to an already-open binary

@@ -1,6 +1,6 @@
 # An order that has begun is finished by the recipe it began with, also when that
 # recipe is replaced while the order waits. No order gets half of each.
-import std / [syncio, os, threadpool, ioring]
+import std / [syncio, os, threadpool, ioring, livereload]
 
 proc pause() {.passive.} =
   var res = 0
@@ -29,5 +29,6 @@ proc main() =
   while true:
     takeOrder()
     sleep 20
+    maybeHotCodeReload()
 
 main()

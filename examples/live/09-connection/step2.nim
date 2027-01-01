@@ -1,7 +1,7 @@
 # A server and its client talk over one connection. What the server says changes
 # while the line stays open: nobody has to connect or to log in again.
 {.feature: "assumeSync".}   # only the server uses the global
-import std / [syncio, os, socket, threadpool]
+import std / [syncio, os, socket, threadpool, livereload]
 
 var name = ""               # who logged in
 
@@ -35,6 +35,8 @@ proc main() =
     submit delay(serve(door))
     submit delay(visit(port))
   except: quit "cannot listen"
-  while true: sleep 100
+  while true:
+    sleep 100
+    maybeHotCodeReload()
 
 main()

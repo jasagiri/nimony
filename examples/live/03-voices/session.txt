@@ -5,11 +5,11 @@ step2
 > alto sings verse 1, bass verse 1
 step3
 # only the old one changes
-soon in effect: `singAlto.0.
+changed: altoVerse.0.
 > alto sings verse 2, bass verse 1
 step4
 # only the new one changes
-soon in effect: `singBass.0.
+changed: bassVerse.0.
 > alto sings verse 2, bass verse 2
 step5
 # the new one is ready, so the old one leaves

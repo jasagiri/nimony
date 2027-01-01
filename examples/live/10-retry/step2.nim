@@ -1,7 +1,7 @@
 # A job that fails is not lost. It waits until the bug is fixed, and is then done
 # by the new code, with nothing to start again.
 {.feature: "assumeSync".}   # only one thread uses the globals
-import std / [syncio, os, strutils]
+import std / [syncio, os, strutils, livereload]
 
 var waiting = @["3 apples", "4 pears", "a dozen eggs", "5 plums"]
 var total = 0
@@ -29,5 +29,6 @@ proc main() =
     echo "total ", total, ", waiting ", waiting.len
     flushFile stdout
     sleep 20
+    maybeHotCodeReload()
 
 main()

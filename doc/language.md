@@ -1561,6 +1561,11 @@ No new ranking category is introduced; the existing rules do the work:
 
 The "nesting" of a type's generic parameters is used in order to form a relation between two types. A type `G[A[T]]` is more specific than a type `G[T]` as it has more information about the type `T`. Thus for overload resolution the more specific type is preferred.
 
+A routine is more specific than another one if it is at least as specific in every
+parameter and more specific in at least one. If neither routine is more specific, or
+if the types of a parameter cannot be compared, the call is ambiguous. The order of
+the declarations never matters.
+
 
 ### Some Examples
 
@@ -2641,6 +2646,17 @@ heap, so such a signature is a static error, whatever the body returns:
   proc first(a: array[1, int]): var int = ... # Error
   ```
 
+The [`establishesBorrow` pragma](#establishesborrow-pragma) lifts this
+restriction: it states that the result does lie in the argument:
+
+  ```nim
+  proc first(a: array[1, int]): var int {.establishesBorrow.} = a[0] # ok
+
+  var x = [1]
+  first(x) = 5
+  assert x[0] == 5
+  ```
+
 A first parameter of a view type is the exception: it stays the classical
 pass-by-object-size that is used for all value parameters (by value or by
 reference depending on the object's size). The existing view-result
@@ -2744,6 +2760,21 @@ Disjoint fields of the same object are fine:
   swap(o.x, o.y)   # OK: disjoint fields
   ```
 
+An argument that is a location inside a container, such as `s[0]`, or a view of
+one stays borrowed until the call it is passed to has read it. The evaluation of
+a later argument cannot mutate that container either:
+
+  ```nim
+  proc clear(s: var seq[string]): int =
+    s.shrink 0
+    result = 0
+
+  show(s[0], clear(s))  # Error: 's' is borrowed and cannot be mutated
+
+  let first = s[0]
+  show(first, clear(s)) # OK: `first` is a copy
+  ```
+
 ### Mutation of borrowed paths
 
 When iterating over a collection, the compiler borrows from the underlying path.
@@ -2825,6 +2856,13 @@ information across the call boundary:
   converter toOpenArray*[T](s: seq[T]): openArray[T] {.inline, establishesBorrow.} =
     openArray[T](a: rawData(s), len: s.len)
   ```
+
+It is also what allows a `var T` result for a first parameter that is a plain
+value, such as an array of `int` (see [Var return type](#var-return-type)). The
+body is still checked: the result has to be derived from the first parameter.
+The compiler does not check that an argument converted to the parameter's type,
+such as a `range[0..5]` passed as an `int`, keeps to its own range when it is
+written through the result.
 
 Overloads that build a view out of something with no owner do not carry it —
 borrowing from a raw pointer would be meaningless:

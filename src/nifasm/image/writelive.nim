@@ -16,10 +16,6 @@
 ##
 ##   (write vaddr "bytes")
 ##   (jump old new)        make the proc at `old` jump to `new`
-##   (loop old size room new)
-##                         a thread that comes to the start of the loop at `old`, which
-##                         is `size` bytes long, goes on with the one at `new`; whoever is
-##                         in the `room` bytes before it comes there, too
 ##   (version old size digest newdigest name uses passive frame)
 ##                         the version of a proc this patch supersedes; a call in
 ##                         progress runs on in the `size` bytes at `old` and may still
@@ -54,14 +50,16 @@ type
     data*: seq[byte]
 
 proc collectCasts(n: Cursor; casts: var OrderedTable[string, bool]) =
-  ## The `T` of every `cast[ptr T]`.
+  ## The types that every `cast` makes pointers to: the `T` of `cast[ptr T]` and of
+  ## `cast[ptr ptr T]`.
   if n.kind != TagLit: return
   let isCast = n.isNode("cast")
   var k = n
   k.into:
-    if isCast and k.hasMore and (k.isNode("ptr") or k.isNode("aptr")):
-      var t = k.childCursor
-      if t.kind == Symbol: casts[liveName(symName(t))] = true
+    if isCast and k.hasMore:
+      var found = initOrderedTable[string, bool]()
+      pointees k, found
+      for name in found.keys: casts[liveName(name)] = true
     while k.hasMore:
       collectCasts k, casts
       skip k
@@ -127,9 +125,20 @@ proc nilMark(n: Cursor): string =
 proc collectMarks(n: Cursor; path: string; res: var seq[string]) =
   ## The entries of `LiveState.ranges` for the type `n`.
   if n.kind == Symbol: res.add path & " =" & liveName(symName(n))
-  if n.kind != TagLit or n.isNode("enum") or n.isNode("onum") or n.isNode("anum"): return
+  if n.kind != TagLit: return
   var k = n
-  if n.isNode("rangetype"):
+  if n.isNode("enum") or n.isNode("onum") or n.isNode("anum"):
+    var ordinals = "enum"
+    k.into:
+      while k.hasMore:
+        if k.isNode("efld"):
+          var f = k.childCursor
+          for _ in 0 ..< 4: skip f              # name, export marker, pragmas, type
+          ordinals.add " " & boundText(f.childCursor)
+        skip k
+    res.add path & " " & ordinals
+  elif n.isNode("i") or n.isNode("u"): res.add path & " any"
+  elif n.isNode("rangetype"):
     k.into:
       skip k                                    # the base type
       var bounds: seq[string] = @[]
@@ -163,6 +172,20 @@ proc collectMarks(n: Cursor; path: string; res: var seq[string]) =
       collectMarks k, path & "/()", res         # what it returns
       while k.hasMore: skip k
   elif n.isNode("distinct"): collectMarks n.childCursor, path, res
+  elif n.isNode("set"):
+    k = n.childCursor
+    if k.isNode("i"): res.add path & "/{ any"
+    elif k.isNode("u") or k.isNode("c") or k.isNode("bool"): res.add path & "/{ 0.."
+    else: collectMarks k, path & "/{", res
+  elif n.isNode("array"):
+    k.into:
+      collectMarks k, path & "/0", res
+      skip k
+      if k.isNode("rangetype"):                 # nimsem always makes one of the index
+        var first = k.childCursor
+        skip first                              # the base type
+        res.add path & "/[ from " & boundText(first)
+      while k.hasMore: skip k
   elif n.isNode("object") or n.isNode("case") or n.isNode("of") or n.isNode("else") or n.isNode("stmts"):
     # The fields in the branches of an object are its fields, too.
     k.into:
@@ -196,6 +219,7 @@ proc collectRanges(n: Cursor; res: var OrderedTable[string, seq[string]]) =
     if isType: skip k                           # generic parameters
     skip k                                      # pragmas
     var marks: seq[string] = @[]
+    if k.isNode("distinct"): marks.add "/~ distinct " & name
     collectMarks k, "", marks
     if marks.len > 0: res[name] = marks
   else:
@@ -333,8 +357,6 @@ proc collectLive(a: var GenContext; labelPos: Table[int, int]; codeVaddr: uint64
   for p in a.unwind:
     sizes[liveName(p.name)] = p.stop - p.start
     frames[liveName(p.name)] = frameRows(p, dwarfArchOf(a.target))
-  var loops = initTable[string, seq[int]]()
-  for i in 0 ..< a.loops.len: loops.mgetOrPut(liveName(a.loops[i].owner), @[]).add i
   var syms = move a.rootScope.syms   # iterated as a local: it is reached through a `ref`
   for id, sym in syms:
     let name = liveName(a.nameOf(id))
@@ -350,6 +372,13 @@ proc collectLive(a: var GenContext; labelPos: Table[int, int]; codeVaddr: uint64
     of skTvar:
       if id in a.generatedSymbols and not sym.gsFixedSlot and sym != a.tlsSelfSym:
         result.tvars[name] = LiveVar(off: sym.offset, typ: rendered(sym.typ))
+    of skRodata:
+      if id in a.generatedSymbols and name.find("`vt.") >= 0:
+        # With pointers in it a const is in the data on macOS, else in the code.
+        if a.target.format == ImageFormat.MachO and sym.dataConst:
+          result.tables.add (name, result.bssVaddr + uint64(sym.size))
+        elif labelPos.hasKey(sym.offset):
+          result.tables.add (name, codeVaddr + uint64(labelPos.getOrQuit(sym.offset)))
     of skProc:
       if labelPos.hasKey(sym.offset):
         result.procs[name] = LiveProc(vaddr: codeVaddr + uint64(labelPos.getOrQuit(sym.offset)),
@@ -358,15 +387,6 @@ proc collectLive(a: var GenContext; labelPos: Table[int, int]; codeVaddr: uint64
                                       sig: rendered(sym.typ),
                                       uses: usesOf(a, id, labelPos, labelPos.getOrQuit(sym.offset)),
                                       frame: frames.getOrDefault(name))
-        let own = loops.getOrDefault(name)
-        if own.len == digester.loops.len:
-          for k, i in own:
-            let first = labelPos.getOrQuit(a.loops[i].first)
-            result.procs.getOrQuit(name).loops.add LiveLoop(
-              first: first - labelPos.getOrQuit(sym.offset),
-              size: labelPos.getOrQuit(a.loops[i].stop) - first,
-              room: first - labelPos.getOrQuit(a.loops[i].enter),
-              state: digester.loops[k] & "/" & a.loops[i].frame)
         if name.startsWith("`ini."): result.started[name] = result.procs.getOrQuit(name).body
     else: discard
   a.rootScope.syms = move syms
@@ -515,9 +535,10 @@ proc compareTypes(old, new: LiveState; changed, problems: var seq[string]) =
 
 proc compareClasses(old, new: LiveState; problems: var seq[string]) =
   ## An object points to the table its class had when it was made, and the new code
-  ## looks for a method at the place it has in the new table.
+  ## looks for a method at the place it has in the new table. So the places have to
+  ## stay; what a place calls is changed in the old tables, see `changeTables`.
   for name, now in new.classes:
-    if old.classes.hasKey(name) and old.classes.getOrQuit(name) != now:
+    if old.classes.hasKey(name) and not sameSlots(old, new, old.classes.getOrQuit(name), now):
       let was = old.classes.getOrQuit(name)
       let class = name.substr(0, name.find('`') - 1)
       if name.find("`dy.") >= 0:
@@ -526,11 +547,46 @@ proc compareClasses(old, new: LiveState; problems: var seq[string]) =
         var parts: seq[string] = @[]
         for e in now:
           if e notin was and e.find('.') >= 0: parts.add "`" & e & "` is new"
+          elif not sameSlot(old, new, e, e): parts.add "`" & e & "` takes or returns something else"
         for e in was:
           if e notin now and e.find('.') >= 0: parts.add "`" & e & "` is gone"
         if parts.len == 0: parts.add "they are in another order"
         problems.add "class `" & class & "` has other methods now: " & parts.join(", ") &
                      ". An object keeps the methods it was made with"
+
+proc changeTables(patch: var TokenBuf; old, new: LiveState) =
+  ## A class that overrides a method now, or does not anymore, has another proc in a
+  ## slot of its table. A jump cannot do that for the tables there are, as the proc
+  ## may be the one of the class it inherits from, too. The slots are written instead.
+  var told: seq[string] = @[]
+  for (name, vaddr) in old.tables:
+    if not old.classes.hasKey(name) or not new.classes.hasKey(name): continue
+    let was = old.classes.getOrQuit(name)
+    let now = new.classes.getOrQuit(name)
+    let first = methodsStart(now)
+    var others: seq[int] = @[]
+    for i in first ..< now.len:
+      if not sameSlot(old, new, was[i], now[i]): others.add i
+    if others.len == 0: continue
+    # No proc may have changed by this, so it is told on its own.
+    let class = name.substr(0, name.find('`') - 1)
+    if class notin told:
+      told.add class
+      patch.node "class": patch.addName class
+    for i in others:
+      let target = new.procs.getOrQuit(now[i]).vaddr
+      var bytes = newString(8)
+      for k in 0 ..< 8: bytes[k] = char((target shr (8 * k)) and 0xFF)
+      patch.node "write":
+        # Behind the display and its length: a word for every method.
+        patch.addIntLit int64(vaddr) + 16 + 8 * (i - first)
+        patch.addText bytes
+
+proc placeOf(c: MarkChange): string =
+  ## The fields that lead to it.
+  result = ""
+  for part in c.where.split('/'):
+    if part.find('.') > 0: result.add " in `" & part & "`"
 
 proc passiveOf(name: string): string =
   if isCoroState(name): coroOf(name) else: ""
@@ -558,7 +614,8 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
   let area = liveArea(a)
   var new = collectLive(a, labelPos, codeVaddr)
   var problems = old.problems
-  renameProcs new, matchProcs(old, new, problems)
+  var notes = old.notes
+  renameProcs new, matchProcs(old, new, problems, notes)
   compareVars("global variable", old.gvars, new.gvars, old.moves, problems)
   compareVars("thread-local variable", old.tvars, new.tvars, @[], problems)
   var changed: seq[string] = @[]
@@ -585,7 +642,6 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
           problems.add "enum `" & name & "` changed: `" & value & "` was " & $ord &
                        ", now " & $values.getOrQuit(value)
 
-  var notes = old.notes
   var patch = createTokenBuf(1000, old.pool, old.tags)
   patch.openTag patch.tags.registerTag("stmts")
   for name, p in new.procs:
@@ -599,13 +655,8 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
       if keepsOld: discard "called only by code of its own generation"
       elif sameType(was.sig, p.sig):
         patch.addInts "jump", [int(was.vaddr), int(p.vaddr)]
-        # Also when nothing changed: whoever is in an older version finds the next one
+        # Also when nothing changed: a call of an older version finds the next one
         # by way of this one.
-        for l in was.loops:
-          for k in p.loops:
-            if l.state == k.state:
-              patch.addInts "loop", [int(was.vaddr) + l.first, l.size, l.room,
-                                     int(p.vaddr) + k.first - k.room]
       else:
         notes.add "proc `" & name & "` changed its signature: code that is already " &
                   "running keeps calling the old one"
@@ -623,6 +674,10 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
     var note = "global variable `" & m.name & "` has a new layout and keeps its value"
     for i, f in m.added:
       note.add (if i == 0: "; new: " else: ", ") & "`" & shown(f) & "`"
+    if m.unset and m.added.len > 0: note.add ", zeroed even if the type has a default value"
+    for f in m.grown:
+      note.add "; " & (if f.len > 0: "the array `" & shown(f) & "`" else: "it") & " has more elements"
+      if m.unset: note.add ", zeroed"
     notes.add note
   patch.addInts "dataend", [int(old.bssVaddr) + old.dataNext]
   for name in changed:
@@ -636,6 +691,11 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
       if why.len > 0:
         problems.add noZeroIn("field `" & shown(f) & "` of global variable `" & m.name & "` is new", why) &
                      ZeroAdvice & ", or the variable a constant initial value"
+    for f in m.grown:
+      let why = if m.unset: whyNoZero(new, "", if f.len > 0: m.name & "/" & f else: m.name) else: ""
+      if why.len > 0:
+        problems.add noZeroIn((if f.len > 0: "the array `" & shown(f) & "` of " else: "") & "global variable `" & m.name &
+                              "` has new elements", why) & ZeroAdvice
   # A thread-local variable cannot have an initial value, so nimsem takes none that needs one.
   for name, v in new.gvars:
     if not old.gvars.hasKey(name):
@@ -669,15 +729,35 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
     var seen = initOrderedTable[string, bool]()
     var changes: seq[MarkChange] = @[]
     compareMarks old.ranges, new.ranges, name, name, seen, changes
-    var bounds, mayBeNil, noNil = false
+    var bounds, mayBeNil, noNil, noEnum = false
     var where = ""
     for c in changes:
-      if c.now == "notnil" and not c.called:
-        if not noNil:
-          for part in c.where.split('/'):
-            if part.find('.') > 0: where.add " in `" & part & "`"
+      let lost = lostOrdinal(c)
+      if lost.len > 0:
+        # An enum that lost a value itself is dealt with above.
+        if not noEnum and not new.enums.hasKey(name):
+          problems.add "`" & name & "` has another enum type now" & placeOf(c) &
+                       ", without a value the program can have there: " & lost &
+                       ". Keep the type, or use another name"
+        noEnum = true
+      elif c.now == "notnil" and not c.called:
+        if not noNil: where = placeOf(c)
         noNil = true
       elif c.now == "nil" or c.was == "nil": mayBeNil = true
+      elif c.now.startsWith("distinct "):
+        # The backend sees no difference, but metres that count as feet now are wrong.
+        if not c.called:
+          notes.add "`" & name & "` is `" & c.now.substr(9) & "` now" & placeOf(c) & " and was `" & c.was.substr(9) &
+                    "`: values the program already has stay as they are"
+      elif c.now.startsWith("bits "):
+        if not c.called:
+          problems.add "the values of a `set` of `" & name & "` start at another number now" & placeOf(c) &
+                       ": what is in it would be taken for other values"
+      elif c.now.startsWith("from "):
+        if not c.called:
+          problems.add "the index of an array of `" & name & "` starts at " & c.now.substr(5) & " now" & placeOf(c) &
+                       " and started at " & c.was.substr(5) & ": its elements would all get another index"
+      elif c.now.startsWith("enum "): discard "it has them all, or is only what a proc takes"
       else: bounds = true
     if noNil:
       problems.add "`" & name & "` may not be nil any more" & where &
@@ -735,6 +815,8 @@ proc writeLivePatch*(a: var GenContext; outfile: string; labelPos: Table[int, in
     patch.node "write":
       patch.addIntLit int64(w.vaddr)
       patch.addText bytes
+  changeTables patch, old, new
+  for table in old.tables: new.tables.add table
   for (vaddr, name) in imports:
     patch.node "import":
       patch.addIntLit int64(vaddr)

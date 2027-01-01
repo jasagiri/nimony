@@ -17,7 +17,8 @@ when defined(nimony):
   {.feature: "lenientnils".}
   {.feature: "untyped".}
 import std / [parseopt, sets, strutils, os, assertions, syncio, dirs, paths]
-import ".." / lib / [tooldirs, argsfinder, nimversion, platform]
+import ".." / lib / [tooldirs, argsfinder, nimversion]
+import platform
 
 import ".." / gear2 / modnames
 import semmain, sem, nifconfig, semos, semdata, deps, langmodes, cli
@@ -393,11 +394,27 @@ proc handleCmdLine(c: var CmdOptions; p: var OptParser) =
 
     of cmdEnd: assert false, "cannot happen"
 
+proc defineFromRow(argsFile: string; row: ArgsRow): string =
+  ## `(define key value?)` as the `key` or `key=value` that `-d:` takes.
+  if row.values.len notin 1..2 or row.values[0].len == 0:
+    quit argsError(argsFile, row.line, "expected `" & row.tag & " key` or `" & row.tag &
+      " key value`; put the value in double quotes if it contains spaces")
+  result = row.values[0]
+  if result.find({'=', ':'}) >= 0:
+    quit argsError(argsFile, row.line, "invalid key: " & result &
+      "; write `" & row.tag & " key value` to give a define a value")
+  if row.values.len == 2:
+    result.add '='
+    result.add row.values[1]
+
 proc handleArgsFile(c: var CmdOptions; argsFile: string) =
   ## `nimony.args`: a tag is the name of an option, `define foo` or `compat`.
   for row in readArgsFile(argsFile):
-    let val = if row.values.len > 0: row.values[0] else: ""
-    if row.values.len > 1:
+    let isDefine = normalize(row.tag) in ["define", "d"]
+    let val = if isDefine: defineFromRow(argsFile, row)
+              elif row.values.len > 0: row.values[0]
+              else: ""
+    if row.values.len > 1 and not isDefine:
       quit argsError(argsFile, row.line, "`" & row.tag &
         "` takes a single value; put it in double quotes if it contains spaces")
     elif normalize(row.tag) in ["path", "p"]:
@@ -518,13 +535,13 @@ proc compileProgram(c: var CmdOptions) =
   # so stdlib `when defined(<ext>)` gates fire (deps forwards those defines
   # to arkham as `--cpuExtension:<name>`); presets themselves define nothing.
   for presetKind in uncheckedBorrow(c.config.cpuPresets):
-    if presetKind notin CPU[c.config.targetCPU].presets:
+    if presetKind notin CpuInfos[c.config.targetCPU].presets:
       quit "nimony: --cpuPreset:" & $presetKind &
-        " is not defined for target CPU " & CPU[c.config.targetCPU].name
+        " is not defined for target CPU " & $(c.config.targetCPU)
   for kind in uncheckedBorrow(c.config.cpuExtensions):
-    if kind notin CPU[c.config.targetCPU].extensions:
+    if kind notin CpuInfos[c.config.targetCPU].extensions:
       quit "nimony: --cpuExtension:" & $kind &
-        " is not defined for target CPU " & CPU[c.config.targetCPU].name
+        " is not defined for target CPU " & $(c.config.targetCPU)
     c.config.addDefine cpuExtensionDefine(kind)
     c.commandLineArgs.add "--define:" & cpuExtensionDefine(kind)
     # Host compiles (macro plugins) execute on this machine: they may see
@@ -532,7 +549,7 @@ proc compileProgram(c: var CmdOptions) =
     # `defined(<ext>)` in compile-time code never pairs a foreign
     # extension with the host CPU. Cross compiles degrade to the
     # portable expansion in macros; templates still see the target.
-    if kind in CPU[hostCPUKind()].extensions:
+    if kind in CpuInfos[hostCPUKind()].extensions:
       c.hostCommandLineArgs.add "--define:" & cpuExtensionDefine(kind)
   let nativeLinksLibc = nativeBackend and optOutAll and c.config.targetOS == osLinux
   if nativeBackend and not nativeLinksLibc:

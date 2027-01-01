@@ -1,7 +1,7 @@
 # A reload that cannot be done says why, and the program runs on as if nothing
 # had been asked. Two tries fail here, the last one works.
 {.feature: "assumeSync".}   # only one thread uses the globals
-import std / [syncio, os]
+import std / [syncio, os, livereload]
 
 type Coin = ref object
   value: int
@@ -18,5 +18,6 @@ proc main() =
     echo "one: ", earn()
     flushFile stdout
     sleep 20
+    maybeHotCodeReload()
 
 main()

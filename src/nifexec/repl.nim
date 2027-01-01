@@ -18,10 +18,20 @@
 ## * A type that is declared again is a new type. A reload cannot convert what is on the
 ##   heap, but here all values belong to variables whose types are known: new variables
 ##   get what `replMove` makes of the old ones, see `replvars`.
+## * The program sleeps until there is a line for it. When a new version is ready `nifexec run`
+##   prints `ReloadReady`, and the REPL answers with the line that makes the program call
+##   `maybeHotCodeReload`.
 ## * Everything else becomes the body of `replStep`, which the program calls once.
 
-import std / [os, osproc, posix, sets, streams, strutils, syncio, tables, terminal]
-import replvars, interrupt
+when defined(nimony):
+  {.feature: "lenientnils".}
+  {.feature: "assumeSync".}             # there is one thread
+
+import std / [dirs, os, osproc, posix, sets, streams, strutils, syncio, tables, terminal]
+from std / paths import `$`
+import replvars, interrupt, hostcalls
+
+include ".." / lib / compat2          # canRaise, path
 
 const
   Done = "\4"   ## printed by the program when it wants the next input
@@ -29,6 +39,7 @@ const
   Prelude = """
 {.feature: "assumeSync".}
 import std / syncio
+from std / livereload import nil
 type ReplPrintable = concept
   proc `$`(x: Self): string
 proc replPrint[T: ReplPrintable](x: T) = echo $x
@@ -48,6 +59,9 @@ proc replLoop() {.noinline.} =
     flushFile stdout
     replIsBusy = false
     if not readLine(stdin, line): break
+    while line == "reload":
+      livereload.maybeHotCodeReload()
+      if not readLine(stdin, line): quit 0
     replIsBusy = true
     try: replStep()
     except ErrorCode as e: echo "unhandled: ", e
@@ -151,7 +165,7 @@ proc assignment(s: string): int =
       while first > 0 and s[first-1] in OpChars: dec first
       if first == i or s[first ..< i] notin ["=", "!", "<", ">"]: return i
 
-proc firstWord(s: string): string =
+func firstWord(s: string): string =
   var i = 0
   while i < s.len and s[i] in IdentChars: inc i
   result = s.substr(0, i - 1)
@@ -413,17 +427,20 @@ proc errors(o: string): string =
     result = result.substr(0, at - 1) & result.substr(at + Wrapper.len, last - 1) & result.substr(last + 1)
     at = result.find(Wrapper, at)
 
-proc launch(r: var Repl): (int, string) =
+proc launch(r: var Repl): (int, string) {.canRaise.} =
   let (o, code) = execCmdEx(r.buildCmd)
   if code != 0: return (1, o)
-  for f in walkFiles(r.dir / "nimcache" / "n" / "*" / "*.asm.nif"):
-    if f.extractFilename == f.parentDir.extractFilename & ".asm.nif": r.nif = f
+  # The main module is the one whose directory has its name.
+  for _, found in walkDir(path(r.dir / "nimcache" / "n")):
+    let dir = $found
+    let f = dir / dir.extractFilename & ".asm.nif"
+    if fileExists(f): r.nif = f
   r.p = startProcess(tool"nifexec", args = ["run", "--repl", "--build:" & r.buildCmd, r.nif],
                      options = {poStdErrToStdOut})
   program = Pid(r.p.processID)
   result = (0, "")
 
-proc waitForProgram(r: var Repl): bool =
+proc waitForProgram(r: var Repl): bool {.canRaise.} =
   ## Show what the program prints until it is done. False: it ended.
   var line = ""
   while r.p.outputStream.readLine(line):
@@ -444,6 +461,25 @@ proc waitForProgram(r: var Repl): bool =
   echo "the program ended with exit code ", code, "; the next input starts it again, with the variables at their first values"
   result = false
 
+proc reload(r: var Repl): tuple[code: int, answer: string] {.canRaise.} =
+  ## Every wait is for a line: `nifexec run` and the program share one output.
+  let p = startProcess(tool"nifexec", args = ["reload", r.nif], options = {poStdErrToStdOut})
+  var line = ""
+  while r.p.outputStream.readLine(line):
+    let isReady = line.endsWith(ReloadReady)
+    let isDone = line.endsWith(ReloadDone)
+    if isReady or isDone: line.setLen line.len - 1
+    if line.len > 0 or not (isReady or isDone):
+      echo line                  # of a thread
+      flushFile stdout
+    if isReady:
+      r.p.inputStream.write "reload\n"
+      r.p.inputStream.flush
+    if isDone: break
+  let answer = p.outputStream.readAll
+  result = (p.waitForExit, answer)
+  p.close
+
 proc learnTypes(r: var Repl) =
   ## Replace `typeof(e)` by the type.
   var isNew = false
@@ -457,7 +493,7 @@ proc learnTypes(r: var Repl) =
       v.typ = t
       v.isKnown = true
 
-proc run(r: var Repl; m: Module; step: string; change = Change()): tuple[code: int, answer: string] =
+proc run(r: var Repl; m: Module; step: string; change = Change()): tuple[code: int, answer: string] {.canRaise.} =
   ## Bring the program up to date and let it do `step`. `r.m` becomes `m` only if that worked.
   let first = r.p == nil
   var all = step
@@ -488,8 +524,7 @@ proc run(r: var Repl; m: Module; step: string; change = Change()): tuple[code: i
       r.hasRun = true
       if not waitForProgram(r): return (2, "")
   else:
-    let (o, code) = execCmdEx(quoteShellCommand([tool"nifexec", "reload", r.nif]))
-    result = (code, o)
+    result = reload(r)
   if result.code != 0: return
   if all.len > 0:
     r.p.inputStream.write "\n"
@@ -498,7 +533,7 @@ proc run(r: var Repl; m: Module; step: string; change = Change()): tuple[code: i
   r.m = m
   learnTypes r
 
-proc redeclare(r: var Repl; m: Module; step: string): tuple[code: int, answer: string] =
+proc redeclare(r: var Repl; m: Module; step: string): tuple[code: int, answer: string] {.canRaise.} =
   ## In two steps, if a name is declared again. The value can come from a proc that uses
   ## the old variable, and that proc uses the new one next: so the new one gets its value
   ## and thereby its type first, then its name.
@@ -525,7 +560,7 @@ proc redeclare(r: var Repl; m: Module; step: string): tuple[code: int, answer: s
   result = run(r, m, "")
   if result.code != 0: r.m = before
 
-proc isAboutMove(r: Repl; answer: string): bool =
+proc isAboutMove(r: Repl; answer: string): bool {.canRaise.} =
   ## Is the first error in the generated procs that turn old values into new ones?
   result = false
   let at = answer.find(") Error: ")
@@ -536,7 +571,7 @@ proc isAboutMove(r: Repl; answer: string): bool =
   for i in 0 ..< text.len:
     if text[i].startsWith("proc replMove("): return line > i
 
-proc eval(r: var Repl; input: string) =
+proc eval(r: var Repl; input: string) {.canRaise.} =
   let s = input.strip(leading = false)
   let word = firstWord(s)
   var m = r.m
@@ -574,10 +609,10 @@ proc eval(r: var Repl; input: string) =
       # As a statement an expression lacks its `discard`, which is not what is wrong with it.
       stdout.write errors(if shown.len > 0 and "discard" in answer: shown else: answer)
 
-proc repl*() =
-  var r = Repl(dir: getTempDir() / "nimony-repl-" & $getCurrentProcessId())
-  createDir r.dir
-  signal(SIGINT, onInterrupt)
+proc repl*() {.canRaise.} =
+  var r = Repl(dir: getTempDir() / "nimony-repl-" & $int(getpid()))
+  createDir path(r.dir)
+  handleSignal(SIGINT, onInterrupt)
   let interactive = isatty(stdin)
   if interactive: echo "Nimony. An empty line ends a block. :source shows the module, :quit ends."
   var line = ""
@@ -604,4 +639,4 @@ proc repl*() =
     r.p.inputStream.close      # the program's loop ends with its input
     discard r.p.waitForExit
     r.p.close
-  removeDir r.dir
+  removeDir path(r.dir)

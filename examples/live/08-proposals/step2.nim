@@ -2,7 +2,7 @@
 # guess, reloads, and reads the exit code and the score. What took long to
 # prepare is still there for the next proposal.
 {.feature: "assumeSync".}   # only one thread uses the globals
-import std / [syncio, os]
+import std / [syncio, os, livereload]
 
 var samples: seq[(float, float)] = @[]
 var prepared = 0
@@ -34,5 +34,6 @@ proc main() =
     echo "error ", score(), ", prepared ", prepared, " time"
     flushFile stdout
     sleep 20
+    maybeHotCodeReload()
 
 main()

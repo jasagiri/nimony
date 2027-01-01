@@ -26,11 +26,29 @@ else:
     let r = clong(x)
     if r < 0: clong(-errno) else: r
 
+  const
+    LOCK_SH* = cint(1)
+    LOCK_EX* = cint(2)
+    LOCK_NB* = cint(4)
+  proc flock*(fd: cint; operation: cint): cint {.importc, header: "<sys/file.h>", sideEffect.}
+
 proc errorText*(r: clong): string =
   ## `r`: of a call that failed.
   when defined(nimony):
     result = $strerror(cint(-r))
   else: result = osErrorMsg(OSErrorCode(-r))
+
+type SignalHandler* = proc (sig: cint) {.noconv.}
+
+when declared(signal):
+  proc ignoreSignal*(sig: cint) =
+    # cast: 1 stands for a handler, it is what C calls SIG_IGN on both systems
+    signal(sig, cast[SignalHandler](1))
+  proc handleSignal*(sig: cint; handler: SignalHandler) = signal(sig, handler)
+else:
+  # Without libc there is no way back from a handler. Ctrl-C ends the REPL then.
+  proc ignoreSignal*(sig: cint) = discard
+  proc handleSignal*(sig: cint; handler: SignalHandler) = discard
 
 proc hexNumber*(s: string): uint64 =
   ## `s`: without a prefix, from the kernel.

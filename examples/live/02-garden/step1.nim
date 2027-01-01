@@ -1,7 +1,7 @@
 # Plants keep growing while they get new properties. The old values are carried
 # over by name, wherever the new fields stand; a new one starts with zeros.
 {.feature: "assumeSync".}   # only one thread uses the globals
-import std / [syncio, os]
+import std / [syncio, os, livereload]
 
 type Plant = object
   height: int
@@ -26,5 +26,6 @@ proc main() =
   while true:
     day()
     sleep 20
+    maybeHotCodeReload()
 
 main()

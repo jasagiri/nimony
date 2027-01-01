@@ -4,6 +4,9 @@ These programs do not end. You change their source, and the running program goes
 code and the values it has. There is also a REPL that works in the same way. How it is done and
 what it cannot do is in [doc/live_reload.md](../../doc/live_reload.md).
 
+Each program calls `maybeHotCodeReload()` from `std/livereload` once per round. Only there does its code
+change. The loop around the call stays as it is, so what you change has to be in a proc that it calls.
+
 It runs on Linux x86-64 and macOS arm64.
 
 ## Start
@@ -60,8 +63,8 @@ Then what it is good for:
 | `13-toolmaker` | a program that adds what it cannot do yet, and reloads itself |
 | `14-moving` | move data to a new type when a reload alone cannot |
 
-In each directory `explained/` has one page about the example, with a figure and what the program printed
-in the video, in [English](01-clock/explained/README.md) and [Japanese](01-clock/explained/README.ja.md).
+In each directory `explained/` has one page about the example, with a figure and what the program printed,
+in [English](01-clock/explained/README.md) and [Japanese](01-clock/explained/README.ja.md).
 `explained/dist/` has the same as HTML files that need nothing else.
 
 In each directory `session.txt` says what to expect. `step2 1` is a reload that ends with exit
@@ -71,7 +74,8 @@ reload answers. For the two REPL examples, type what follows `nim>` and `...>`; 
 
 ## When something goes wrong
 
-- `NOT in effect yet`: a loop goes on with its old code. The answer names it. The document above says
-  when that is so.
+- `NOT in effect yet`: a loop goes on with its old code. The answer names it. Put what you want to change
+  into a proc that the loop calls.
+- `the program did not call maybeHotCodeReload`: the call is missing, or it takes longer than two seconds to get there.
 - `refused`: the program was left as it was, and the answer says why.
 - Everything else is worth a report, best with the two versions of the source.

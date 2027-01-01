@@ -19,7 +19,7 @@ import "../core" / [context, sem, gvarlayout, cursors, diagnostics, typecheck, t
                     tagpool, stackslots, relocs, buffers, liveuses]
 import encoder as arm64
 import regs, operands
-from "../core/livestate" import LiveVeneerSize, LiveClearA64
+from "../core/livestate" import LiveVeneerSize
 
 include compat2   # getOrQuit on host Nim
 
@@ -255,6 +255,7 @@ proc genTailcallMarkerA64(n: var Cursor; ctx: var GenContext) =
   else:
     labId = LabelId(sym.offset)
   ctx.buf.emitB(labId)
+  ctx.procLeft = true
   ctx.callContext.callEmitted = true
   inc n
 
@@ -346,19 +347,7 @@ proc genLoopA64(n: var Cursor; ctx: var GenContext) =
   # the x64 `genLoopX64`). The legacy `(loop <pre> <condflag> <body>)` form below is unused.
   if atTag(n, StmtsTagId):
     let lStart = ctx.buf.createLabel()
-    if ctx.live.enabled:
-      # The room for clearing the spare part of the frame; an inner loop needs that only
-      # when it is entered from another version. Then, like at the entry of a proc, the
-      # room for the way there, and the nop.
-      if isInnerLoop(ctx): ctx.buf.emitB(lStart)
-      let enter = ctx.buf.createLabel()
-      ctx.buf.defineLabel(enter)
-      ctx.loops.add ("", int(enter), int(lStart), -1, ctx.buf.data.len, "")
-      for _ in 0 ..< LiveClearA64 div 4: emitNop(ctx.buf.data)
-      ctx.buf.emitB(lStart)
-      for _ in 0 ..< LiveVeneerSize div 4: emitNop(ctx.buf.data)
     ctx.buf.defineLabel(lStart)
-    if ctx.live.enabled: emitNop(ctx.buf.data)
     genStmtA64(n, ctx)                 # the body (contains the forward break/exit branch)
     # `(loop (stmts …) (blt))`: bottom-tested, see the x64 twin.
     var kids = sub(loopNode)
@@ -541,6 +530,7 @@ proc genPopframeA64(ctx: var GenContext) =
   ## A tail call is the caller of this: arguments in place, frame gone, `b` to the
   ## callee, whose `ret` returns to OUR caller.
   if ctx.unwind.len == 0: return
+  ctx.movesSp
   let steps = ctx.unwind[^1].steps
   for i in countdown(steps.len - 1, 0):
     let st = steps[i]
@@ -630,7 +620,7 @@ proc genCasejmpA64(n: var Cursor; ctx: var GenContext) =
     arm64.patchMovz(ctx.buf.data, movzAt, arm64.X17, uint16(slotSize))
     ctx.buf.fixedRanges.add (slotsStart, slotsStart + bounds.len * slotSize)
 
-proc genInstA64(n: var Cursor; ctx: var GenContext) =
+proc emitInstA64(n: var Cursor; ctx: var GenContext) =
   if n.kind != TagLit: error("Expected instruction", n)
   let instTag = tagToA64Inst(n.tag)
   let start = n
@@ -734,12 +724,7 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
   of IteA64:
     genIteA64(n, ctx)
   of LoopA64:
-    let at = ctx.loops.len
     inLoop(ctx): genLoopA64(n, ctx)
-    if ctx.loops.len > at:
-      let last = ctx.buf.createLabel()
-      ctx.buf.defineLabel(last)
-      ctx.loops[at].stop = int(last)
   of JtrueA64:
     genJtrueA64(n, ctx)
   of KillA64:
@@ -901,11 +886,18 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
       # both around the thunk so `(adr D tvar)` writes D alone. (`blr` still sets
       # lr, which is why a proc touching a thread-local is analysed as having a
       # call and keeps a frame.)
+      ctx.movesSp
       arm64.emitSubImm(ctx.buf.data, arm64.SP, arm64.SP, 16'u16)
       arm64.emitStr(ctx.buf.data, arm64.X0, arm64.SP, 0'i32)
       arm64.emitStr(ctx.buf.data, arm64.X16, arm64.SP, 8'i32)
       let pos = ctx.buf.data.getCurrentPosition()
-      arm64.emitAdrpAddGvar(ctx.buf.data, arm64.X0)     # x0 = &descriptor
+      if ctx.emitObj:
+        # ld takes the descriptor only through a load, which it relaxes to an `add`:
+        #   adrp x0, desc@TLVPPAGE ; ldr x0, [x0, desc@TLVPPAGEOFF]
+        arm64.emitAdrpGvarPage(ctx.buf.data, arm64.X0)
+        arm64.emitLdr(ctx.buf.data, arm64.X0, arm64.X0, 0'i32)
+      else:
+        arm64.emitAdrpAddGvar(ctx.buf.data, arm64.X0)   # x0 = &descriptor
       ctx.tlvSites.add (pos, op.tlvSym)
       arm64.emitLdr(ctx.buf.data, arm64.X16, arm64.X0, 0'i32)
       arm64.emitBlr(ctx.buf.data, arm64.X16)
@@ -921,6 +913,7 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
         arm64.emitLdr(ctx.buf.data, arm64.X0, arm64.SP, 0'i32)
         arm64.emitLdr(ctx.buf.data, arm64.X16, arm64.SP, 8'i32)
       arm64.emitAddImm(ctx.buf.data, arm64.SP, arm64.SP, 16'u16)
+      ctx.procLeft = true                 # for `trackSp`: SP is as before
     elif op.gvarSym != nil:
       let off = gpOffset(ctx, op.gvarSym)
       if off >= 0 and off <= 4095:
@@ -1560,6 +1553,7 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
   of RetA64:
     inc n
     arm64.emitRet(ctx.buf.data)
+    ctx.procLeft = true
 
   of NopA64:
     inc n
@@ -2040,6 +2034,7 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
     let rn = parseRegisterA64(n)
     if n.kind != IntLit: error("stp expects an integer offset", n)
     let off = int32(getInt(n)); inc n
+    if rn == arm64.SP: ctx.movesSp
     arm64.emitStp(ctx.buf.data, rt1, rt2, rn, off)
     if ctx.inPrologue and rn == arm64.SP and off < 0:
       # `stp rt1, rt2, [sp, #-N]!` — the AArch64 prologue's pair push. rt1 lands
@@ -2054,6 +2049,7 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
     let rn = parseRegisterA64(n)
     if n.kind != IntLit: error("ldp expects an integer offset", n)
     let off = int32(getInt(n)); inc n
+    if rn == arm64.SP: ctx.movesSp
     arm64.emitLdp(ctx.buf.data, rt1, rt2, rn, off)
 
   of FstpA64:
@@ -2064,6 +2060,7 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
     let rn = parseRegisterA64(n)
     if n.kind != IntLit: error("fstp expects an integer offset", n)
     let off = int32(getInt(n)); inc n
+    if rn == arm64.SP: ctx.movesSp
     arm64.emitFstpPre(ctx.buf.data, rt1, rt2, rn, off)
     if ctx.inPrologue and rn == arm64.SP and off < 0:
       ctx.cfiStep(-off, [int32(ord(rt1)), int32(ord(rt2))], floats = true)  # see `StpA64`
@@ -2076,10 +2073,15 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
     let rn = parseRegisterA64(n)
     if n.kind != IntLit: error("fldp expects an integer offset", n)
     let off = int32(getInt(n)); inc n
+    if rn == arm64.SP: ctx.movesSp
     arm64.emitFldpPost(ctx.buf.data, rt1, rt2, rn, off)
 
   of NoA64Inst:
     error("Invalid ARM64 instruction", start)
+
+proc genInstA64(n: var Cursor; ctx: var GenContext) =
+  emitInstA64(n, ctx)
+  trackSp ctx
 
 proc genInstNodeA64*(n: var Cursor; ctx: var GenContext) =
   withListingRow(ctx, n): genInstA64(n, ctx)

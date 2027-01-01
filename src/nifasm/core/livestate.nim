@@ -55,14 +55,6 @@ const
   LiveTlsGrain* = 16
     ## macOS reaches a thread-local through a descriptor only dyld can set up. So
     ## the reserve comes with its descriptors, one per this many bytes.
-  LiveFrameGrain* = 256
-    ## Of the frame of a proc with a loop. What returned calls left in the part that is
-    ## only there for later versions would look like pointers that are in use, so it is
-    ## cleared before the loop. How large it is turns out at the end of the proc: there is
-    ## room for the longest code. That is before the loop and not behind the proc because
-    ## `liveuses` relies on the order of the text.
-  LiveClearA64* = 4 * (2 + LiveFrameGrain div 16 - 1)
-  LiveClearX64* = 12 * (LiveFrameGrain div 8 - 2)
   LiveVeneerSize* = 12
     ## AArch64: the entry is ONE nop too, which becomes a `b`. That does not reach
     ## far enough, so it goes to the room for `adrp; add; br` every proc has right
@@ -88,12 +80,6 @@ type
   FrameRow* = object
     at*: int                  ## from this byte of the proc on …
     cfaOff*: int              ## … its return address is at SP + this - 8; 0: not known
-  LiveLoop* = object
-    ## A loop of a proc. A thread that comes to its first instruction can go on with
-    ## another version of the proc if both got there in the same way.
-    first*, size*: int        ## within the proc
-    room*: int                ## bytes before `first` where it is entered from outside
-    state*: string            ## digest of all code before the loop, and the frame
   LiveProc* = object
     vaddr*: uint64
     size*: int
@@ -101,7 +87,6 @@ type
     sig*: Cursor              ## its type, see `addType`
     uses*: LiveUses
     frame*: seq[FrameRow]     ## see `image/framewalk`
-    loops*: seq[LiveLoop]
   LiveMove* = object
     ## A global of the running program whose type got new fields.
     name*: string
@@ -109,6 +94,7 @@ type
     size*: int                ## of the old value
     parts*: seq[(int, int, int)]   ## what to copy: from, to (within the value), bytes
     added*: seq[string]
+    grown*: seq[string]       ## the arrays with more elements, "" is the global itself
     unset*: bool              ## it has no constant initial value: the new fields are zero
   LiveField* = object
     typ*: string              ## the name of its type, "" if it has none
@@ -163,6 +149,10 @@ type
                               ## procs that the newest version of the program does not
                               ## have; a value in memory can still lead to one
     moves*: seq[LiveMove]
+    tables*: seq[(string, uint64)]
+                              ## the method tables of all generations: the name in
+                              ## `classes` and the address. An object keeps pointing
+                              ## to the one that was current when it was made
 
 proc liveName*(name: string): string =
   ## What a symbol is called across generations. Every module that needs a
@@ -391,6 +381,61 @@ proc sameKind*(a, b: Cursor): bool =
   ## Whether a call cannot tell the two signatures apart.
   sameTree(a, b, anyFrame = true)
 
+proc sameBesidesSelf(a, b: Cursor): bool =
+  ## Whether the signatures of two methods differ at most in the class of the object
+  ## they are called on, which is passed as a pointer. So a call of the one can be
+  ## given to the other.
+  var x = sub(a)
+  var y = sub(b)
+  var params = sub(x)
+  var others = sub(y)
+  var first = true
+  while params.hasMore and others.hasMore:
+    if first:
+      var p = sub(params)
+      var q = sub(others)
+      if not sameType(p, q): return false             # the registers
+      skip p
+      skip q
+      if not isNode(p, "ptr") or not isNode(q, "ptr"): return false
+      first = false
+    elif not sameType(params, others): return false
+    skip params
+    skip others
+  result = not params.hasMore and not others.hasMore
+  skip x
+  skip y
+  while result and x.hasMore and y.hasMore:
+    result = sameType(x, y)
+    skip x
+    skip y
+  result = result and not x.hasMore and not y.hasMore
+
+proc methodsStart*(table: seq[string]): int =
+  ## Where the methods begin in what `classes` has of a `vt` table, 0 if it is none.
+  result = table.find("mt.0") + 1
+
+proc sameSlot*(old, new: LiveState; was, now: string): bool =
+  ## Whether a call that a slot of a method table leads to the proc `was` comes to `now`
+  ## without a change of the slot. The name is not enough: an override that is new can have
+  ## the number of one that is gone, and a proc of another type gets no jump from the old one.
+  result = was == now
+  if result and old.procs.hasKey(was) and new.procs.hasKey(now):
+    result = sameType(old.procs.getOrQuit(was).sig, new.procs.getOrQuit(now).sig)
+
+proc sameSlots*(old, new: LiveState; was, now: seq[string]): bool =
+  ## Whether two versions of a method table differ at most in which proc a slot has for
+  ## the same method, as when a class starts or stops to override one.
+  let first = methodsStart(was)
+  if first == 0 or was.len != now.len: return was == now
+  result = true
+  for i in 0 ..< was.len:
+    if not sameSlot(old, new, was[i], now[i]):
+      if i < first or not old.procs.hasKey(was[i]) or not new.procs.hasKey(now[i]) or
+         was[i].substr(0, was[i].find('.')) != now[i].substr(0, now[i].find('.')) or
+         not sameBesidesSelf(old.procs.getOrQuit(was[i]).sig, new.procs.getOrQuit(now[i]).sig):
+        return false
+
 proc isStill*(now: Type; was: Cursor): bool =
   sameType(typeTree(now, was.pool, was.tags), was)
 
@@ -404,7 +449,7 @@ proc mentions*(typ: Cursor; name: string): bool =
       if mentions(n, name): return true
       skip n
 
-proc matchProcs*(old, new: LiveState; problems: var seq[string]): OrderedTable[string, string] =
+proc matchProcs*(old, new: LiveState; problems, notes: var seq[string]): OrderedTable[string, string] =
   ## Procs with the same name in a module are told apart by a number, and so are procs
   ## without a name. One more in front of them moves all the numbers, and the number of a
   ## proc then belongs to another one. The running program can hold the address of any of
@@ -412,7 +457,8 @@ proc matchProcs*(old, new: LiveState; problems: var seq[string]): OrderedTable[s
   ##
   ## Gives the procs in `new` that go by another name in the record: a proc keeps the name
   ## it had first. What is in a proc tells which one it is; those that changed are paired in
-  ## the order of the source, provided that there are as many as before.
+  ## the order of the source, provided that there are as many as before. Of several with the
+  ## same content nobody knows which one an address was taken of; `notes` tells about a new one.
   result = initOrderedTable[string, string]()
   var before = initOrderedTable[string, seq[string]]()
   var now = initOrderedTable[string, seq[string]]()
@@ -480,6 +526,13 @@ proc matchProcs*(old, new: LiveState; problems: var seq[string]): OrderedTable[s
           inc next
         partner[i] = name
         used.add name
+        let p = new.procs.getOrDefault(names[i])
+        for k in 0 ..< was.len:
+          let o = old.procs.getOrDefault(was[k])
+          if o.body == p.body and sameType(o.sig, p.sig):
+            notes.add "proc `" & name & "` has the same content as `" & was[k] & "`: an address that the " &
+                      "program already has stays with the latter, also when only the other one changes"
+            break
       if partner[i] != names[i]: result[names[i]] = partner[i]
 
 proc renameProcs*(s: var LiveState; names: OrderedTable[string, string]) =
@@ -535,14 +588,28 @@ proc isClear(parts: seq[(int, int, int)]; fresh: seq[(int, int)]): bool =
     for (b2, size2) in fresh:
       if overlap(a2, size, b2, size2): return false
 
+proc addPart(m: var LiveMove; fromOff, toOff, size: int) =
+  if m.parts.len > 0 and m.parts[^1][0] + m.parts[^1][2] == fromOff and
+     m.parts[^1][1] + m.parts[^1][2] == toOff:
+    m.parts[^1][2] += size
+  elif size > 0: m.parts.add (fromOff, toOff, size)
+
 proc convert(was: Cursor; now: Type; fromOff, toOff: int; m: var LiveMove; fresh: var seq[(int, int)];
              within = ""): bool =
   if isStill(now, was):
-    let size = asmSizeOf(now)
-    if m.parts.len > 0 and m.parts[^1][0] + m.parts[^1][2] == fromOff and
-       m.parts[^1][1] + m.parts[^1][2] == toOff:
-      m.parts[^1][2] += size
-    elif size > 0: m.parts.add (fromOff, toOff, size)
+    addPart m, fromOff, toOff, asmSizeOf(now)
+    return true
+  if now.kind == ArrayT and isNode(was, "array"):
+    # It may get longer. Where its index starts is not known here, see `compareMarks`.
+    var n = sub(was)
+    let elem = n
+    skip n
+    let len = takeInt(n)
+    if now.len <= len or not isStill(now.elem, elem): return false
+    let size = len * asmSizeOf(now.elem)
+    addPart m, fromOff, toOff, size
+    fresh.add (toOff + size, asmSizeOf(now) - size)
+    m.grown.add within.substr(0, within.len - 2)
     return true
   if now.kind != ObjectT or not isNode(was, "object"): return false
   var found = 0
@@ -610,12 +677,33 @@ proc expand(m: var OrderedTable[string, string]; other: OrderedTable[string, str
     else: res[path] = mark
   m = res
 
+proc setStart(ranges: OrderedTable[string, seq[string]]; mark: string): string =
+  ## The value of bit 0 of a set whose elements have this mark: 0 or the lowest one, see
+  ## `bitsetOffset` of nimsem. "?" if that is not known.
+  var mark = mark
+  for _ in 0 ..< 100:
+    if not mark.startsWith("="): break
+    mark = marksOf(ranges, mark.substr(1)).getOrDefault("")
+  if mark.startsWith("enum "):
+    result = "0"
+    for ordinal in mark.substr(5).split(' '):
+      # of two negative numbers the longer one is the lower one
+      if ordinal.startsWith("-") and
+          (ordinal.len > result.len or (ordinal.len == result.len and ordinal > result)): result = ordinal
+  elif mark.find("..") > 0:
+    result = mark.substr(0, mark.find("..") - 1)
+    if not result.startsWith("-"): result = "0"
+  else: result = "?"
+
 proc compareMarks*(old, new: OrderedTable[string, seq[string]]; a, b: string;
                    seen: var OrderedTable[string, bool]; res: var seq[MarkChange]; called = false) =
   ## Where the types `a` of the old version and `b` of the new one allow other values. Each
   ## entry of `ranges` is the way to a part of the type and what is there: the bounds of a
-  ## range, whether a pointer may be `nil` or is `notnil`, or `=` and the name of a type,
-  ## which has entries of its own. Parts only one of them has are not looked at.
+  ## range, `enum` and the ordinals it has, `any` for a plain integer, whether a pointer may
+  ## be `nil` or is `notnil`, `distinct` and the name of such a type, `from` and the first
+  ## index of an array, or `=` and the name of a type, which has entries of its own. The
+  ## elements of a set are at `{`.
+  ## Parts only one of them has are not looked at.
   let pair = a & " " & b & " " & $called
   if seen.hasKey(pair): return
   seen[pair] = true
@@ -628,13 +716,29 @@ proc compareMarks*(old, new: OrderedTable[string, seq[string]]; a, b: string;
     if not expand(now, was, new) and not more: break
   for path, mark in now:
     let before = was.getOrDefault(path)
+    if before.len > 0 and path.endsWith("/{"):
+      # The same name counts, too: the set changes with the type of its elements.
+      let first = setStart(old, before)
+      let next = setStart(new, mark)
+      if first != next:
+        res.add MarkChange(where: path, was: "bits " & first, now: "bits " & next, called: called or '(' in path)
     if before.len == 0 or before == mark: continue
     if mark.startsWith("=") and before.startsWith("="):
       # The same name is compared where it is declared.
       let first = res.len
       compareMarks old, new, before.substr(1), mark.substr(1), seen, res, called or '(' in path
       for i in first ..< res.len: res[i].where = path & res[i].where
-    else: res.add MarkChange(where: path, was: before, now: mark, called: called or '(' in path)
+    elif mark != "any":
+      res.add MarkChange(where: path, was: before, now: mark, called: called or '(' in path)
+
+proc lostOrdinal*(c: MarkChange): string =
+  ## A value of the old type that the enum which is there now does not have, "" if it has all.
+  result = ""
+  if c.now.startsWith("enum ") and not c.called:
+    if not c.was.startsWith("enum "): return "any number"
+    let now = c.now.split(' ')
+    for ordinal in c.was.split(' '):
+      if ordinal notin now: return ordinal
 
 proc moveOf*(name: string; was: LiveVar; now: Type; res: var LiveMove): bool =
   ## Whether a value of type `was.typ` can become one of type `now` by copying its
@@ -685,7 +789,6 @@ type
     names: Table[SymId, tuple[own: bool, h: Hash]]
     tags: Table[int, Hash]
     own: Table[SymId, int]      ## the own names of the proc at hand
-    loops*: seq[string]         ## its loops in the order of the text: what is before them
 
 proc mix(d: var Digester; n: Cursor; h: var Hash) =
   h = h !& hash(ord(n.kind))
@@ -693,7 +796,6 @@ proc mix(d: var Digester; n: Cursor; h: var Hash) =
   of TagLit:
     let t = int(n.cursorTagId)
     if not d.tags.hasKey(t): d.tags[t] = hash(n.tags.tagName(n.cursorTagId))
-    if n.tags.tagName(n.cursorTagId) == "loop": d.loops.add $(!$h)
     h = h !& d.tags.getOrDefault(t)
     var k = n
     k.into:
@@ -729,7 +831,6 @@ proc bodyDigest*(d: var Digester; decl: Cursor): string =
   ## replaced by the order they first appear in. So is the name of the proc itself,
   ## see `matchProcs`. For instantiations (three dots) see `liveName`.
   d.own.clear
-  d.loops.setLen 0
   var h: Hash = 0
   mix d, decl, h
   result = $(!$h)
@@ -784,7 +885,7 @@ proc writeNif*(b: var TokenBuf; path: string) {.canRaise.} =
   # closed. The runner would trust the file, and end together with the program.
   if getFileSize(path) != int64(text.len): quit "nifasm: cannot write all of " & path
 
-const LiveVersion = 7
+const LiveVersion = 9
 
 proc addTree(b: var TokenBuf; typ: Cursor) =
   if cursorIsNil(typ): b.addDotToken
@@ -818,12 +919,6 @@ proc save*(s: LiveState; path: string) {.canRaise.} =
         b.addTree v.sig
         b.addUses v.uses
         b.addFrame v.frame
-        for l in v.loops:
-          b.node "loop":
-            b.addIntLit l.first
-            b.addIntLit l.size
-            b.addIntLit l.room
-            b.addText l.state
     for k in s.casts.keys:
       entry "cast", k: discard
     for k, v in s.classes:
@@ -849,6 +944,8 @@ proc save*(s: LiveState; path: string) {.canRaise.} =
             b.addIntLit ord
     for k, v in s.externs:
       entry "extern", k: b.addIntLit int64(v)
+    for (k, v) in s.tables:
+      entry "table", k: b.addIntLit int64(v)
   writeNif b, path
 
 proc load*(path: string): LiveState =
@@ -895,20 +992,14 @@ proc load*(path: string): LiveState =
       skip c
       p.uses = takeUses(c)
       p.frame = takeFrame(c)
-      while c.hasMore:
-        if not isNode(c, "loop"): malformed()
-        var f = sub(c)
-        var l = LiveLoop(first: takeInt(f))
-        l.size = takeInt(f)
-        l.room = takeInt(f)
-        l.state = takeText(f)
-        p.loops.add l
-        skip c
       result.procs[name] = p
     of "cast": result.casts[takeText(c)] = true
     of "class":
       let name = takeText(c)
       result.classes[name] = takeTexts(c)
+    of "table":
+      let name = takeText(c)
+      result.tables.add (name, uint64(takeInt(c)))
     of "started":
       let name = takeText(c)
       result.started[name] = takeText(c)

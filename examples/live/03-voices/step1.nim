@@ -1,15 +1,17 @@
 # Two versions side by side, both alive and both open to changes. Give the new one a
-# name of its own and leave the old one in the source: each goes its own way, in the
-# middle of its loop. Under the same name the old loop would become the new one.
-import std / [syncio, os, rawthreads, atomics]
+# name of its own and leave the old one in the source: each goes its own way. A loop that
+# never returns stays as it is, so each round calls a proc, and that is what changes.
+import std / [syncio, os, rawthreads, atomics, livereload]
 
 var alto, bass = 0
 var singers = 0
 var threads {.noinit.}: array[3, RawThread]
 
+proc altoVerse() = atomicStore(alto, 1)
+
 proc singAlto(p: pointer) {.nimcall.} =
   while atomicLoad(bass) < 3:   # then the bass can do without it
-    atomicStore(alto, 1)
+    altoVerse()
     sleep 1
   atomicStore(alto, 0)
 
@@ -20,11 +22,15 @@ proc join(voice: int; sing: proc (p: pointer) {.nimcall.}) =
       try: create threads[voice], sing, nil
       except: quit "no singer"
 
+proc choir() =
+  join 1, singAlto
+  echo "alto sings verse ", atomicLoad(alto), ", bass verse ", atomicLoad(bass)
+  flushFile stdout
+
 proc main() =
   while true:
-    join 1, singAlto
-    echo "alto sings verse ", atomicLoad(alto), ", bass verse ", atomicLoad(bass)
-    flushFile stdout
+    choir()
     sleep 30
+    maybeHotCodeReload()
 
 main()

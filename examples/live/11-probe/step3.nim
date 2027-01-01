@@ -1,7 +1,7 @@
 # Something is slow, but only in the program that has run for days. Put a probe
 # into it, read it, and take it out again. Between the steps nothing restarts.
 {.feature: "assumeSync".}   # only one thread uses the globals
-import std / [syncio, os]
+import std / [syncio, os, livereload]
 
 var requests = 0
 
@@ -19,5 +19,6 @@ proc main() =
     echo "served ", requests
     flushFile stdout
     sleep 5
+    maybeHotCodeReload()
 
 main()

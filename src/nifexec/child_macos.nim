@@ -24,7 +24,6 @@ import "../nifasm/core" / livestate
 import "../nifasm/image" / framewalk
 
 # Nothing here comes from a C header, so that the native backend compiles it, too.
-# `livetester` compares the layouts with the headers.
 
 const
   PtTraceMe = 0.cint
@@ -236,7 +235,7 @@ proc start*(exe: string; args: seq[string]; ignoreInterrupt = false): Child =
   let pid = Pid(pcall fork())
   if pid < 0: die "fork: " & errorText(clong(pid))
   if pid == 0:
-    if ignoreInterrupt: signal(SIGINT, SIG_IGN)
+    if ignoreInterrupt: ignoreSignal(SIGINT)
     if ptrace(PtTraceMe, 0, 0, 0) != -1 and ptrace(PtSigExc, 0, 0, 0) != -1:
       var attr = default(SpawnAttr)
       var ignored: Pid = 0
@@ -369,7 +368,7 @@ proc onFirstThread(c: Child; pc, sp: uint64): tuple[pc, sp, link: uint64] =
   var state = default(ThreadState)
   var words = cuint(state.len)
   check thread_get_state(threads[0], ArmThreadState64, addr state[0], words), "thread_get_state"
-  proc reg(i: int): uint64 = uint64(state[2*i]) or (uint64(state[2*i + 1]) shl 32)
+  template reg(i: int): uint64 = uint64(state[2*i]) or (uint64(state[2*i + 1]) shl 32)
   result = (reg(32), reg(31), reg(30))
   if pc != 0:
     for (reg, value) in [(29, 0'u64), (30, 0'u64), (31, sp), (32, pc)]:

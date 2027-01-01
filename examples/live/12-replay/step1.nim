@@ -2,7 +2,7 @@
 # questions, too, and which rules answered: when the rules change it asks again what
 # the old ones decided and shows what is decided differently now.
 {.feature: "assumeSync".}   # only one thread uses the globals
-import std / [syncio, os]
+import std / [syncio, os, livereload]
 
 const rules = 1        # count this up with every change of allowed
 
@@ -45,5 +45,6 @@ proc main() =
     step()
     flushFile stdout
     sleep 10
+    maybeHotCodeReload()
 
 main()

@@ -197,8 +197,6 @@ const
     "tests/nimony/foreignnarrow/tstackobject",
     # AArch64: the upper bits of a narrow stack parameter come from C, undefined.
     "tests/nimony/foreignnarrow/tnarrowstack",
-    # Thread-local variables in an object for the system linker.
-    "tests/nimony/foreigntls/tforeigntls",
     # planetis-m/nimony-bugs-llms#1000: a `dynlib` library next to libc.
     "tests/nimony/dynliblibc/tdynliblibc"
   ]
@@ -292,7 +290,12 @@ const
     # loops indexed or guarded through a conversion of the counter: only the
     # native pipeline runs the vectorizer
     "tests/nimony/opt/topt_vec_narrow_index",
+    "tests/nimony/opt/topt_vec_spilled_sum",
     "tests/nimony/opt/topt_vec_unsigned_guard",
+    # sums of signed and converted bytes: vectorized on arm64 only
+    "tests/nimony/opt/topt_vec_byte_sum",
+    # a sum of an element the same loop has just stored
+    "tests/nimony/opt/topt_vec_store_then_sum",
     # `float32` at every width-sensitive spot. Native-relevant by nature: the C
     # backend gets the widths from C's own type system, so this only ever fails on
     # a backend that has to derive them itself.
