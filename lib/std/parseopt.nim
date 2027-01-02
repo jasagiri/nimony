@@ -4,29 +4,9 @@
 when defined(nimony):
   import strutils
 
-  when defined(windows):
-    # Windows hands a process entry point no `argv` at all — the command line
-    # sits behind `GetCommandLineW` as one unsplit UTF-16 string. `std/cmdline`
-    # is what asks for it and applies the OS's documented splitting rules, so
-    # take the arguments from there: this parser and `paramStr`/`paramCount`
-    # must not disagree about where the arguments are.
-    import cmdline
-    export paramStr, paramCount
-  else:
-    # Everywhere else the entry point receives a C-style `argv`, which the
-    # generated `main` parks in the `cmdCount`/`cmdLine` globals.
-    let
-      nifcArgc {.importc: "cmdCount".}: int32
-      nifcArgv {.importc: "cmdLine".}: ptr UncheckedArray[cstring]
-
-    proc paramStr*(i: int): string =
-      if i < nifcArgc and i >= 0:
-        result = borrowCStringUnsafe(nifcArgv[i])
-      else:
-        result = ""
-
-    proc paramCount*(): int =
-      result = nifcArgc-1
+  # `std/cmdline` owns these, so `std/os` (which exports it) offers the same procs.
+  import cmdline
+  export paramStr, paramCount
 
 else:
   from os import paramStr, paramCount
@@ -46,8 +26,8 @@ type
     key*, val*: string
     current: string
     cmdLine: seq[string]
-      ## When non-empty, `next` reads from this list instead of the OS
-      ## process argv. Lets callers feed the parser tokens collected from
+      ## When `useCmdLine` is set, `next` reads from this list instead of
+      ## the OS process argv. Lets callers feed the parser tokens collected from
       ## an `.args` config file.
     useCmdLine: bool
 
@@ -55,14 +35,12 @@ func initOptParser*(): OptParser =
   OptParser(pos: 0, inShortState: false, idx: 1, kind: cmdEnd, key: "", val: "", current: "")
 
 func initOptParser*(cmdLine: sink seq[string]): OptParser =
-  ## Parse the explicit `cmdLine` instead of the process arguments. Useful
-  ## for re-parsing options collected from a `.args` file. When `cmdLine`
-  ## is empty, falls back to the process argv (matches Nim's `std/parseopt`).
-  if cmdLine.len == 0:
-    result = initOptParser()
-  else:
-    result = OptParser(pos: 0, inShortState: false, idx: 0, kind: cmdEnd, key: "", val: "",
-              current: "", cmdLine: cmdLine, useCmdLine: true)
+  ## Parse exactly `cmdLine` instead of the process arguments. Useful for
+  ## re-parsing options collected from a `.args` file. An empty `cmdLine` is
+  ## an empty command line; unlike Nim's `std/parseopt` it never falls back
+  ## to the process argv — use `initOptParser()` for that.
+  result = OptParser(pos: 0, inShortState: false, idx: 0, kind: cmdEnd, key: "", val: "",
+            current: "", cmdLine: cmdLine, useCmdLine: true)
 
 func isKeySep(c: char): bool {.inline.} = c == ':' or c == '='
 
@@ -124,7 +102,7 @@ proc next*(p: var OptParser) =
       else:
         p.val = substr(p.current, last, p.current.len-1)
 
-    elif p.current.len >= 1 and p.current[0] == '-':
+    elif p.current.len >= 2 and p.current[0] == '-':
       p.pos = 1
       p.inShortState = true
       next p

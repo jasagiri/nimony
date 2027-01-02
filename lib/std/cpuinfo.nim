@@ -23,7 +23,7 @@ when defined(js):
     else:
       # `navigator.hardwareConcurrency`
       # works on browser as well as deno.
-      let navigator{.importcpp.}: JsObject
+      let navigator {.importcpp, global.}: JsObject
       let jsObj = navigator.hardwareConcurrency
     result = jsObj.to int
 else:
@@ -49,7 +49,7 @@ else:
       importc: "sched_getaffinity".}
       ## Bare name: glibc's wrapper where libc is linked, and under `nimNoLibc`
       ## arkham lowers it to the raw syscall. The wrapper returns 0 on success,
-      ## the syscall the number of BYTES written; both are negative on failure.
+      ## the syscall the number of bytes written; both are negative on failure.
 
   when defined(windows):
     type
@@ -104,7 +104,7 @@ else:
     elif defined(hpux):
       result = mpctl(MPC_GETNUMSPUS, nil, nil)
     elif defined(irix):
-      var SC_NPROC_ONLN {.importc: "_SC_NPROC_ONLN", header: "<unistd.h>".}: cint
+      let SC_NPROC_ONLN {.importc: "_SC_NPROC_ONLN", header: "<unistd.h>", global.}: cint
       result = sysconf(SC_NPROC_ONLN)
     elif defined(genode):
       result = runtimeEnv.affinitySpaceTotal().int

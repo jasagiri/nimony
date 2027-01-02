@@ -11,9 +11,10 @@
 #       else:             c.respond(404, "")
 #
 #   proc acceptLoop() {.passive.} =
-#     var s = listenHttp(8080'u16, tags)
+#     var s = try: listenHttp(8080'u16, tags)    # raises when the port is in use
+#             except ErrorCode: quit "cannot listen on 8080"
 #     while true:
-#       submit(delay(handle(s.accept())), -1)
+#       spawn handle(s.accept())
 #
 # ## What this layer is for
 #
@@ -61,9 +62,10 @@
 
 import std / [http/httpconn, http/httpmsg, http/httpparse, http/httpwire,
               http/httpdate, http/httpcoding, compress/gzip, socket, ioring,
-              uri, assertions]
+              streamio, uri, assertions]
 
-export httpmsg, httpcoding, httpconn.HttpConn, socket.PeerAddr, socket.`$`, socket.ip,
+export httpmsg, httpcoding, httpconn.HttpConn, streamio.Reader, streamio.Writer,
+       socket.PeerAddr, socket.`$`, socket.ip,
        socket.port, socket.family, socket.isV4, socket.isV6
 export ioring.Deadline, ioring.never, ioring.afterMs, ioring.after,
        ioring.monoNow, ioring.listenTcp, ioring.setNonBlocking,
@@ -102,7 +104,7 @@ const
 type
   HttpServer* = object
     ## A listening socket and the policy every connection off it inherits.
-    fd*: cint
+    fd*: cint = -1
     tags*: HttpTags
     headMs*: int
     requestMs*: int
@@ -163,14 +165,25 @@ type
     enc: Encoder
     zbuf: string           ## encoded bytes on their way to the socket
 
-# No explicit `=copy` here: `HttpConn` holds a `Socket`, whose `=copy` is
-# already an error, so this object is move-only by construction. Restating it
-# suppresses the generated `=dup` and then `accept` cannot return one.
+# No explicit `=copy` here: `HttpConn` holds move-only streams, so this object
+# is move-only by construction. Restating it suppresses the generated `=dup`
+# and then `accept` cannot return one.
 
 # ------------------------------------------------------------- listening ---
 
-proc listenHttp*(port: uint16; tags: HttpTags; backlog = 128): HttpServer =
-  ## Listen on `port`. `initIoRing()` must already have run.
+proc listenHttp*(port: uint16; tags: HttpTags; backlog = 1024): HttpServer {.raises.} =
+  ## Listen on `port`. `initIoRing()` must already have run. Raises the OS
+  ## error when the port cannot be bound (in use) or listened on.
+  ##
+  ## `backlog` is how many completed handshakes the kernel may queue for
+  ## `accept` before it starts dropping new ones, and the kernel clamps it to
+  ## `somaxconn`. It is a *burst* buffer, not a connection limit — the
+  ## connections already accepted do not occupy it — so it should be sized for
+  ## the fastest rate the peer can connect at, not for steady state. 128 is
+  ## what this used to be, and it is not enough: a client opening 8192
+  ## connections at once overflowed it and lost 19% of them to dropped SYNs,
+  ## while the same run at 4096 lost none. (nginx and Node both default to
+  ## 511; 1024 is the same idea with a little more room.)
   ##
   ## `tags` is the process's one tag space (`newHttpTags()`, once, during
   ## init) — every message on every connection is built and parsed against it,
@@ -216,7 +229,7 @@ proc accept*(s: var HttpServer): HttpConnection {.passive.} =
   ##   while true:
   ##     let c = s.accept()
   ##     if c.isClosed: break
-  ##     submit(delay(handle(c)), -1)
+  ##     spawn handle(c)
   ##
   ## Not `.raises`, and not because failing is impossible: a `.raises` proc
   ## cannot currently return a move-only object, and this one owns a
@@ -233,17 +246,62 @@ proc accept*(s: var HttpServer): HttpConnection {.passive.} =
     result.phase = phClosed
   else:
     setNonBlocking(cint(fd))
+    # Nagle holds a small reply until the previous one is acknowledged, which
+    # for a request/response server is one extra round trip per answer; see
+    # `setNoDelay`. Every connection pays one ring op here, once.
+    setNoDelay(cint(fd))
     result = initConnection(s, cint(fd), peer)
 
 # --------------------------------------------------------- reading a head --
 
-proc isClosed*(c: HttpConnection): bool {.inline.} = c.phase == phClosed
+func isClosed*(c: HttpConnection): bool {.inline.} = c.phase == phClosed
 
 proc close*(c: var HttpConnection) =
   ## End the connection now. Idempotent.
   if c.phase != phClosed:
     c.phase = phClosed
     c.conn.close()
+
+func fd*(c: HttpConnection): cint {.inline.} =
+  ## The connection's descriptor.
+  ##
+  ## For an upgraded protocol that has to do more than read and write: duplicate
+  ## the descriptor so a second stream half gets its own deadline, or
+  ## `shutdown(2)` it to wake a task parked in a read when the connection is
+  ## closed. Read it *before* `takeStreams`, which gives the descriptor up and
+  ## makes this answer `-1`.
+  ##
+  ## The descriptor is still owned by the connection: do not close it here.
+  c.conn.fd
+
+func takeStreams*(c: var HttpConnection): (Reader, Writer) =
+  ## The connection's streams, given up.
+  ##
+  ## An upgrade — to WebSocket, say — is exactly this: from here on the bytes
+  ## on the descriptor are not HTTP, and the HTTP layer must not touch them.
+  ## The caller owns the streams from now on, and the connection is closed so
+  ## that a `next` after the upgrade cannot read a second request out of a
+  ## stream that is no longer HTTP.
+  ##
+  ## The bytes the HTTP layer had already read travel with the `Reader` in its
+  ## own buffer: a client that sent its first frame right behind the handshake
+  ## request has them already read, and they are the new protocol's, not the
+  ## old one's.
+  c.phase = phClosed
+  result = c.conn.takeStreams()
+
+proc requestHeader*(c: HttpConnection; name: string): string =
+  ## The value of the request's header `name`, whatever its spelling; `""` when
+  ## the request does not carry it.
+  ##
+  ## The name is matched case-insensitively, and the headers nobody registered
+  ## are searched too: a protocol that brings its own headers has no tag for
+  ## them, and the handler is the one that knows their names.
+  c.req.findHeader(name)
+
+proc countRequestHeader*(c: HttpConnection; name: string): int =
+  ## How many times the request carries the header `name`.
+  c.req.countHeaderByName(name)
 
 proc sendStatusOnly(c: var HttpConnection; status: int) {.passive.} =
   ## The last thing said on a connection that is about to be dropped: a bare
@@ -292,7 +350,7 @@ proc drainBody(c: var HttpConnection): bool {.passive.} =
     else:
       while c.bodyLeft > 0:
         let want = if c.bodyLeft < buf.len: c.bodyLeft else: buf.len
-        let n = c.conn.readBody(toOpenArray(buf, 0, want - 1),
+        let n = c.conn.readBody(toMutOpenArray(buf, 0, want - 1),
                                 afterMs(c.requestMs))
         if n <= 0: return false
         c.bodyLeft -= n
@@ -377,9 +435,6 @@ proc next*(c: var HttpConnection): bool {.passive.} =
     if not drainBody(c):
       c.close()
       return false
-    if c.served >= c.maxRequests:
-      c.close()
-      return false
 
   c.phase = phIdle
   c.codedStream = false
@@ -416,10 +471,18 @@ proc next*(c: var HttpConnection): bool {.passive.} =
     fail(c, 400)
     return false
 
+  # A `Transfer-Encoding` other than exactly `chunked` leaves the body without
+  # a length we can read: 400 and close (RFC 9112 §6.3).
+  if c.req.contains(hTransferEncoding) and not c.req.isChunked:
+    fail(c, 400)
+    return false
+
   c.chunked = c.req.isChunked
   c.bodyLeft = if c.chunked: -1 else: (let n = c.req.contentLength; if n < 0: 0 else: n)
   if c.chunked: c.conn.beginBody()
-  c.keepAlive = c.req.isKeepAlive
+  # The last request `maxRequests` allows is answered as closing, so the peer
+  # hears it on that response rather than finding the connection gone.
+  c.keepAlive = c.req.isKeepAlive and c.served < c.maxRequests
   c.coding = if c.compression: chooseCoding(c.req) else: ceIdentity
   c.phase = phHead
   result = true
@@ -448,14 +511,21 @@ template query*(c: HttpConnection): lent string = c.queryBuf
 
 proc meth*(c: HttpConnection): TagId {.inline.} = c.req.methodOf
 
+proc version*(c: HttpConnection): TagId {.inline.} =
+  ## The HTTP version of the request.
+  ##
+  ## `tag(tV11)` for HTTP/1.1 — the only version a WebSocket handshake may
+  ## use, since RFC 6455 §4.2.1 says so.
+  c.req.versionOf
+
 proc isHead*(c: HttpConnection): bool {.inline.} =
   c.req.methodOf == tag(mHead)
 
-proc contentLength*(c: HttpConnection): int {.inline.} =
+func contentLength*(c: HttpConnection): int {.inline.} =
   ## Declared body length, `-1` for a chunked body, `0` for none.
   if c.chunked: -1 else: c.bodyLeft
 
-proc hasBody*(c: HttpConnection): bool {.inline.} =
+func hasBody*(c: HttpConnection): bool {.inline.} =
   c.chunked or c.bodyLeft > 0
 
 proc readBody*(c: var HttpConnection; dest: var openArray[char]): int {.
@@ -471,7 +541,10 @@ proc readBody*(c: var HttpConnection; dest: var openArray[char]): int {.
     result = c.conn.readChunked(dest)
   elif c.bodyLeft > 0:
     let want = if c.bodyLeft < dest.len: c.bodyLeft else: dest.len
-    result = c.conn.readBody(toOpenArray(dest, 0, want - 1))
+    result = c.conn.readBody(toMutOpenArray(dest, 0, want - 1))
+    # The peer stopped before `Content-Length`: a truncated body, as
+    # `readChunked` reports one, and not its end.
+    if result == 0 and want > 0: raise EndOfStreamError
     c.bodyLeft -= result
 
 proc readBody*(c: var HttpConnection; limit = 1024 * 1024): string {.
@@ -487,7 +560,7 @@ proc readBody*(c: var HttpConnection; limit = 1024 * 1024): string {.
     let n = readBody(c, buf)
     if n == 0: break
     if result.len + n > limit: raise ContentTooLong
-    for i in 0..<n: result.add buf[i]
+    result.add toOpenArray(buf, 0, n - 1)
 
 proc readContent*(c: var HttpConnection; limit = 1024 * 1024): string {.
     passive, raises.} =
@@ -518,7 +591,7 @@ proc bodyIsForbidden(c: HttpConnection; status: int): bool {.inline.} =
   ## the framing reads one we send anyway as the next response's head.
   c.isHead or (status >= 100 and status < 200) or status == 204 or status == 304
 
-proc lengthIsForbidden(status: int): bool {.inline.} =
+func lengthIsForbidden(status: int): bool {.inline.} =
   (status >= 100 and status < 200) or status == 204 or status == 304
 
 proc prepareInto(m: var HttpMsg; status: int; closing, isV10: bool;
@@ -568,7 +641,7 @@ proc encodeBody(coding: ContentCoding; level, minLen: int; m: var HttpMsg;
   m.addHeader(hContentEncoding, codingTag(coding))
   result = true
 
-proc mayEncode(status: int): bool {.inline.} =
+func mayEncode(status: int): bool {.inline.} =
   ## A 206's body is a byte range *of the encoded representation*, so it
   ## cannot be encoded after the fact; and a status with no body has nothing
   ## to encode.
@@ -581,9 +654,10 @@ proc emit(conn: var HttpConn; m: var HttpMsg; body: openArray[char];
   if not noLength and not m.contains(hContentLength):
     m.addHeader(hContentLength, body.len)
   m.finish()
-  conn.sendHead(m)
-  if body.len > 0 and not dropBody:
-    conn.sendBody(body)
+  if dropBody:
+    conn.sendResponse(m, "")
+  else:
+    conn.sendResponse(m, body)
 
 proc prepare*(c: var HttpConnection; m: var HttpMsg; status: int) =
   ## Start a response into `m`: the status line, `Date`, `Server` and

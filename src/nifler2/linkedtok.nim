@@ -25,7 +25,7 @@
 ## one, moving the last child to the front -- all are pointer assignments that
 ## touch a constant number of cells, whatever the size of the subtree.
 ##
-## What does NOT change is the atoms. A `payload` is a `nifcore.NifToken`
+## What does not change is the atoms. A `payload` is a `nifcore.NifToken`
 ## built by nifcore's own constructors, so a tag is still a `TagId` and a name
 ## is still a `StrId` interned in the same `Pool`: only the wiring is local to
 ## nifler2. The one thing that does not fit in a token's 28-bit payload is a
@@ -69,9 +69,11 @@ type
     blocks: seq[ptr UncheckedArray[LinkedToken]]
     used: int
 
-proc initArena*(): Arena =
+func initArena*(): Arena =
   Arena(blocks: @[], used: BlockSize)   ## forces the first `alloc` to grow
 
+# Deliberately a proc: releases the arena's backing blocks and must stay
+# visibly effectful even though `dealloc` is a func in Nimony's stdlib.
 proc destroy*(a: var Arena) =
   ## Frees every cell at once. Nothing is walked and no cell has a hook to
   ## run, so a tree of any shape costs one `dealloc` per block.
@@ -80,7 +82,7 @@ proc destroy*(a: var Arena) =
   a.blocks.setLen 0
   a.used = BlockSize
 
-proc cellCount*(a: Arena): int {.inline.} =
+func cellCount*(a: Arena): int {.inline.} =
   ## Cells handed out so far: a size hint for whoever renders the tree.
   if a.blocks.len == 0: 0 else: (a.blocks.len - 1) * BlockSize + a.used
 
@@ -104,31 +106,31 @@ proc allocWide*(a: var Arena; k: NifKind; v: uint64; info: NifLineInfo): Node =
 
 # --------------------------------------------------------------- inspection
 
-proc kind*(n: Node): NifKind {.inline.} = kind(n.payload)
+func kind*(n: Node): NifKind {.inline.} = kind(n.payload)
 
-proc tag*(n: Node): TagId {.inline.} =
+func tag*(n: Node): TagId {.inline.} =
   ## Only for a `TagLit`. The jump field of the payload is not maintained
   ## here -- `down` is the structure -- so it is masked out.
   TagId((uint32(n.payload) shr TagShift) and TagMask)
 
-proc strId*(n: Node): StrId {.inline.} =
+func strId*(n: Node): StrId {.inline.} =
   ## Only for an `Ident` or a `StrLit`: cells always intern, never inline.
   ## `identToken`/`strLitToken` put the id in bit 1 upward; bit 0 is the
   ## inline/pool-ref flag, and a cell always interns.
   StrId((uint32(n.payload) shr KindBits) shr 1)
 
-proc charVal*(n: Node): char {.inline.} =
+func charVal*(n: Node): char {.inline.} =
   char(uint32(n.payload) shr KindBits)
 
-proc intVal*(n: Node): int64 {.inline.} = cast[int64](n.wide)
-proc uintVal*(n: Node): uint64 {.inline.} = n.wide
-proc floatVal*(n: Node): float64 {.inline.} = cast[float64](n.wide)
+func intVal*(n: Node): int64 {.inline.} = cast[int64](n.wide)
+func uintVal*(n: Node): uint64 {.inline.} = n.wide
+func floatVal*(n: Node): float64 {.inline.} = cast[float64](n.wide)
 
-proc isEmpty*(n: Node): bool {.inline.} =
+func isEmpty*(n: Node): bool {.inline.} =
   ## The `.` that stands for an absent child.
   n != nil and kind(n.payload) == DotToken
 
-proc childCount*(n: Node): int =
+func childCount*(n: Node): int =
   result = 0
   var k = n.down
   while k != nil:

@@ -4,7 +4,8 @@
 # of the shared pools plus the TokenBuf/Cursor destructors at scope exit.
 
 import nifcore
-import std / [assertions, syncio]
+import bitabs, stringviews
+import std / [assertions, hashes, syncio]
 
 proc main =
   let tp = newTagPool()
@@ -134,4 +135,107 @@ proc main =
 
   echo "ok"
 
+proc bigJumps =
+  # #3493: subtrees past the 19-bit inline jump keep a jump `ExtendedSuffix`
+  # between the TagLit and its `LineInfoLit`.
+  let big = int(InlineJumpCap) + 1
+  block close_splices_before_line_info:
+    var b = createTokenBuf(big + 8)
+    let t = b.tags.registerTag("t")
+    let f = b.pool.filenames.getOrIncl("big.nim")
+    b.openTag t
+    b.appendLineInfo f, 7'i32, 3'i32
+    for _ in 0 ..< big: b.addDotToken()
+    b.closeTag()
+    assert b.len == big + 3
+    assert b[1].kind == ExtendedSuffix
+    assert b[2].kind == LineInfoLit
+    assert b[3].kind == DotToken
+    assert sealedJumpAt(b, 0) == uint64(big)
+    var c = b.beginRead()
+    assert c.cursorJump == uint64(big)
+    let li = rawLineInfo(c)
+    assert li.line == 7'i32 and li.col == 3'i32
+    c.skip
+    assert not c.hasMore
+
+  block grow_sealed_past_inline_jump:
+    # Growing a sealed tag across the boundary splices the suffix (and says
+    # so); once it is there, it is rewritten in place.
+    let n = int(InlineJumpCap) - 2
+    var b = createTokenBuf(n + 16)
+    let t = b.tags.registerTag("t")
+    let f = b.pool.filenames.getOrIncl("big.nim")
+    b.openTag t
+    b.appendLineInfo f, 9'i32, 1'i32
+    for _ in 0 ..< n: b.addDotToken()
+    b.closeTag()
+    assert b[1].kind == LineInfoLit            # fits: no suffix yet
+    var extra = createTokenBuf(8)
+    for _ in 0 ..< 5: extra.addDotToken()
+    b.insert extra, 2                          # after the head
+    assert setSealedJump(b, 0, sealedJumpAt(b, 0) + 5'u64) == 1
+    assert b[1].kind == ExtendedSuffix
+    assert b[2].kind == LineInfoLit
+    assert sealedJumpAt(b, 0) == uint64(n + 5)
+    b.insert extra, 3
+    assert setSealedJump(b, 0, sealedJumpAt(b, 0) + 5'u64) == 0
+    assert sealedJumpAt(b, 0) == uint64(n + 10)
+    var c = b.beginRead()
+    assert c.cursorJump == uint64(n + 10)
+    assert rawLineInfo(c).line == 9'i32
+    c.skip
+    assert not c.hasMore
+
+proc stringViewHashAndBiTable =
+  let emptyNil = StringView(p: nil, len: 0)
+  assert hash(emptyNil) == hash("")
+
+  var tab = initBiTable[uint32, string]()
+  for n in [0, 1, 7, 8, 14, 15, 31, 52, 128]:
+    var s = newStringOfCap(n)
+    for i in 0 ..< n:
+      # Cover both ASCII and high-bit (>= 0x80) byte values across all SSO tiers.
+      let ch =
+        if (i and 7) == 7: char(0x80 + ((i * 13 + n) and 0x7F))
+        else: char(ord('a') + ((i * 7 + n) mod 26))
+      s.add ch
+    let sv =
+      if n == 0: StringView(p: nil, len: 0)
+      else: StringView(p: s.readRawData, len: s.len)
+    assert hash(sv) == hash(s)
+    assert hash(sv) == hash($sv)
+
+    let idFromStr = tab.getOrIncl(s)
+    assert tab.getOrInclFromView(sv) == idFromStr
+    assert tab.getKeyId(s) == idFromStr
+
+  # Keys inserted via `getOrInclFromView` must also be found by `getKeyId` / `getOrIncl`.
+  for n in [0, 1, 7, 8, 14, 15, 31, 52, 128]:
+    var s = "view_" & $n & "_"
+    while s.len < n:
+      s.add char(ord('A') + (s.len mod 26))
+    s.setLen(n)
+    let sv =
+      if n == 0: StringView(p: nil, len: 0)
+      else: StringView(p: s.readRawData, len: s.len)
+    let idFromView = tab.getOrInclFromView(sv)
+    assert tab.getKeyId(s) == idFromView
+    assert tab.getOrIncl(s) == idFromView
+
+  var ident52 = "identifier_with_fifty_two_bytes_for_zero_alloc_check"
+  assert ident52.len == 52
+  let sv52 = StringView(p: ident52.readRawData, len: ident52.len)
+  let expected52 = hash(ident52)
+  let memBefore = getOccupiedMem()
+  var acc: Hash = 0'u
+  for _ in 0 ..< 10_000:
+    acc = acc xor hash(sv52)
+  let memAfter = getOccupiedMem()
+  assert acc == 0'u # 10,000 is even, so XOR of 10,000 identical hashes is 0
+  assert hash(sv52) == expected52
+  assert memAfter == memBefore
+
+stringViewHashAndBiTable()
+bigJumps()
 main()

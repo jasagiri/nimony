@@ -2,7 +2,14 @@
 directFull done
   destroy db
 directBreak done
-valueFull done
   destroy vf
+valueFull done
 valueBreak done
   destroy vb
+inExcept 1
+untaken 1
+untaken 2
+taken 1
+  in except
+  destroy except
+taken 2

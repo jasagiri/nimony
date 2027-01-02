@@ -19,6 +19,9 @@ proc error*(msg: string) =
 
 const
   ErrorKeyword* = "Error:"
+  HexerErrorKeyword* = "[Error]"
+    ## Diagnostics from the lowering passes reach stdout in this shape, so a
+    ## `.msgs` spec can pin a hexer error the same way it pins a sem error.
 
   targetIs64bit* = sizeof(int) == 8
     ## The checked-in golden `.nim.c` and `.nif` outputs are generated for a
@@ -30,6 +33,11 @@ const
     ## which is the same machine that runs nimony for the tests.)
 
 # ---- toolchain resolution -------------------------------------------------
+
+proc containsError*(s: string): bool =
+  ## True when `s` holds a compiler diagnostic, so its test is a negative one.
+  ## Sem reports `Error:`, the lowering passes report `[Error]`.
+  s.contains(ErrorKeyword) or s.contains(HexerErrorKeyword)
 
 proc defaultToolchainDir(): string =
   ## Where hastur looks for its sibling toolchain binaries by default: the
@@ -84,6 +92,23 @@ var parallelJobs* = 1
   ## behavior). `--jobs:N` on the command line overrides; `--jobs:auto`
   ## uses `countProcessors()`.
 
+var parallelBuild* = 0
+  ## `--parallelBuild:N`: at most N build processes at once, 0 = no cap.
+  ## Caps hastur's own side-by-side tool compiles (`build all`, a boot
+  ## stage) and is passed on to every `nim c` / `nimony` it spawns, which
+  ## otherwise run one C compiler (nifmake: one job) per core each. For
+  ## hosts that kill a build that runs too many processes at once, like
+  ## Android's phantom-process and low-memory killers under Termux.
+
+proc parallelBuildFlag*(): string =
+  ## The `--parallelBuild:N ` to append to a `nim` or `nimony` command line;
+  ## both compilers spell it the same.
+  if parallelBuild > 0: "--parallelBuild:" & $parallelBuild & " " else: ""
+
+proc buildSlots*(n: int): int =
+  ## How many of `n` independent build commands may run at once.
+  if parallelBuild > 0: min(n, parallelBuild) else: n
+
 var skipBuild* = false
   ## Set by the parallel test runner on its worker invocations: the
   ## parent has already rebuilt nimony / lengc before kicking off the
@@ -113,6 +138,12 @@ var skipDirs*: seq[string] = @[]
   ## suite: it exists so CI can split one sweep across runners (`--skip:tests/boot`
   ## on the job that tests, `hastur tests/boot` on the job that boots) without
   ## changing what a plain local `hastur all` covers.
+
+var shardIndex* = 1
+var shardCount* = 1
+  ## `--shard:I/N`: this run is shard I (1-based) of N. The walk collects the
+  ## whole tree as usual and keeps only its share of the work items, so N
+  ## runners started with I = 1..N cover the tree exactly once between them.
 
 let hasValgrind* = findExe("valgrind").len > 0
   ## Whether the `valgrind` binary (and, by extension, its dev headers) is
@@ -155,7 +186,7 @@ type BootBackend* = enum
   bbNative  ## force `nimony n`, and fail loudly when it is not available
 
 var bootBackend* = bbAuto
-  ## `--boot-backend:`. Exists so the two paths can be MEASURED against each
+  ## `--boot-backend:`. Exists so the two paths can be measured against each
   ## other on a host where the native one is automatic: without it, timing the
   ## C boot on linux/amd64 means hiding `bin/arkham` from hastur.
 var debugBuild* = false

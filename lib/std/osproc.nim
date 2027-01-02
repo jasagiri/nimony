@@ -80,19 +80,19 @@ type
 # Public API — non-platform-specific accessors
 # ---------------------------------------------------------------------------
 
-proc processID*(p: Process): int {.inline.} =
+func processID*(p: Process): int {.inline.} =
   ## Returns `p`'s process ID.
   result = int(p.id)
 
-proc inputHandle*(p: Process): FileHandle {.inline.} =
+func inputHandle*(p: Process): FileHandle {.inline.} =
   ## Returns `p`'s input file handle for writing to.
   result = p.inHandle
 
-proc outputHandle*(p: Process): FileHandle {.inline.} =
+func outputHandle*(p: Process): FileHandle {.inline.} =
   ## Returns `p`'s output file handle for reading from.
   result = p.outHandle
 
-proc errorHandle*(p: Process): FileHandle {.inline.} =
+func errorHandle*(p: Process): FileHandle {.inline.} =
   ## Returns `p`'s error file handle for reading from.
   result = p.errHandle
 
@@ -108,7 +108,7 @@ template streamAccess(p: typed) {.untyped.} =
   assert poParentStreams notin p.options,
     "API usage error: stream access not allowed when you use poParentStreams"
 
-proc joinArgs(args: openArray[string]; sep: string): string =
+func joinArgs(args: openArray[string]; sep: string): string =
   result = ""
   for i in 0 ..< args.len:
     if i > 0: result.add sep
@@ -126,7 +126,7 @@ when not defined(windows):
     readIdx = 0
     writeIdx = 1
 
-  proc isExitStatus(status: cint): bool =
+  func isExitStatus(status: cint): bool =
     WIFEXITED(status) or WIFSIGNALED(status)
 
   proc allocCStringArray(s: openArray[string]): cstringArray =
@@ -143,6 +143,8 @@ when not defined(windows):
     result[n] = nil.cstring
 
   proc deallocCStringArray(a: cstringArray; n: int) =
+    ## Deliberately a `proc`: releases a caller-owned C string array and its
+    ## elements, so it is an ownership-transfer operation, not a pure helper.
     if a == nil: return
     for i in 0 ..< n:
       if a[i] != nil: dealloc(cast[pointer](a[i]))
@@ -178,13 +180,13 @@ when not defined(windows):
       inc i
     result[count] = nil.cstring
 
-  proc countCStringArray(a: cstringArray): int =
+  func countCStringArray(a: cstringArray): int =
     result = 0
     if a == nil: return
     while a[result] != nil: inc result
 
   proc resolveExecPaths(command: string; usePath: bool): seq[string] =
-    ## Builds the candidate executable paths BEFORE forking. A forked child of
+    ## Builds the candidate executable paths before forking. A forked child of
     ## a multithreaded parent may only do async-signal-safe work (another
     ## thread can hold the allocator lock at fork time), so all PATH searching
     ## and string building happens here, in the parent; the child just walks
@@ -227,12 +229,18 @@ when not defined(windows):
 
   proc createPipes(s: var LaunchState) {.raises.} =
     for i in 0 ..< 3:
-      when defined(illumos):
-        # Atomic CLOEXEC prevents another concurrent launch inheriting our
-        # parent ends and keeping a stream alive after its owner closes it.
-        let rc = pipe2(addr s.pipes[i][0], O_CLOEXEC)
+      # CLOEXEC keeps a later launch from inheriting our parent ends and
+      # keeping a stream alive after its owner closes it; the child's dup2
+      # targets do not carry the flag.
+      when defined(osx):
+        # No pipe2 on macOS: a launch racing on another thread can still
+        # inherit the ends between the two calls.
+        var rc = pipe(addr s.pipes[i][0])
+        for j in 0 ..< 2:
+          if rc == 0 and fcntl(s.pipes[i][j], F_SETFD, FD_CLOEXEC) != 0:
+            rc = -1
       else:
-        let rc = pipe(addr s.pipes[i][0])
+        let rc = pipe2(addr s.pipes[i][0], O_CLOEXEC)
       if rc != 0:
         raiseOSError(osLastError())
       when defined(illumos):
@@ -352,8 +360,13 @@ when not defined(windows):
       s.args = allocCStringArray(argsRaw)
       s.env = if env == nil: envToCStringArray() else: envToCStringArray(env)
       # Both backends use the parent's PATH, even with a custom environment.
-      let execPaths = resolveExecPaths(syscmd,
+      var execPaths = resolveExecPaths(syscmd,
           poUsePath in options and poEvalCommand notin options)
+      when defined(android):
+        if poEvalCommand in options:
+          # Termux provides /bin/sh; plain Android app sandboxes only have
+          # /system/bin/sh, so let the child fall back to the system shell.
+          execPaths.add "/system/bin/sh"
       s.paths = allocCStringArray(execPaths)
       if poParentStreams notin options:
         createPipes(s)
@@ -491,25 +504,9 @@ when not defined(windows):
       {.raises.} =
     # Turn a pipe fd into a buffered File for use with FileStream.
     var f: File = default(File)
-    when defined(nimNativeIo):
-      # Freestanding: build a native File around the raw fd (no libc fdopen).
-      if not open(f, handle, mode):
-        raiseOSError(osLastError())
-    else:
-      let modeC =
-        case mode
-        of fmRead: cstring"rb"
-        of fmWrite: cstring"wb"
-        else: cstring"rb"
-      # Declared to byte-match libc's `FILE *fdopen(int, const char *)`:
-      # under useLibc, syncio's `File` still carries <stdio.h>, so the real
-      # prototype is in scope in this TU and any deviation (even Nimony's
-      # unsigned-char `cstring`) is a conflicting redeclaration.
-      type ConstChar {.importc: "const char", nodecl.} = int8
-      proc c_fdopen(fd: cint; mode: nil ptr ConstChar): File {.importc: "fdopen".}
-      f = c_fdopen(handle, cast[ptr ConstChar](modeC))
-      if f == nil:
-        raiseOSError(osLastError())
+    # Freestanding: build a native File around the raw fd (no libc fdopen).
+    if not open(f, handle, mode):
+      raiseOSError(osLastError())
     result = newFileStream(f)
 
   proc inputStream*(p: Process): Stream {.raises, tags: [].} =
@@ -533,8 +530,8 @@ when not defined(windows):
   proc execCmd*(command: string): int {.raises,
       tags: [ExecIOEffect, ReadIOEffect, RootEffect].} =
     ## Executes `command` and returns its error code.
-    # Run via /bin/sh -c with inherited standard streams and wait — the
-    # semantics of libc `system()`, over the same launch backend as
+    # Run via the platform shell's `-c` with inherited standard streams and
+    # wait — the semantics of libc `system()`, over the same launch backend as
     # startProcess (no libc `system` binding needed).
     var p = startProcess(command,
       options = {poEvalCommand, poParentStreams, poUsePath})

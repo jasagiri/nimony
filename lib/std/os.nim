@@ -4,12 +4,17 @@ import cmdline
 import envvars
 import oserrors
 import private/[ospaths2, osappdirs, oscommons, ossymlinks]
+from std/dirs import tryOpenDir, tryNextDir, tryCloseDir, DirEntry, dirExists
+from std/files import fileExists
+from std/paths import Path, path, `$`
 
 export cmdline
+export envvars
 export ospaths2
 export osappdirs
 export oscommons
 export ossymlinks
+export files.fileExists, dirs.dirExists   # the `Path` versions
 
 when not defined(posix):
   # POSIX replaces libc's `system()` with the native fork+exec path in
@@ -18,98 +23,84 @@ when not defined(posix):
       importc: "system", header: "<stdlib.h>", dynlib: "msvcrt".}
 
 when defined(posix):
-  when defined(nimNativeIo):
-    const maxSymlinkFollows = 40
-      ## Link expansions allowed per call before failing with `ELOOP`; the
-      ## `MAXSYMLINKS` value of Linux and of musl's `realpath`.
+  const maxSymlinkFollows = 40
+    ## Link expansions allowed per call before failing with `ELOOP`; the
+    ## `MAXSYMLINKS` value of Linux and of musl's `realpath`.
 
-    proc readLinkTarget(path: var string; info: string): string {.raises.} =
-      ## The target of the symlink `path`. `pcall`, not `osLastError`: a
-      ## freestanding build has no libc errno to read the failure from.
-      var bufLen = 256
-      while true:
-        result = newString(bufLen)
-        let r = pcall(readlink(path.toCString, result.toCString, bufLen))
+  proc readLinkTarget(path: var string; info: string): string {.raises.} =
+    ## The target of the symlink `path`. `pcall`, not `osLastError`: a
+    ## freestanding build has no libc errno to read the failure from.
+    var bufLen = 256
+    while true:
+      result = newString(bufLen)
+      let r = pcall(readlink(path.toCString, result.toCString, bufLen))
+      if r < 0:
+        raiseOSError(OSErrorCode(-r), info)
+      if r < bufLen:
+        result.setLen(int(r))
+        break
+      bufLen = bufLen shl 1
+
+  proc nativeRealpath(filename: string): string {.raises.} =
+    ## Libc-free `realpath`: walks `filename` one component at a time from
+    ## the root (absolute input) or the cwd, `lstat`ing each new component
+    ## and splicing in the target of every symlink met, so the result names
+    ## the file itself rather than a path to it. `..` pops the resolved
+    ## prefix, which is right because that prefix holds no symlinks: as in
+    ## `realpath`, `link/..` is the parent of the link's target. Errors are
+    ## `realpath`'s: ENOENT for a missing component, ENOTDIR for a
+    ## non-directory followed by more path, ELOOP after too many links.
+    if filename.len == 0:
+      raiseOSError(OSErrorCode(ENOENT), filename)
+    # `rest` is what is still to be walked; `pos` the walk's place in it.
+    var rest = filename
+    var pos = 0
+    # getcwd yields the physical path: it needs no resolving of its own.
+    result = if filename[0] == '/': "/" else: getCurrentDir()
+    var follows = 0
+    while pos < rest.len:
+      if rest[pos] == '/':
+        inc pos
+        continue
+      var e = pos
+      while e < rest.len and rest[e] != '/': inc e
+      let comp = substr(rest, pos, e - 1)
+      pos = e
+      if comp == ".":
+        discard
+      elif comp == "..":
+        let slash = rfind(result, '/')
+        result.setLen(max(slash, 1))
+      else:
+        var candidate = if result == "/": "/" & comp else: result & "/" & comp
+        var s = default(Stat)
+        let r = pcall(lstat(candidate.toCString, s))
         if r < 0:
-          raiseOSError(OSErrorCode(-r), info)
-        if r < bufLen:
-          result.setLen(int(r))
-          break
-        bufLen = bufLen shl 1
-
-    proc nativeRealpath(filename: string): string {.raises.} =
-      ## Libc-free `realpath`: walks `filename` one component at a time from
-      ## the root (absolute input) or the cwd, `lstat`ing each new component
-      ## and splicing in the target of every symlink met, so the result names
-      ## the file itself rather than a path to it. `..` pops the resolved
-      ## prefix, which is right because that prefix holds no symlinks: as in
-      ## `realpath`, `link/..` is the parent of the link's TARGET. Errors are
-      ## `realpath`'s: ENOENT for a missing component, ENOTDIR for a
-      ## non-directory followed by more path, ELOOP after too many links.
-      if filename.len == 0:
-        raiseOSError(OSErrorCode(ENOENT), filename)
-      # `rest` is what is still to be walked; `pos` the walk's place in it.
-      var rest = filename
-      var pos = 0
-      # getcwd yields the physical path: it needs no resolving of its own.
-      result = if filename[0] == '/': "/" else: getCurrentDir()
-      var follows = 0
-      while pos < rest.len:
-        if rest[pos] == '/':
-          inc pos
-          continue
-        var e = pos
-        while e < rest.len and rest[e] != '/': inc e
-        let comp = substr(rest, pos, e - 1)
-        pos = e
-        if comp == ".":
-          discard
-        elif comp == "..":
-          let slash = rfind(result, '/')
-          result.setLen(max(slash, 1))
+          raiseOSError(OSErrorCode(-r), filename)
+        if S_ISLNK(s.st_mode):
+          inc follows
+          if follows > maxSymlinkFollows:
+            raiseOSError(OSErrorCode(ELOOP), filename)
+          let target = readLinkTarget(candidate, filename)
+          if target.len == 0:
+            raiseOSError(OSErrorCode(ENOENT), filename)
+          # The target replaces the link in the path still to walk; an
+          # absolute one restarts the walk from the root.
+          rest = target & substr(rest, pos)
+          pos = 0
+          if target[0] == '/':
+            result = "/"
+        elif not S_ISDIR(s.st_mode) and pos < rest.len:
+          # Even a bare trailing `/` asks for a directory.
+          raiseOSError(OSErrorCode(ENOTDIR), filename)
         else:
-          var candidate = if result == "/": "/" & comp else: result & "/" & comp
-          var s = default(Stat)
-          let r = pcall(lstat(candidate.toCString, s))
-          if r < 0:
-            raiseOSError(OSErrorCode(-r), filename)
-          if S_ISLNK(s.st_mode):
-            inc follows
-            if follows > maxSymlinkFollows:
-              raiseOSError(OSErrorCode(ELOOP), filename)
-            let target = readLinkTarget(candidate, filename)
-            if target.len == 0:
-              raiseOSError(OSErrorCode(ENOENT), filename)
-            # The target replaces the link in the path still to walk; an
-            # absolute one restarts the walk from the root.
-            rest = target & substr(rest, pos)
-            pos = 0
-            if target[0] == '/':
-              result = "/"
-          elif not S_ISDIR(s.st_mode) and pos < rest.len:
-            # Even a bare trailing `/` asks for a directory.
-            raiseOSError(OSErrorCode(ENOTDIR), filename)
-          else:
-            result = candidate
+          result = candidate
 
   proc expandFilename*(filename: string): string {.raises.} =
     ## Returns the full (`absolute`) path of an existing file `filename`,
     ## resolving symlinks. Raises `OSError` if `filename` does not exist.
-    when defined(nimNativeIo):
-      # Libc-free: `realpath` is a libc routine, not a syscall.
-      result = nativeRealpath(filename)
-    else:
-      const PATH_MAX = 4096
-      result = newString(PATH_MAX)
-      var filename = filename
-      let r = realpath(filename.toCString, result.toCString)
-      if r.isNil:
-        raiseOSError(osLastError(), filename)
-      else:
-        var L = 0
-        while L < PATH_MAX and result[L] != '\0':
-          inc L
-        setLen(result, L)
+    # Libc-free: `realpath` is a libc routine, not a syscall.
+    result = nativeRealpath(filename)
 elif not defined(windows):
   proc expandFilename*(filename: string): string {.raises.} =
     result = absolutePath(filename)
@@ -128,10 +119,48 @@ when defined(linux) or defined(aix):
       len = 0
     setLen(result, len)
 
+when defined(windows):
+  import widestrs
+
+  proc getModuleFileNameW(hModule: nil pointer; filename: WideCString;
+                          size: uint32): uint32 {.
+    stdcall, importc: "GetModuleFileNameW", dynlib: "kernel32", sideEffect.}
+
+  proc getApplAux(): string =
+    ## The loader's path of the executable; `paramStr(0)` is only what the
+    ## parent passed to `CreateProcess`. A full buffer means truncation.
+    var size = 256'u32
+    while true:
+      var buf = newWideCString(int(size))
+      let n = getModuleFileNameW(nil, buf.toWideCString, size)
+      if n == 0'u32:
+        return ""
+      if n < size:
+        return $buf.toWideCString
+      size = size * 2'u32
+elif defined(macosx):
+  proc nsGetExecutablePath(buf: cstring; bufsize: var uint32): cint {.
+    importc: "_NSGetExecutablePath", header: "<mach-o/dyld.h>", sideEffect.}
+
+  proc getApplAux(): string =
+    var size = 1024'u32
+    result = newString(int(size))
+    if nsGetExecutablePath(result.toCString, size) != 0:
+      # `size` now holds the length needed.
+      result = newString(int(size))
+      if nsGetExecutablePath(result.toCString, size) != 0:
+        return ""
+    var L = 0
+    while L < result.len and result[L] != '\0': inc L
+    result.setLen(L)
+
 when supportedSystem:
   proc getAppFilename*(): string {.tags: [ReadIOEffect], raises: [].} =
+    ## The full path of the running executable.
     when defined(linux) or defined(aix):
       result = getApplAux("/proc/self/exe")
+    elif defined(windows) or defined(macosx):
+      result = getApplAux()
     else:
       result = paramStr(0)
 
@@ -219,7 +248,6 @@ when defined(posix):
     result = int64(s.st_mtim.tv_sec) * 1_000_000_000'i64 + int64(s.st_mtim.tv_nsec)
 elif defined(windows):
   import windows/winlean
-  import widestrs
 
   const
     # Number of 100-nanosecond intervals between 1601-01-01 and 1970-01-01.
@@ -283,6 +311,7 @@ elif defined(windows):
 proc sleep*(milsecs: int) {.tags: [TimeEffect], sideEffect.} =
   ## Sleeps `milsecs` milliseconds.
   ## A negative `milsecs` causes sleep to return immediately.
+  ## Inside a `.passive` proc it blocks the pool worker; `ioring.sleepAsync` does not.
   when not supportedSystem:
     {.error: "sleep is not available on a freestanding target".}
   elif defined(windows):
@@ -332,7 +361,7 @@ proc setFilePermissions*(filename: string; permissions: set[FilePermission]) {.r
   else:
     {.error: "no filesystem on a freestanding target".}
 
-proc exitStatusLikeShell*(status: cint): cint =
+func exitStatusLikeShell*(status: cint): cint =
   ## Converts exit code from `c_system` into a shell exit code.
   when defined(posix):
     if WIFSIGNALED(status):
@@ -370,6 +399,74 @@ proc findExe*(exe: string): string {.tags: [ReadDirEffect, ReadEnvEffect].} =
     if fileExists(x): return x
   result = ""
 
+func charsEqual(a, b: char): bool {.inline.} =
+  when defined(windows):
+    a.toLowerAscii == b.toLowerAscii
+  else:
+    a == b
+
+func match(pattern, name: string): bool =
+  ## Matches `name` against `pattern`; `*` matches any run of characters and
+  ## `?` matches exactly one character.
+  var p = 0
+  var n = 0
+  var star = -1
+  var mark = 0
+  while n < name.len:
+    if p < pattern.len and pattern[p] == '*':
+      star = p
+      mark = n
+      inc p
+    elif p < pattern.len and
+        (pattern[p] == '?' or charsEqual(pattern[p], name[n])):
+      inc p
+      inc n
+    elif star >= 0:
+      p = star + 1
+      inc mark
+      n = mark
+    else:
+      return false
+  while p < pattern.len and pattern[p] == '*':
+    inc p
+  result = p == pattern.len
+
+iterator walkFiles*(pattern: string): string {.sideEffect.} =
+  ## Iterates over the regular files matching `pattern`.
+  ##
+  ## `pattern` is split into a directory and a file pattern. In the file
+  ## pattern, `*` matches any number of characters and `?` matches one
+  ## character. On POSIX, a leading `.` in a name must be matched explicitly,
+  ## as with the shell.
+  ##
+  ## A missing or unreadable directory produces no matches instead of raising.
+  let (dir, filePattern) = splitPath(pattern)
+  if filePattern.len == 0:
+    return
+  var start = if dir.len == 0: "." else: dir
+  while start.len > 1 and start[^1] in {DirSep, AltSep} and
+      not (start.len == 3 and start[1] == ':'):
+    start.setLen(start.len - 1)
+  var w = tryOpenDir(path(start))
+  try:
+    var e = default DirEntry
+    while tryNextDir(w, e, skipSpecial = true):
+      let name = $e.path
+      when not defined(windows):
+        if name.len > 0 and name[0] == '.' and filePattern[0] != '.':
+          continue
+      if e.kind in {pcFile, pcLinkToFile} and match(filePattern, name):
+        # On POSIX `..` follows symlinks, so keep the pattern's directory
+        # verbatim; Win32 folds `..` lexically itself.
+        when defined(windows):
+          let full = if dir.len == 0: name else: joinPath(dir, name)
+        else:
+          let full = pattern.substr(0, pattern.len - filePattern.len - 1) & name
+        if fileExists(full):
+          yield full
+  finally:
+    discard tryCloseDir(w)
+
 proc execShellCmd*(command: string): int {.tags: [ExecIOEffect].} =
   ## Executes a `shell command`:idx:.
   ##
@@ -386,30 +483,41 @@ proc execShellCmd*(command: string): int {.tags: [ExecIOEffect].} =
   ##   discard execShellCmd("ls -la")
   ##   ```
   when defined(posix):
-    # No libc `system()` binding: launch `/bin/sh -c command` and wait,
-    # inheriting the parent's streams. illumos always uses posix_spawn;
-    # other platforms use fork/exec. `os` can't import osproc (circular).
+    # No libc `system()` binding: launch the platform shell with `-c command`
+    # and wait, inheriting the parent's streams. Plain Android app sandboxes
+    # have no `/bin/sh`; their shell is `/system/bin/sh`. Termux also provides
+    # `/bin/sh`, so on Android try that first and fall back to the system shell.
+    # illumos always uses posix_spawn; other platforms use fork/exec. `os` can't
+    # import osproc (circular).
     var sh = "/bin/sh"
+    when defined(android):
+      var systemSh = "/system/bin/sh"
     var dashc = "-c"
     var cmd = command
+    let shC = sh.toCString
+    when defined(android):
+      let systemShC = systemSh.toCString
     # `nil cstring` elements: slot 3 is the NULL terminator `execve` demands,
     # so the element type has to be one that admits nil.
     let argv = cast[ptr UncheckedArray[nil cstring]](alloc0(4 * sizeof(cstring)))
-    argv[0] = sh.toCString
+    argv[0] = shC
     argv[1] = dashc.toCString
     argv[2] = cmd.toCString
     argv[3] = nil.cstring
     var pid = Pid(-1)
     when defined(illumos):
-      let rc = posix_spawn(pid, sh.toCString, nil, nil,
+      let rc = posix_spawn(pid, shC, nil, nil,
                            cast[CCharArray](argv), cast[CCharArray](posix_environ))
       let launchFailed = rc != 0
     else:
       pid = fork()
       if pid == Pid(0):
         # child: exec the shell; only reached past here if exec failed.
-        discard execve(sh.toCString, cast[CCharArray](argv),
+        discard execve(shC, cast[CCharArray](argv),
                        cast[CCharArray](posix_environ))
+        when defined(android):
+          discard execve(systemShC, cast[CCharArray](argv),
+                         cast[CCharArray](posix_environ))
         exitnow(127'i32)
       let launchFailed = pid.int < 0
     dealloc(cast[pointer](argv))
@@ -447,3 +555,7 @@ proc getFileSize*(file: string): int64 {.tags: [ReadIOEffect], raises.} =
     if stat(filename.toCString, rawInfo) < 0'i32:
       raiseOSError(osLastError(), file)
     result = int64(rawInfo.st_size)
+
+proc getFileSize*(file: Path): int64 {.inline, tags: [ReadIOEffect], raises.} =
+  ## Returns the file size of `file` (in bytes).
+  result = getFileSize($file)

@@ -35,7 +35,7 @@ func next*(r: var Rand): uint64 =
   r.a0 = rotl(s0, 55'u64) xor s1 xor (s1 shl 14'u64)
   r.a1 = rotl(s1, 36'u64)
 
-proc skipRandomNumbers*(r: var Rand) =
+func skipRandomNumbers*(r: var Rand) =
   ## Advances `r` by 2^64 steps — used to split a generator into non-overlapping
   ## subsequences for parallel work.
   let helper = [0xbeac0467eba5facb'u64, 0xd86b048b86aa9922'u64]
@@ -61,7 +61,7 @@ func randUint64(r: var Rand; max: uint64): uint64 =
       return x mod (max + 1'u64)
     inc iters
 
-proc initRand*(seed: int64): Rand =
+func initRand*(seed: int64): Rand =
   ## Creates a `Rand` seeded with `seed`. The same seed always yields the same
   ## sequence. `seed == 0` is mapped to a fixed non-zero value.
   let s = if seed != 0: seed else: 2147483647'i64
@@ -72,15 +72,17 @@ proc initRand*(seed: int64): Rand =
 # default shared generator
 var state = initRand(0x69B4C98C'i64)
 
-proc rand*(r: var Rand; max: Natural): int =
+func rand*(r: var Rand; max: Natural): int {.ensures: 0 <= result and result <= max.} =
   ## Random integer in `0 .. max` (inclusive) using `r`.
-  int(randUint64(r, uint64(max)))
+  result = int(randUint64(r, uint64(max)))
+  # `x mod (max + 1)`, with `max` at most `high(int)`
+  {.assume: 0 <= result and result <= max.}
 
-proc rand*(max: int): int =
+proc rand*(max: Natural): int {.ensures: 0 <= result and result <= max.} =
   ## Random integer in `0 .. max` using the default generator.
   rand(state, max)
 
-proc rand*(r: var Rand; max: float): float =
+func rand*(r: var Rand; max: float): float =
   ## Random float in `0.0 .. max` using `r`.
   (float(next(r)) / float(randMax)) * max
 
@@ -88,7 +90,7 @@ proc rand*(max: float): float =
   ## Random float in `0.0 .. max` using the default generator.
   rand(state, max)
 
-proc rand*(r: var Rand; x: HSlice[int, int]): int =
+func rand*(r: var Rand; x: HSlice[int, int]): int =
   ## Random integer in the inclusive range `x` using `r`.
   int(randUint64(r, uint64(x.b - x.a))) + x.a
 
@@ -96,7 +98,7 @@ proc rand*(x: HSlice[int, int]): int =
   ## Random integer in the inclusive range `x` using the default generator.
   rand(state, x)
 
-proc rand*(r: var Rand; x: HSlice[float, float]): float =
+func rand*(r: var Rand; x: HSlice[float, float]): float =
   ## Random float in the inclusive range `x` using `r`.
   rand(r, x.b - x.a) + x.a
 
@@ -106,7 +108,8 @@ proc rand*(x: HSlice[float, float]): float =
 
 proc sample*[T](r: var Rand; a: openArray[T]): T =
   ## Returns a random element of `a` using `r`.
-  a[rand(r, 0 .. a.len - 1)]
+  if a.len == 0: panic "sample: `a` is empty\n"
+  a[rand(r, a.len - 1)]
 
 proc sample*[T](a: openArray[T]): T =
   ## Returns a random element of `a` using the default generator.
@@ -116,7 +119,7 @@ proc shuffle*[T](r: var Rand; x: var openArray[T]) =
   ## Fisher-Yates shuffle of `x` in place using `r`.
   var i = x.len - 1
   while i >= 1:
-    let j = rand(r, 0 .. i)
+    let j = rand(r, i)
     swap(x[i], x[j])
     dec i
 

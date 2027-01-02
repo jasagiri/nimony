@@ -18,7 +18,7 @@ include ".." / lib / nifprelude
 include ".." / lib / compat2
 import ".." / lib / tinyhashes
 import ".." / lib / [nifindexes, symparser, treemangler]
-import passes
+import passes, closuretypes
 import ".." / finalir / finalir_model
 import ".." / nimony / [nimony_model, decls, programs, typenav, renderer, builtintypes, typeprops, typekeys, vtables_frontend]
 from duplifier import constructsValue
@@ -40,13 +40,11 @@ type
     cls: SymId
     name: SymId
     params: Cursor  # the routine's `(params …)` node
-    passive: bool   # `name` is a `.passive` method's `init` wrapper
 
   Context* = object
     tmpCounter: int
     typeCache: TypeCache
     needsXelim: bool
-    moduleSuffix: string
     vtables: Table[SymId, VTable]
     vtableNames: Table[SymId, SymId]
     classes: seq[(SymId, bool)] # (class, declaredInThisModule)
@@ -154,7 +152,7 @@ proc slotTarget(fn: SymId): SymId =
   ## method's own arguments plus the caller's continuation. Dispatch has to
   ## reach the wrapper — every passive call site is lowered to call it — so
   ## that is what the slot holds, in every module that builds this vtable.
-  ## The slot's KEY stays the method's frontend key, the one sem writes into
+  ## The slot's key stays the method's frontend key, the one sem writes into
   ## the class's `(methods)` pragma, so a foreign module that only sees the
   ## pragma arrives at the same slot. A foreign wrapper is published here so
   ## the vtable constant can name it.
@@ -163,6 +161,21 @@ proc slotTarget(fn: SymId): SymId =
     result = coroHelperName(fn, "init", "")
   else:
     result = fn
+
+proc applyDiff(dest: var VTable; cls: SymId) =
+  ## Fills the slots of `cls`'s own methods over the inherited ones. The module
+  ## that emits a vtable and every module that dispatches through it number the
+  ## slots here, from the class's `(methods)` pragma: the order in which a
+  ## module happens to instantiate generic methods must not matter.
+  for entry in vtables_frontend.loadVTable(cls):
+    let sig = pool.strings[entry.signature]
+    let fn = slotTarget(entry.fn)
+    let idx = dest.signatureToIndex.getOrDefault(sig, -1)
+    if idx == -1:
+      dest.methods.add fn
+      dest.signatureToIndex[sig] = dest.methods.len - 1
+    else:
+      dest.methods[idx] = fn
 
 proc loadVTable(c: var Context; cls: SymId) =
   # Interface files only store the "diff" of the vtable so we need to
@@ -173,23 +186,13 @@ proc loadVTable(c: var Context; cls: SymId) =
     if inh notin c.vtables:
       loadVTable c, inh
 
-  # now apply the diff:
-  let diff = vtables_frontend.loadVTable(cls)
   var dest = VTable(display: @[], methods: @[], state: Others)
   if parent != SymId(0):
     let parentVT = addr c.vtables.getOrQuit(parent)
     dest.methods = parentVT[].methods
     dest.signatureToIndex = parentVT[].signatureToIndex
 
-  for entry in diff:
-    let sig = pool.strings[entry.signature]
-    let fn = slotTarget(entry.fn)
-    let idx = dest.signatureToIndex.getOrDefault(sig, -1)
-    if idx == -1:
-      dest.methods.add fn
-      dest.signatureToIndex[sig] = dest.methods.len - 1
-    else:
-      dest.methods[idx] = fn
+  applyDiff dest, cls
 
   c.vtables[cls] = ensureMove dest
 
@@ -197,8 +200,12 @@ proc getMethodIndex(c: var Context; cls, fn: SymId): int =
   if not c.vtables.hasKey(cls):
     c.loadVTable(cls)
 
-  result = c.vtables.getOrQuit(cls).methods.find(fn)
-  if result == -1:
+  # `cls` can be another module's copy of a generic instance, whose slots name
+  # that module's copies of the methods.
+  let vt = addr c.vtables.getOrQuit(cls)
+  result = 0
+  while result < vt[].methods.len and not pool.symSameEntity(vt[].methods[result], fn): inc result
+  if result == vt[].methods.len:
     error "method `" & pool.symString(fn) & "` not found in class " & pool.symString(cls)
 
 proc isLocalVar(c: var Context; n: Cursor): bool {.inline.} =
@@ -208,10 +215,11 @@ proc genProctype(c: var Context; dest: var TokenBuf; typ: Cursor) =
   var n = typ
   dest.copyIntoKind ProctypeT, NoLineInfo:
     dest.addDotToken() # nilability tag
-    # params:
-    dest.takeTree n
-    # return type:
-    dest.takeTree n
+    # params and return type, a `.closure` proctype in them as the (fn, env)
+    # tuple the arguments are (#333):
+    for _ in 1..2:
+      dest.add loweredClosureType(n)
+      skip n
     # calling convention is always nimcall for now:
     dest.copyIntoKind PragmasU, NoLineInfo:
       dest.addParPair Nimcall, NoLineInfo
@@ -238,9 +246,14 @@ proc trMethodCall(c: var Context; dest: var TokenBuf; n: var Cursor) =
   assert fnType.typeKind != AutoT
   let fn = n.symId
   inc n # skip fn
-  let typ = skipModifier getType(c.typeCache, n)
+  let argType = getType(c.typeCache, n)
+  let typ = skipModifier argType
+  # A `var T` passed on as such is a pointer to the object:
+  let ptrKind =
+    if argType.typeKind in {MutT, OutT} and typ.typeKind notin {RefT, PtrT}: PtrT
+    else: typ.typeKind
   # We assume "object slicing" here:
-  let canUseStaticCall = (typ.typeKind notin {RefT, PtrT} and isLocalVar(c, n)) or typ.isFinal
+  let canUseStaticCall = (ptrKind notin {RefT, PtrT} and isLocalVar(c, n)) or typ.isFinal
   let cls = getClass(typ)
   if cls == SymId(0):
     dest.add fnNode
@@ -279,7 +292,7 @@ proc trMethodCall(c: var Context; dest: var TokenBuf; n: var Cursor) =
             for parent in inheritanceChain(cls):
               root = parent
               inc level
-            genVtableField c, dest, beginRead(tempUseBuf), ClassInfo(root: root, level: level, ptrKind: typ.typeKind), info
+            genVtableField c, dest, beginRead(tempUseBuf), ClassInfo(root: root, level: level, ptrKind: ptrKind), info
           dest.addSymUse pool.symId(MethodsField), info
           dest.addIntLit 0, info # this is getting stupid...
         let idx = getMethodIndex(c, cls, fn)
@@ -389,12 +402,20 @@ proc classSym(typ: Cursor): SymId =
     else:
       break
 
+proc classId(cls: SymId): UHash =
+  ## The id of `cls` in a type display. Every module that uses a generic
+  ## instance has its own copy of it, so the module is no part of the id.
+  if pool.symIsInstantiation(cls):
+    result = uhash(pool.symWithoutModule(cls))
+  else:
+    result = uhash(pool.symString(cls))
+
 proc classData(typ: Cursor): (int, UHash) =
   result = (0, UHash(0))
   let s = classSym(typ)
   if s != SymId(0):
     for _ in inheritanceChain(s): inc result[0]
-    result[1] = uhash(pool.symString(s))
+    result[1] = classId(s)
 
 proc genBaseobj(c: var Context; dest: var TokenBuf; x: var Cursor; class: ClassInfo; info: NifLineInfo) =
   if class.ptrKind != NoType:
@@ -415,7 +436,7 @@ proc genVtableField(c: var Context; dest: var TokenBuf; x: Cursor; class: ClassI
     var x = x
     if class.ptrKind == RefT:
       # past duplifier, so need to do the deref transform here.
-      # Do NOT cast the outer IAref wrapper to the base IAref type: the two
+      # Do not cast the outer IAref wrapper to the base IAref type: the two
       # IAref structs can have different d.00 offsets on 32-bit ARM when the
       # derived object has int64/float64 fields that require 8-byte alignment,
       # introducing padding between r.00 and d.00 that the base IAref lacks.
@@ -678,8 +699,8 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
     of InstanceofX:
       trInstanceof c, dest, n
     of NoExpr, ErrX, SufX, AtX, DerefX, DotX, PatX, ParX, AddrX, NilX, InfX, NeginfX, NanX,
-       FalseX, TrueX, AndX, OrX, XorX, NotX, NegX, SizeofX, CanFormCyclesX, AlignofX, OffsetofX, AconstrX,
-       BracketX, CurlyX, CurlyatX, KvX, OvfX, AddX, SubX, MulX, DivX, ModX, ShrX, ShlX,
+       FalseX, TrueX, AndX, OrX, XorX, NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX, AconstrX,
+       BracketX, CurlyX, CurlyatX, KvX, OvfX, AddX, SubX, SuccX, PredX, MulX, DivX, ModX, ShrX, ShlX,
        BitandX, BitorX, BitxorX, BitnotX, EqX, NeqX, LeX, LtX, CastX, ConvX, CchoiceX,
        OchoiceX, PragmaxX, QuotedX, HderefX, DdotX, HaddrX, NewrefX, NewobjX, TupX,
        TupconstrX, SetconstrX, TabconstrX, AshrX, HconvX, DconvX, CompilesX, StaticX, DeclaredX,
@@ -702,8 +723,8 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
         takeTree dest, n
       of NoStmt, CallS, CmdS, IteratorS, BlockS, EmitS, AsgnS, IfS, WhenS, BreakS, ContinueS,
          ForS, WhileS, CoroforS, CaseS, LabS, JmpS, RetS, YldS, StmtsS, AlwaysS, PragmasS, PragmaxS,
-         InclS, ExclS, IncludeS, ImportS, ImportasS, FromimportS, ImportexceptS, ExportS,
-         ExportexceptS, CommentS, DiscardS, TryS, RaiseS, UnpackdeclS, AssumeS, AssertS,
+         InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS, FromimportS, ImportexceptS, ExportS,
+         ExportexceptS, CommentS, DiscardS, TryS, RaiseS, UnpackdeclS, AssumeS, AssertS, InvariantS,
          CallstrlitS, InfixS, PrefixS, HcallS, StaticstmtS, BindS, MixinS, UsingS, AsmS,
          DeferS:
         # generic container: copy the head and recurse into the children
@@ -712,23 +733,8 @@ proc tr(c: var Context; dest: var TokenBuf; n: var Cursor) =
   else:
     raiseAssert "BUG: unexpected ParRi in vtables_backend.tr" # classic ParRi only
 
-proc wrapperKey(c: Context; cls, wrapper: SymId): string =
-  ## The key sem recorded in `cls`'s `(methods)` pragma for the passive method
-  ## whose `init` wrapper is `wrapper`, or "". Sem names the method, `cps`
-  ## named the wrapper after it, so the entry is found by the same rule.
-  result = ""
-  for entry in vtables_frontend.loadVTable(cls):
-    if coroHelperName(entry.fn, "init", c.moduleSuffix) == wrapper:
-      return pool.strings[entry.signature]
-
 proc processMethod(c: var Context; m: MethodDecl; methodName: string) =
-  var sig = ""
-  if m.passive:
-    # The wrapper's params are not the method's — they end in the caller's
-    # continuation — but sem's record of the method's signature still is.
-    sig = wrapperKey(c, m.cls, m.name)
-  if sig.len == 0:
-    sig = methodKey(methodName, m.params)
+  let sig = methodKey(methodName, m.params)
   # see if this is an override:
   for inh in inheritanceChain(m.cls):
     let methodIndex = c.vtables.getOrQuit(inh).signatureToIndex.getOrDefault(sig, -1)
@@ -761,14 +767,17 @@ proc processMethods(c: var Context) =
         let mine = addr c.vtables.getOrQuit(cls)
         mine[].methods = parentMethods
         mine[].signatureToIndex = parentSig
+      applyDiff c.vtables.getOrQuit(cls), cls
+      # The pragma lacks the hooks the lifter generated since:
       for j in 0 ..< c.methodDecls.len:
-        if c.methodDecls[j].cls == cls:
+        if c.methodDecls[j].cls == cls and
+            c.vtables.getOrQuit(cls).methods.find(c.methodDecls[j].name) < 0:
           let m = c.methodDecls[j] # copies a `Cursor`: only the matches pay
           var methodName = pool.symBasename(m.name)
           # The synthesized virtual `=destroy`/`=trace` object hooks are named
           # `=destroy_<mangledType>` / `=trace_<mangledType>`. Normalize to the
           # bare hook name so `methodKey` routes them through the canonical
-          # destroy/trace signature — the SAME key the frontend writes into the
+          # destroy/trace signature — the same key the frontend writes into the
           # exported `(methods)` pragma (see derefs.trType). Otherwise the
           # collected method (per-type name key) and the pragma entry (canonical
           # key) land in different vtable slots, and a foreign consumer — which
@@ -779,20 +788,8 @@ proc processMethods(c: var Context) =
           elif methodName == "=trace" or methodName.startsWith("=trace_"):
             methodName = "=trace"
           processMethod c, m, methodName
-      # Also load methods from the frontend pragmas (for imported generic instances)
-      let diff = vtables_frontend.loadVTable(cls)
-      for entry in diff:
-        let sig = pool.strings[entry.signature]
-        let fn = slotTarget(entry.fn)
-        let vt = addr c.vtables.getOrQuit(cls)
-        let idx = vt[].signatureToIndex.getOrDefault(sig, -1)
-        if idx == -1:
-          vt[].methods.add fn
-          vt[].signatureToIndex[sig] = vt[].methods.len - 1
-        else:
-          vt[].methods[idx] = fn
 
-proc registerClass(c: var Context; cls: SymId; inThisModule: bool) =
+func registerClass(c: var Context; cls: SymId; inThisModule: bool) =
   for i in 0 ..< c.classes.len:
     if c.classes[i][0] == cls:
       # inThisModule must be "sticky" so do not always overwrite this value:
@@ -852,8 +849,7 @@ proc collectMethods(c: var Context; n: var Cursor) =
           # we might not have registered the class yet, so we use a single flat `methodDecls` list.
           # A `.passive` method reaches here as its `init` wrapper: `cps`
           # turned the state proc into a plain `proc`; see `slotTarget`.
-          c.methodDecls.add MethodDecl(cls: cls, name: r.name.symId, params: r.params,
-                                       passive: hasPragma(r.pragmas, PassiveP))
+          c.methodDecls.add MethodDecl(cls: cls, name: r.name.symId, params: r.params)
       else:
         error "method needs a first parameter of the class type: " & toString(orig, false)
   of TypeS:
@@ -862,9 +858,9 @@ proc collectMethods(c: var Context; n: var Cursor) =
      LetS, CursorS, PatternvarS, ProcS, FuncS, IteratorS, ConverterS,
      MacroS, TemplateS, BlockS, EmitS, AsgnS, ScopeS, IfS, WhenS,
      BreakS, ContinueS, ForS, WhileS, CoroforS, CaseS, RetS, YldS,
-     PragmasS, PragmaxS, InclS, ExclS, IncludeS, ImportS, ImportasS,
+     PragmasS, PragmaxS, InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS,
      FromimportS, ImportexceptS, ExportS, ExportexceptS, CommentS,
-     DiscardS, TryS, RaiseS, UnpackdeclS, AssumeS, AssertS, CallstrlitS,
+     DiscardS, TryS, RaiseS, UnpackdeclS, AssumeS, AssertS, InvariantS, CallstrlitS,
      InfixS, PrefixS, HcallS, StaticstmtS, BindS, MixinS, UsingS, AsmS,
      DeferS, LabS, JmpS, NoStmt:
     skip n
@@ -891,7 +887,7 @@ proc emitVTables(c: var Context; dest: var TokenBuf) =
             dest.copyIntoKind UT, NoLineInfo:
               dest.addIntLit 32, NoLineInfo
           for d in vtab.display:
-            dest.addUIntLit uhash(pool.symString(d)), NoLineInfo
+            dest.addUIntLit classId(d), NoLineInfo
 
     dest.copyIntoKind ConstS, NoLineInfo:
       dest.addSymDef getVTableName(c, cls), NoLineInfo
@@ -909,13 +905,15 @@ proc emitVTables(c: var Context; dest: var TokenBuf) =
         dest.addParLe KvU, NoLineInfo
         dest.addSymUse pool.symId(DisplayField), NoLineInfo
         if displayName != SymId(0):
-          #dest.copyIntoKind AddrX, NoLineInfo:
-          # cast to pointer type to remove `const` modifier in C
+          # The display's ADDRESS, spelled out: a bare symbol means its value, and
+          # no backend may decay an array to a pointer. The cast turns the
+          # pointer-to-array into the field's `ptr u32` and, in C, drops `const`.
           copyIntoKind dest, CastX, NoLineInfo:
             copyIntoKind dest, PtrT, NoLineInfo:
               copyIntoKind dest, UT, NoLineInfo:
                 dest.addIntLit 32, NoLineInfo
-            dest.addSymUse displayName, NoLineInfo
+            copyIntoKind dest, AddrX, NoLineInfo:
+              dest.addSymUse displayName, NoLineInfo
         else:
           dest.addParPair NilX, NoLineInfo
         dest.addParRi() # KvU
@@ -944,7 +942,6 @@ proc transformVTables*(pass: var Pass; needsXelim: var bool) =
   var n = pass.n  # Extract cursor locally
   var c = Context(
     typeCache: createTypeCache(pass.bits),
-    moduleSuffix: pass.moduleSuffix,
     needsXelim: needsXelim,
     getRttiSym: pool.symId("getRtti.0." & SystemModuleSuffix)
   )

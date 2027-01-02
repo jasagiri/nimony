@@ -79,32 +79,32 @@ var
   trueColorEnabled {.threadvar.}: bool
   trueColorSetsFg {.threadvar.}: bool  # which side a `Color` arg of `styledWrite` sets
 
-proc ansiStyleCode*(style: int): string =
+func ansiStyleCode*(style: int): string =
   result = stylePrefix & $style & "m"
 
-proc ansiStyleCode*(style: Style): string =
+func ansiStyleCode*(style: Style): string =
   ansiStyleCode(ord(style))
 
-proc ansiForegroundColorCode*(fg: ForegroundColor; bright = false): string =
+func ansiForegroundColorCode*(fg: ForegroundColor; bright = false): string =
   var code = ord(fg)
   if bright: code = code + 60
   ansiStyleCode(code)
 
-proc ansiBackgroundColorCode*(bg: BackgroundColor; bright = false): string =
+func ansiBackgroundColorCode*(bg: BackgroundColor; bright = false): string =
   var code = ord(bg)
   if bright: code = code + 60
   ansiStyleCode(code)
 
-proc ansiForegroundColorCode*(color: Color): string =
+func ansiForegroundColorCode*(color: Color): string =
   ## The escape sequence that sets the foreground to the true color `color`:
   ## `\e[38;2;R;G;Bm`.
-  let rgb = extractRGB(color)
+  let rgb = extractRgb(color)
   result = fgPrefix & $rgb.r & ";" & $rgb.g & ";" & $rgb.b & "m"
 
-proc ansiBackgroundColorCode*(color: Color): string =
+func ansiBackgroundColorCode*(color: Color): string =
   ## The escape sequence that sets the background to the true color `color`:
   ## `\e[48;2;R;G;Bm`.
-  let rgb = extractRGB(color)
+  let rgb = extractRgb(color)
   result = bgPrefix & $rgb.r & ";" & $rgb.g & ";" & $rgb.b & "m"
 
 proc resetAttributes*(f: File) =
@@ -128,7 +128,7 @@ proc setBackgroundColor*(f: File; bg: BackgroundColor; bright = false) =
   ## Sets the terminal's background color.
   write f, ansiBackgroundColorCode(bg, bright)
 
-when defined(nimNativeIo) and defined(posix):
+when defined(posix):
   # Libc-free: a `File` carries a raw fd (no `FILE*`, so no `fileno`), and `isatty`
   # is itself a libc helper — implement it as the "get terminal attributes" ioctl
   # (== 0 ⇒ a tty), the same probe libc's `isatty` uses.
@@ -149,11 +149,11 @@ when defined(nimNativeIo) and defined(posix):
     const TCGETS = 0x40487413'u      # TIOCGETA: _IOR('t', 19, struct termios), 72 bytes
   else: # the BSDs
     const TCGETS = 0x402C7413'u      # TIOCGETA: _IOR('t', 19, struct termios), 44 bytes
-  proc c_fileno(f: File): cint = getFileHandle(f)
+  func c_fileno(f: File): cint = getFileHandle(f)
   proc c_isatty(fildes: cint): cint =
     var termbuf {.noinit.}: array[128, byte]   # holds any `struct termios` (at most 72B)
     if nativeIoctl(fildes, TCGETS, addr termbuf) == 0'i32: 1'i32 else: 0'i32
-elif defined(nimNativeIo) and defined(windows):
+elif defined(windows):
   # Libc-free: a `File` wraps a Win32 `HANDLE`, not an msvcrt `FILE*`, so there is
   # no `_fileno`/`_isatty` to call. `GetConsoleMode` succeeds only for console
   # handles, which is exactly the "is this a terminal?" probe we need.
@@ -161,15 +161,6 @@ elif defined(nimNativeIo) and defined(windows):
   proc c_isatty(h: Handle): cint =
     var mode: DWORD = 0'u32
     if isSuccess(getConsoleMode(h, addr mode)): 1'i32 else: 0'i32
-elif defined(posix):
-  proc c_isatty(fildes: cint): cint {.importc: "isatty", header: "<unistd.h>".}
-  proc c_fileno(f: File): cint {.importc: "fileno", header: "<stdio.h>".}
-  proc nativeIoctl(fd: cint; request: uint; arg: pointer): cint {.
-    importc: "ioctl", header: "<sys/ioctl.h>", sideEffect.}
-elif defined(windows):
-  proc c_isatty(fildes: cint): cint {.importc: "_isatty", header: "<io.h>".}
-  proc c_fileno(f: File): cint {.importc: "_fileno", header: "<stdio.h>".}
-  proc c_get_osfhandle(fd: cint): int {.importc: "_get_osfhandle", header: "<io.h>".}
 
 proc isatty*(f: File): bool =
   ## Returns true if `f` is associated with a terminal device.
@@ -222,9 +213,7 @@ when defined(posix):
     if found: result = (int(ws.wsCol), int(ws.wsRow))
 
 elif defined(windows):
-  proc conHandle(f: File): Handle =
-    when defined(nimNativeIo): getFileHandle(f)
-    else: Handle(c_get_osfhandle(c_fileno(f)))
+  proc conHandle(f: File): Handle = getFileHandle(f)
 
   proc ttySize(): tuple[w, h: int] =
     result = (0, 0)

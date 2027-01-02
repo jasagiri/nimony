@@ -50,7 +50,7 @@ include ".." / lib / nifprelude
 include ".." / lib / compat2
 import ".." / lib / [nifindexes, symparser, treemangler]
 import passes
-import ".." / nimony / [nimony_model, programs, typenav, decls]
+import ".." / nimony / [nimony_model, programs, typenav, decls, builtintypes, typeprops]
 import ".." / lengc / shoggoth / trackers
 import lifter
 import ".." / finalir / finalir_model
@@ -86,6 +86,10 @@ type
     #procStart: Cursor
     anonBlock: SymId
     dest: TokenBuf
+    tmpCounter: int
+    raisesRef: bool
+      ## Can a `ret` leave the routine being translated with a `ref` error in
+      ## flight? See `typeprops.raisesRef`.
     lifter: ref LiftingCtx
     flow: Tracker[SymId, bool]
       ## Path bookkeeping: **has control already left this statement list?**
@@ -120,7 +124,7 @@ proc collectLabelsInto(result: var seq[SymId]; body: Cursor) =
       let sym = b.childCursor
       if sym.kind in {Symbol, SymbolDef}:
         result.add sym.symId
-    elif b.stmtKind in {StmtsS, AlwaysS}:
+    elif b.stmtKind in {StmtsS, AlwaysS, PragmaxS}:
       # transparent: its labels are this scope's
       collectLabelsInto result, b
     skip b
@@ -139,13 +143,13 @@ proc labelIdOf(n: Cursor): LabelId =
   assert n.kind in {Symbol, SymbolDef}, "lab/jmp operand is not a symbol"
   LabelId(uint32(n.symId))
 
-proc createNestedScope(kind: ScopeKind; parent: var Scope; info: NifLineInfo;
+func createNestedScope(kind: ScopeKind; parent: var Scope; info: NifLineInfo;
                        label = NoLabel): Scope =
   Scope(label: label,
     kind: kind, destroyOps: @[], info: info, parent: addr(parent),
     isTopLevel: false)
 
-proc createEntryScope(info: NifLineInfo): Scope =
+func createEntryScope(info: NifLineInfo): Scope =
   Scope(label: NoLabel,
     kind: Other, destroyOps: @[], info: info, parent: nil,
     isTopLevel: true)
@@ -174,6 +178,29 @@ proc leaveScope(c: var Context; sptr: ptr Scope) =
   for i in countdown(sptr.destroyOps.high, 0):
     callDestroy c, sptr.destroyOps[i].destroyProc, sptr.destroyOps[i].arg
 
+proc leaveScopesForExit(c: var Context; target: SymId; carriesError: bool) =
+  ## The destructors a `jmp`/`ret` runs on its way out: those of every scope
+  ## up to the one that declares `target` (all of them for `NoLabel`). If the
+  ## exit can carry a `ref` error in `exc`, they run with it moved aside, as
+  ## the `finally`s the eraiser put before the exit do: a destructor is free
+  ## to raise and catch, which overwrites `exc` and leaves it nil.
+  var runsAny = false
+  var it = addr(c.currentScope)
+  while it != nil and target notin it.labels:
+    runsAny = runsAny or it.destroyOps.len > 0
+    it = it.parent
+  var saved = NoSymId
+  if runsAny and carriesError:
+    saved = pool.symId("`exitExc." & $c.tmpCounter)
+    inc c.tmpCounter
+    addExcMoveOut c.dest, saved, c.currentScope.info
+  it = addr(c.currentScope)
+  while it != nil and target notin it.labels:
+    leaveScope(c, it)
+    it = it.parent
+  if saved != NoSymId:
+    addExcMoveBack c.dest, saved, c.currentScope.info
+
 proc trReturn(c: var Context; n: var Cursor) =
   if c.terminates:
     #[ Unreachable: the statement list already ended in a jump, which ran
@@ -186,26 +213,20 @@ proc trReturn(c: var Context; n: var Cursor) =
        `(ret result)`. ]#
     takeTree c.dest, n
     return
-  var it = addr(c.currentScope)
-  while it != nil:
-    leaveScope(c, it)
-    it = it.parent
+  leaveScopesForExit(c, NoLabel, c.raisesRef)
   takeTree c.dest, n
 
 proc trRaise(c: var Context; n: var Cursor) =
   ## Identical to `trReturn`, and that is the whole point: after the `eraiser`
   ## a `raise` can only mean "leave the routine". A raise the source wrote is
   ## already a `jmp` to its handler or a `ret`; the only ones still spelled
-  ## `raise` here are the ones a LATER pass emits for an unrecoverable failure
+  ## `raise` here are the ones a later pass emits for an unrecoverable failure
   ## (the duplifier's out-of-memory check), which no handler catches.
   if c.terminates:
     # unreachable: an earlier jump already left these scopes
     takeTree c.dest, n
     return
-  var it = addr(c.currentScope)
-  while it != nil:
-    leaveScope(c, it)
-    it = it.parent
+  leaveScopesForExit(c, NoLabel, c.raisesRef)
   takeTree c.dest, n
 
 proc trLocal(c: var Context; n: var Cursor) =
@@ -236,9 +257,9 @@ proc trScope(c: var Context; body: var Cursor) =
        already had its destructors emitted by `trReturn`/`trRaise`,
        which walk the whole scope chain before the jump.
        Appending the sequence again here used to be merely dead code in
-       straight-line output — but the CPS pass runs `eliminateJumps` AFTER
+       straight-line output — but the CPS pass runs `eliminateJumps` after
        us, and that rewrites `return` into `(jtrue ´r)` plus fallthrough,
-       which makes the dead tail REACHABLE. The result was every escaping
+       which makes the dead tail reachable. The result was every escaping
        local destroyed twice, plus a destroy of the coroutine-frame field
        the return value had just been moved out of (arcopt elides the
        paired `=wasMoved` together with the first, genuinely dead,
@@ -286,7 +307,10 @@ proc trProcDecl(c: var Context; n: var Cursor) =
       var outerFlow = initTracker[SymId, bool]()
       swap c.flow, outerFlow
       registerSinkParameters(c, r.params)
+      let outerRaisesRef = c.raisesRef
+      c.raisesRef = raisesRef(r.pragmas)
       trScope c, r.body
+      c.raisesRef = outerRaisesRef
       swap c.flow, outerFlow
       swap c.currentScope, s2
   else:
@@ -393,7 +417,7 @@ proc trIf(c: var Context; n: var Cursor) =
     # The arms are one sibling group. `closeBranches` derives the `if`'s own
     # divergence from them — an `if`/`else` whose every arm returns leaves the
     # path dead, which the old "clear the flag after every `if`" could not say.
-    # Without an `else` the group is NOT exhaustive (`openFinalBranch` is what
+    # Without an `else` the group is not exhaustive (`openFinalBranch` is what
     # marks it so), and the implicit no-arm-matched path keeps it live.
     c.flow.openBranches()
     while n.hasMore:
@@ -497,10 +521,8 @@ proc tr(c: var Context; n: var Cursor) =
       while probe != nil and targetSym notin probe.labels:
         probe = probe.parent
       if probe != nil:
-        var it = addr(c.currentScope)
-        while it != nil and targetSym notin it.labels:
-          leaveScope(c, it)
-          it = it.parent
+        # a `jmp` can be a raise on its way to the handler
+        leaveScopesForExit(c, targetSym, carriesError = true)
       takeTree c.dest, n
       c.flow.gotoLabel target
     of LabS:
@@ -515,7 +537,7 @@ proc tr(c: var Context; n: var Cursor) =
       # Only the Final IR's back-edge: a source `continue` is gone by now.
       trContinue c, n
       c.flow.markDiverged()
-    of WhileS, CoroforS:
+    of WhileS:
       trWhile c, n
     of TryS:
       bug "`try` should have been lowered by the eraiser"
@@ -536,11 +558,11 @@ proc tr(c: var Context; n: var Cursor) =
       # Macros are out-of-process plugins compiled separately; their
       # bodies don't participate in lowering.
       takeTree c.dest, n
-    of CallS, CmdS, TemplateS, TypeS, EmitS, AsgnS,
+    of CallS, CmdS, CoroforS, TemplateS, TypeS, EmitS, AsgnS,
         WhenS, ForS, YldS, StmtsS, AlwaysS, PragmasS,
-        PragmaxS, InclS, ExclS, IncludeS, ImportS, ImportasS,
+        PragmaxS, InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS,
         FromimportS, ImportexceptS, ExportS, ExportexceptS,
-        CommentS, DiscardS, UnpackdeclS, AssumeS, AssertS,
+        CommentS, DiscardS, UnpackdeclS, AssumeS, AssertS, InvariantS,
         CallstrlitS, InfixS, PrefixS, HcallS, StaticstmtS,
         BindS, MixinS, UsingS, AsmS, DeferS, NoStmt:
       if n.finalIrKind == IteV:
@@ -573,7 +595,7 @@ proc injectDestructors*(pass: var Pass; lifter: ref LiftingCtx) =
       tr(c, n)
 
     leaveScope c, addr(c.currentScope)
-  # The root `(stmts` is deliberately left OPEN: the pipeline appends the
+  # The root `(stmts` is deliberately left open: the pipeline appends the
   # generated hooks and closes it. An emitted close cannot be rolled back
   # under `-d:virtualParRi` (it seals the tag and is elided), so the old
   # "close here, shrink away in the pipeline" dance is impossible.
