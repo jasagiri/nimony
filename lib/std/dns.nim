@@ -31,8 +31,18 @@ when defined(windows):
 import std/locks
 import std/atomics
 import std/assertions
+import std/crypto/sysrand
+import std/tables
+import std/threadpool
+import channels {.cyclic.}
 
-from std/ioring import Sockaddr_storage
+from std/ioring import Sockaddr_storage, earlier, never, afterMs, submitTimeout, monoNow
+
+func takeSock(s: var UdpSocket): UdpSocket {.nodestroy, inline.} =
+  ## Moves the socket out and leaves `s` in its `=wasMoved` state. Not
+  ## `move`: a socket has no `default` for `move` to reset `s` to.
+  result = s
+  `=wasMoved`(s)
 
 const
   MaxPtrLabels = 64
@@ -55,24 +65,24 @@ const
 # is big-endian; the helpers below read and write it as raw bytes so no
 # host-endianness switch exists to get wrong.
 
-proc uw16(a, b: char): uint16 {.inline.} =
+func uw16(a, b: char): uint16 {.inline.} =
   (uint16(ord(a)) shl 8) or uint16(ord(b))
 
-proc uw32(a, b, c, d: char): uint32 {.inline.} =
+func uw32(a, b, c, d: char): uint32 {.inline.} =
   (uint32(ord(a)) shl 24) or (uint32(ord(b)) shl 16) or
   (uint32(ord(c)) shl 8) or uint32(ord(d))
 
-proc put16(s: var seq[char]; v: uint16) =
+func put16(s: var seq[char]; v: uint16) =
   s.add char((v shr 8) and 0xFF)
   s.add char(v and 0xFF)
 
-proc put32(s: var seq[char]; v: uint32) =
+func put32(s: var seq[char]; v: uint32) =
   s.add char((v shr 24) and 0xFF)
   s.add char((v shr 16) and 0xFF)
   s.add char((v shr 8) and 0xFF)
   s.add char(v and 0xFF)
 
-proc canon(name: string): string =
+func canon(name: string): string =
   ## Lowercase and drop any trailing dots: the wire treats DNS names as
   ## case-insensitive and a root-relative spelling as equal to an absolute one,
   ## so the table and the queries must agree on one spelling.
@@ -104,7 +114,7 @@ type
     questions*: seq[Question]
     answers*: seq[Answer]
 
-proc encodeName(s: var seq[char]; name: string) =
+func encodeName(s: var seq[char]; name: string) =
   ## One dotted name as a run of length-prefixed labels, ending in a zero
   ## byte (the root). Queries never compress, so the encode side has nothing
   ## to index: each label carries its own length.
@@ -165,7 +175,7 @@ proc encodeMessage*(m: Message; s: var seq[char]) =
       s.put16 uint16(a.raw.len)
       for c in a.raw: s.add c
 
-proc decodeName(buf: openArray[char]; pos: var int; name: var string): bool =
+func decodeName(buf: openArray[char]; pos: var int; name: var string): bool =
   ## One (possibly compressed) name from `buf`, lowercased into `name`.
   ## `pos` ends past the name in the *original* position — two bytes for a
   ## pointer, the full run for a literal run — so the caller can continue past
@@ -181,7 +191,7 @@ proc decodeName(buf: openArray[char]; pos: var int; name: var string): bool =
       if not jumped: pos = p + 1
       return true
     if (l and 0xC0) == 0xC0:
-      if p + 1 >= buf.len: return false
+      if p >= buf.len - 1: return false
       let off = ((l and 0x3F) shl 8) or ord(buf[p + 1])
       if not jumped: pos = p + 2
       jumped = true
@@ -192,14 +202,14 @@ proc decodeName(buf: openArray[char]; pos: var int; name: var string): bool =
     elif (l and 0xC0) != 0:
       return false      # label type 10/01 does not exist
     else:
-      if l > 63 or p + l + 1 > buf.len: return false
+      if l > 63 or p + l > buf.len - 1: return false
       if name.len > 0: name.add '.'
       for i in 1 .. l:
         let c = buf[p + i]
         name.add(if c in {'A'..'Z'}: char(ord(c) + 32) else: c)
       p += l + 1
 
-proc decodeMessage*(buf: openArray[char]; m: var Message): bool =
+func decodeMessage*(buf: openArray[char]; m: var Message): bool =
   ## Parse `buf` into `m`, following compression in every name. `false` for
   ## anything a resolver cannot trust. The authority and additional sections
   ## are ignored.
@@ -213,7 +223,7 @@ proc decodeMessage*(buf: openArray[char]; m: var Message): bool =
   for i in 0 ..< qd:
     var q = Question(name: "")
     if not decodeName(buf, pos, q.name): return false
-    if pos + 4 > buf.len: return false
+    if pos > buf.len - 4: return false
     q.rtype = uw16(buf[pos], buf[pos + 1])
     q.rclass = uw16(buf[pos + 2], buf[pos + 3])
     pos += 4
@@ -222,7 +232,7 @@ proc decodeMessage*(buf: openArray[char]; m: var Message): bool =
   for i in 0 ..< an:
     var a = Answer(name: "")
     if not decodeName(buf, pos, a.name): return false
-    if pos + 10 > buf.len: return false
+    if pos > buf.len - 10: return false
     a.rtype = uw16(buf[pos], buf[pos + 1])
     discard uw16(buf[pos + 2], buf[pos + 3])   # class
     a.ttl = uw32(buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7])
@@ -251,7 +261,7 @@ proc decodeMessage*(buf: openArray[char]; m: var Message): bool =
   # Authority/additional are not parsed: nothing after the answers is read.
   result = true
 
-proc isDots4(s: string): bool =
+func isDots4(s: string): bool =
   ## True for a well-formed dotted quad of decimal octets — the one shape
   ## `/etc/hosts`, `/etc/resolv.conf` and this module's own answers may hold.
   if s.len == 0: return false
@@ -278,13 +288,21 @@ proc isDots4(s: string): bool =
 # ------------------------------------------------------------------ client ---
 
 type
-  Resolver* = object
+  PendingQuery = object
+    tx: Sender[Message]
+
+  Resolver* = ref object
     hosts: StringTableRef           ## canonical name -> dotted quad. Never `nil`:
                                     ## every constructor makes the table, so no
                                     ## reader has to prove it is there.
     servers*: seq[string]           ## nameserver addresses, dotted quads
+    sock: UdpSocket                 ## one socket shared by every query
+    sockOpen: bool
+    sockLock: Lock
+    pendingLock: Lock
+    pending: Table[uint16, PendingQuery]
 
-proc nextToken(s: string; i: var int): string =
+func nextToken(s: string; i: var int): string =
   ## The next whitespace-delimited run of `s`, and the index past it. A line
   ## parser's only tokenizer; `#` starts a comment and is the caller's call.
   result = ""
@@ -305,7 +323,7 @@ proc nextToken(s: string; i: var int): string =
 # to read.
 
 proc hostsFile(): string =
-  ## Where the machine keeps its static name table. The FORMAT is the same
+  ## Where the machine keeps its static name table. The format is the same
   ## everywhere — that is what the file is for — so only the path is split.
   when defined(windows):
     var root = getEnv("SystemRoot")
@@ -367,7 +385,7 @@ when defined(windows):
     ##
     ## Not a ring read and not `.passive`: this asks the local TCP/IP stack
     ## for its own settings, which is a memory lookup and not I/O. Only the
-    ## hosts FILE goes through the ring.
+    ## hosts file goes through the ring.
     r.servers = @[]
     var size = 0'u32
     if getNetworkParams(nil, addr size) != ErrorBufferOverflow: return
@@ -431,12 +449,92 @@ proc initResolver*(dl = never): Resolver {.passive, raises.} =
   ## used partially: a broken hosts file does not take the resolver down with
   ## it. The hosts file is read through the ring (`asyncio`), so construction
   ## is `{.passive.}` and bounded by `dl` like everything else here.
-  result = Resolver(hosts: newStringTable(modeCaseInsensitive), servers: @[])
+  result = Resolver(hosts: newStringTable(modeCaseInsensitive), servers: @[],
+                    sock: UdpSocket(deadline: never,
+                                    peer: PeerAddr(raw: Sockaddr_storage())),
+                    sockOpen: false,
+                    pending: initTable[uint16, PendingQuery]())
+  initLock(result.sockLock)
+  initLock(result.pendingLock)
   readHosts(result.hosts, dl)
   when defined(windows):
     readNameServers(result)
   else:
     readNameServers(result, dl)
+
+proc getTx(r: Resolver; id: uint16; tx: var Sender[Message]): bool =
+  ## The sender registered for `id`, if any. The table outlives a query: only
+  ## the query itself removes its entry, so a late reply still finds the waiter
+  ## it was meant for.
+  withLock(r.pendingLock):
+    result = r.pending.hasKey(id)
+    if result:
+      tx = r.pending.getOrDefault(id).tx
+
+const
+  IdCandidates = 16
+    ## Random ids a query draws before it takes `pendingLock`. One is almost
+    ## always free; the rest keep a busy table from forcing a CSPRNG call per
+    ## retry while the lock is held.
+
+proc claimId(r: Resolver; candidates: openArray[byte]; tx: Sender[Message];
+             id: var uint16): bool =
+  ## Registers `tx` under an id no query in flight holds, so a reply is
+  ## routed to exactly one waiter and no query's `del` removes another's
+  ## entry (#3131). The first free random candidate wins; only when every
+  ## candidate is taken does it probe linearly from the first one. `false`
+  ## when all 65536 ids are in flight.
+  result = false
+  withLock(r.pendingLock):
+    if r.pending.len < 65536:
+      var i = 0
+      while i + 1 < candidates.len and not result:
+        id = uint16(candidates[i]) shl 8 or uint16(candidates[i + 1])
+        result = not r.pending.hasKey(id)
+        i += 2
+      if not result:
+        id = uint16(candidates[0]) shl 8 or uint16(candidates[1])
+        while r.pending.hasKey(id):
+          id = id + 1'u16   # wraps: uint16 arithmetic is modular
+        result = true
+      r.pending[id] = PendingQuery(tx: tx)
+
+proc receiverLoop(r: Resolver) {.passive.} =
+  ## The long-lived half of a resolver: one socket, every waiter, routed by
+  ## the DNS id the query drew. A datagram nobody waits for is dropped, which
+  ## is what the old one-socket-per-query loop did with a mismatched id too.
+  var peer = PeerAddr(raw: Sockaddr_storage())
+  var buf = newSeq[char](512)
+  while true:
+    var n = 0
+    try:
+      n = recvFrom(r.sock, toMutOpenArray(buf, 0, buf.len - 1), peer, never)
+    except ErrorCode:
+      break
+    var m = Message(id: 0'u16, flags: 0'u16)
+    if not decodeMessage(toOpenArray(buf, 0, n - 1), m):
+      continue
+    var tx = Sender[Message]()
+    if getTx(r, m.id, tx):
+      try:
+        discard tx.send(m)
+      except ErrorCode:
+        discard                  # the waiter is gone; drop the datagram
+
+proc recvBounded(rx: Receiver[Message]; dest: var Message;
+                 dl: Deadline): bool {.passive, raises.} =
+  ## `channels.recv` parks without a deadline. Poll the query's one-record ring
+  ## on the ring's own timer instead: a DNS answer is one round trip, and the
+  ## one-millisecond tick is the same shape of wait `awaitFlagPassive` uses.
+  ## `false` when `dl` passed with nothing in the inbox.
+  result = false
+  while true:
+    if rx.tryRecv(dest): return true
+    if dl != never and dl <= monoNow(): return false
+    var res = 0
+    let c = delay()
+    discard submitTimeout(earlier(afterMs(1), dl), c, addr res)
+    suspend()
 
 proc query*(r: var Resolver; host: string; serverIdx: int; port: uint16;
             dl: Deadline): Message {.passive, raises.} =
@@ -444,28 +542,77 @@ proc query*(r: var Resolver; host: string; serverIdx: int; port: uint16;
   ## bounded by `dl`. `resolve` speaks port 53; the port parameter exists so a
   ## caller can aim a question at an in-process server on an ephemeral port.
   ## Parsed but uninterpreted — the caller applies `resolve`'s rules.
-  ## Raises `TimeoutError` when `dl` arrives first, `ValueError` if the reply
-  ## is not a response to this question, `NameNotFound` for NXDOMAIN.
+  ## Raises `TimeoutError` when `dl` arrives before a reply to this question,
+  ## `NameNotFound` for NXDOMAIN, `IOError` when no random id can be drawn,
+  ## `BusyError` when all 65536 ids are held by queries still in flight.
+  ##
+  ## The id is drawn from the OS CSPRNG, and a reply counts only if it echoes
+  ## the id *and* the question: with a clock-derived id and nothing else
+  ## checked, an off-path attacker can guess well enough to have a forged
+  ## answer accepted. A datagram that fails either check is dropped and the
+  ## wait for the real one goes on, so a forgery cannot even make the query
+  ## fail early.
+  ##
+  ## The socket is the resolver's, opened on the first query and shared by
+  ## every query that follows; a background task reads it and routes each
+  ## reply to the waiter that drew its id. Two queries in flight never share
+  ## an id: a drawn id that is taken is replaced by a free one.
+  var ids = default(array[2 * IdCandidates, byte])
+  if not urandom(ids): raise IOError
+  let question = Question(name: canon(host), rtype: RTypeA, rclass: 1'u16)
   var wire: seq[char] = @[]
-  var q = Message(id: uint16(int64(monoNow()) and 0xFFFF),
-                  flags: 0x0100'u16)   # RD
-  q.questions.add Question(name: canon(host), rtype: RTypeA, rclass: 1'u16)
+  var q = Message(id: 0'u16, flags: 0x0100'u16)   # RD
+  q.questions.add question
+  # `openUdp` suspends on ring ops, so it must not run under `sockLock`: a
+  # second task on another worker would block that worker's thread on the
+  # mutex while the holder is parked, and the pool can run out of threads to
+  # resume it (#2868). Open outside the lock, publish under it; a task that
+  # loses the race closes its socket again. Only the winner starts the
+  # receiver, so the resolver still ends up with exactly one socket.
+  var needOpen = false
+  withLock(r.sockLock):
+    needOpen = not r.sockOpen
+  if needOpen:
+    var s = openUdp(0, never)
+    var won = false
+    withLock(r.sockLock):
+      if not r.sockOpen:
+        r.sock = takeSock(s)
+        r.sockOpen = true
+        won = true
+    if won:
+      submit(delay(receiverLoop(r)))
+    else:
+      close(s)
+  let (rx, tx) = channel[Message](1)
+  if not claimId(r, ids, tx, q.id): raise BusyError
   encodeMessage(q, wire)
-  var sock = openUdp(0, dl)
-  var d = budget(sock, dl)
-  udpConnect(sock, r.servers[serverIdx], port, d)
-  sendDatagram(sock, wire, d)
-  var respBuf = newSeq[char](512)
-  let n = recvDatagram(sock, toOpenArray(respBuf, 0, respBuf.len - 1), d)
+  try:
+    sendTo(r.sock, wire, r.servers[serverIdx], port, dl)
+  except ErrorCode:
+    withLock(r.pendingLock):
+      r.pending.del(q.id)
+    raise
   var m = Message(id: 0'u16, flags: 0'u16)
-  if not decodeMessage(toOpenArray(respBuf, 0, n - 1), m):
-    raise ValueError
-  if m.id != q.id or (m.flags and 0x8000'u16) == 0:
-    raise ValueError
-  let rcode = m.flags and 0x000F'u16
-  if rcode != 0:
-    raise NameNotFound          # NXDOMAIN and every other refusal
-  result = m
+  try:
+    while true:
+      var reply = Message(id: 0'u16, flags: 0'u16)
+      if not recvBounded(rx, reply, dl):
+        raise TimeoutError      # the budget ran out
+      m = reply
+      if m.id == q.id and (m.flags and 0x8000'u16) != 0 and
+          m.questions.len == 1 and
+          m.questions[0].rtype == question.rtype and
+          m.questions[0].rclass == question.rclass and
+          canon(m.questions[0].name) == question.name:
+        break
+    let rcode = m.flags and 0x000F'u16
+    if rcode != 0:
+      raise NameNotFound        # NXDOMAIN and every other refusal
+    result = m
+  finally:
+    withLock(r.pendingLock):
+      r.pending.del(q.id)
 
 proc resolveOne(r: var Resolver; hostIn: string; serverIdx: int;
                 dl: Deadline): string {.passive, raises.} =
@@ -489,7 +636,7 @@ proc resolveOne(r: var Resolver; hostIn: string; serverIdx: int;
       return a.ip4
   raise NameNotFound
 
-proc isLocalhost(host: string): bool =
+func isLocalhost(host: string): bool =
   ## `localhost` and anything under it, the names RFC 6761 reserves: they
   ## resolve to loopback and are never put on the wire. A rule and not a table
   ## entry because it has to hold on a machine whose hosts file does not say
@@ -533,12 +680,16 @@ proc resolve*(r: var Resolver; hostIn: string; dl = never): string {.passive, ra
 # A lazily-initialised, process-wide `Resolver` so a caller that does not need
 # a custom one can write `resolve("hostname")` and get an answer without
 # wiring one up.  The first call reads `/etc/hosts` and `/etc/resolv.conf`
-# under a lock; subsequent calls skip the lock entirely (double-checked
+# and publishes the result under a lock; subsequent calls skip the lock entirely (double-checked
 # locking with `atomicLoad`/`atomicStore` on the flag).
 
 var
   gDefaultResolver = Resolver(hosts: newStringTable(modeCaseInsensitive),
-                              servers: @[])
+                              servers: @[],
+                              sock: UdpSocket(deadline: never,
+                                              peer: PeerAddr(raw: Sockaddr_storage())),
+                              sockOpen: false,
+                              pending: initTable[uint16, PendingQuery]())
     ## An empty resolver until the first `defaultResolver` replaces it: the
     ## table is not-nil, so the global is born with one rather than with a
     ## hole every reader would have to prove away.
@@ -546,23 +697,28 @@ var
   gDefaultResolverInited: int     ## 0 = not yet, 1 = ready
 
 initLock(gDefaultResolverLock)
+initLock(gDefaultResolver.sockLock)
+initLock(gDefaultResolver.pendingLock)
 
 proc defaultResolver(dl: Deadline): Resolver {.passive, raises.} =
-  ## The process-wide resolver, initialised on first use under a lock (the
-  ## double-check keeps the lock off the common path). Returns a snapshot
+  ## The process-wide resolver, initialised on first use and published under
+  ## a lock (the double-check keeps the lock off the common path). Returns a snapshot
   ## copy — a ref and a seq head — so the caller neither borrows the global
   ## nor holds the lock for the lookup that follows. `dl` bounds the initial
   ## `/etc/hosts`/`/etc/resolv.conf` read, which goes through the ring like
   ## the rest of this module.
   if atomicLoad(gDefaultResolverInited, moAcquire) == 0:
-    acquire(gDefaultResolverLock)
-    try:
+    # Build outside the lock: `initResolver` suspends on ring reads, and a
+    # worker blocked on an OS mutex whose holder is parked can starve the pool
+    # of the thread that would resume it (#2868). Concurrent first callers may
+    # each read the configuration; the first to publish wins and the others
+    # drop their copy, which has opened no socket yet.
+    var fresh = initResolver(dl)
+    withLock(gDefaultResolverLock):
       if atomicLoad(gDefaultResolverInited, moAcquire) == 0:
         {.cast(assumeSync).}: # written under `gDefaultResolverLock`
-          gDefaultResolver = initResolver(dl)
+          gDefaultResolver = ensureMove(fresh)
         atomicStore(gDefaultResolverInited, 1, moRelease)
-    finally:
-      release(gDefaultResolverLock)
   {.cast(assumeSync).}: # published by the release-store above, never written again
     result = gDefaultResolver
 
@@ -624,12 +780,6 @@ type
 
   DnsServer* = object
     sock: UdpSocket
-
-proc `=dup`*(s: DnsServer): DnsServer =
-  ## Move, not copy, like the socket it wraps: `newDnsServer` returns through
-  ## the ring's continuation ABI, which hands the value to `result` via this
-  ## hook rather than `=copy` (still an error).
-  result = DnsServer(sock: s.sock)   # `UdpSocket`'s `=dup` is the move
 
 proc newDnsServer*(port: uint16; deadline = never): DnsServer {.passive, raises.} =
   ## A bound, unconnected UDP socket able to answer questions. `port` of 0

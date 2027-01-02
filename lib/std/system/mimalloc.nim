@@ -1,4 +1,4 @@
-# NOTE: valgrind tracking (`-DMI_TRACK_VALGRIND=1`) is deliberately NOT baked in
+# Note: valgrind tracking (`-DMI_TRACK_VALGRIND=1`) is deliberately not baked in
 # here. It would force `static.c` to `#include <valgrind/valgrind.h>`, making the
 # valgrind dev headers a hard build dependency for *every* nimony program on Linux
 # (reported as "nimony does not build without valgrind installed"). The test/boot
@@ -6,7 +6,9 @@
 # via `--passC` (see hastur's `testFile`, `prebuildSharedObjects`, and
 # `boot --valgrind`); that flag flows into the same `cc` command that compiles
 # `static.c`, so tracking is preserved exactly where it's wanted.
-{.compile("${path}/../../../vendor/mimalloc/src/static.c", "-DMI_STATS=1 -I${path}/../../../vendor/mimalloc/include").}
+# `-DMI_BUILD_RELEASE`: without it mimalloc is a debug build (`MI_DEBUG=2`) with
+# internal assertions and messages on stderr; `--passC:-DMI_DEBUG=2` opts back in.
+{.compile("${path}/../../../vendor/mimalloc/src/static.c", "-DMI_STAT=1 -DMI_BUILD_RELEASE -I${path}/../../../vendor/mimalloc/include").}
 when defined(arm):
   {.passL:"-latomic".}
 
@@ -82,6 +84,20 @@ proc getTotalMem*(): int =
   ## Returns the number of bytes that are owned by the process.
   let st = readStats()
   result = int st.committed.current
+
+proc mi_collect(force: bool) {.importc: "mi_collect", cdecl.}
+
+proc releaseFreePages*(): int =
+  ## The native allocator's call, for code that runs on either heap: here a
+  ## forced `mi_collect` of the calling thread's heap, which purges its free
+  ## pages on mimalloc's own schedule. Answers 0, since mimalloc does not
+  ## report what it purged.
+  mi_collect(true)
+  result = 0
+
+proc releasedMem*(): int =
+  ## The native allocator's count; mimalloc does not report what it purged.
+  result = 0
 
 proc getFreeMem*(): int =
   ## Returns the number of bytes that are owned by the process, but do not hold any meaningful data.

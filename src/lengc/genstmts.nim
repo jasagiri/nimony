@@ -12,7 +12,8 @@
 proc genEmitStmt(c: var GeneratedCode; n: var Cursor) =
   n.loopInto:
     if n.kind == StrLit:
-      c.add c.m.pool.strings[n.litId]
+      let code = c.m.pool.strings[n.litId]
+      c.add code
       inc n
     else:
       genx c, n
@@ -98,6 +99,21 @@ proc genIte(c: var GeneratedCode; n: var Cursor) =
         c.add Colon
         c.add Semicolon
       skip n      # else-part is always ignored
+    elif isPlatformTest(n):
+      # `(ite (defined "linux" "bsd") T E)`: only the arm the platform facts
+      # pick is generated. The other may name what does not exist here.
+      let holds = platformTestHolds(n, c.m.facts)
+      skip n
+      if holds:
+        c.add CurlyLe
+        c.genStmt n
+        c.add CurlyRi
+      else:
+        skip n
+        if n.kind != DotToken:
+          c.add CurlyLe
+          c.genStmt n
+          c.add CurlyRi
     else:
       c.add IfKeyword
       c.add Space
@@ -118,7 +134,8 @@ proc genIte(c: var GeneratedCode; n: var Cursor) =
   c.add Semicolon
 
 proc genLoop(c: var GeneratedCode; n: var Cursor) =
-  ## `(loop body)`: infinite, left only by a `break`/`jmp` inside the body.
+  ## `(loop (stmts … (continue .X)))`: left by a `jmp` past it, or by the
+  ## trailing `(continue X)` when `X` is false (see `ContinueS` in `genStmt`).
   let oldInToplevel = c.inToplevel
   c.inToplevel = false
   n.into:
@@ -415,7 +432,6 @@ proc genKeepOverflow(c: var GeneratedCode; n: var Cursor) =
     let op = n.exprKind
     var gcc = ""
     var prefix = "__builtin_"
-    var checkable = true
     case op
     of AddC:
       gcc.add "add"
@@ -430,69 +446,55 @@ proc genKeepOverflow(c: var GeneratedCode; n: var Cursor) =
       gcc.add "mod_"
       prefix = "_Qlengc_"
     else:
-      # The operation is gone: an optimizer rewrite replaced it with something
-      # that cannot overflow. `(mul T x 1)` and `(add T x 0)` collapse to `x`,
-      # `(mul T x 0)` and `(sub T x x)` to `0`, and constant folding turns
-      # literal operands into a literal. Every rewrite that can leave a
-      # non-arithmetic node here yields a value that provably cannot overflow,
-      # so there is no check to emit: store the value and leave the flag as it
-      # was. Erroring out instead made `newSeq[T](1)` fail to compile at
-      # `-d:release`, where `(mul T 1 (sizeof T))` folds to `(sizeof T)`.
-      checkable = false
-    if not checkable:
-      var value = n
-      skip n            # the value
-      genLvalue c, n    # the destination
-      c.add AsgnOpr
-      genx c, value
-      c.add Semicolon
-    else:
-      var isLongLong = false
-      n.into:  # (add | sub | mul | … <type> lhs rhs)
-        if n.typeKind == IT:
-          gcc = prefix & "s" & gcc
-        elif n.typeKind == UT:
-          gcc = prefix & "u" & gcc
+      # The operation sets the flag, so no pass may replace it by its value.
+      error c.m, "BUG: `keepovf` without an arithmetic operation: ", n
+    var isLongLong = false
+    let opName = gcc
+    n.into:  # (add | sub | mul | … <type> lhs rhs)
+      if n.typeKind == IT:
+        gcc = prefix & "s" & gcc
+      elif n.typeKind == UT:
+        gcc = prefix & "u" & gcc
+      else:
+        error c.m, "expected integer type but got: ", n
+      n.into:  # (i bits) | (u bits)
+        if n.kind == IntLit:
+          let bits = intVal(n)
+          if prefix == "__builtin_":
+            # The type-generic builtin stores through a pointer to the
+            # destination's own type and reports an overflow of that type.
+            # The width-specific ones take `int*`/`long*`/`long long*`, and
+            # which of those `NI32`/`NI64` is depends on the C library
+            # (`int32_t` is `long` on newlib, `int64_t` is `long` on LP64).
+            gcc = prefix & opName
+          elif bits == 64 or (bits == -1 and c.bits == 64):
+            gcc.add "ll"
+            isLongLong = true
+          inc n
         else:
-          error c.m, "expected integer type but got: ", n
-        n.into:  # (i bits) | (u bits)
-          if n.kind == IntLit:
-            let bits = intVal(n)
-            if bits == 64 or (bits == -1 and c.bits == 64):
-              gcc.add "ll"
-              isLongLong = true
-            inc n
-          else:
-            error c.m, "expected integer literal but got: ", n
-          while n.hasMore: skip n
-        c.currentProc.needsOverflowFlag = true
-        c.add IfKeyword
-        c.add ParLe
-        gcc.add "_overflow"
-        c.add gcc
-        c.add ParLe
-        genx c, n
-        c.add Comma
-        genx c, n
+          error c.m, "expected integer literal but got: ", n
         while n.hasMore: skip n
-      c.add Comma
-      if isLongLong:
-        c.add "(long long int*)"
-        c.add ParLe
-      c.add Amp
-      genLvalue c, n
-      if isLongLong:
-        c.add ParRi
-      c.add ParRi
-      c.add ParRi # end of condition
-      c.add CurlyLe
+      c.currentProc.needsOverflowFlag = true
+      # Not sticky: the flag is this operation's verdict alone.
       c.add OvfToken
       c.add AsgnOpr
-      c.add OvfToken
-      c.add " || "
-      c.add "NIM_TRUE"
-      c.add Semicolon
-      c.add CurlyRi
+      gcc.add "_overflow"
+      c.add gcc
+      c.add ParLe
+      genx c, n
+      c.add Comma
+      genx c, n
+      while n.hasMore: skip n
+    c.add Comma
+    if isLongLong:
+      c.add "(long long int*)"
+      c.add ParLe
+    c.add Amp
+    genLvalue c, n
+    if isLongLong:
+      c.add ParRi
+    c.add ParRi
+    c.add Semicolon
     while n.hasMore: skip n
 
 proc genStmt(c: var GeneratedCode; n: var Cursor) =
@@ -539,9 +541,25 @@ proc genStmt(c: var GeneratedCode; n: var Cursor) =
       c.add Semicolon
       while n.hasMore: skip n
   of IfS: genIf c, n
-  of IteS, ItecS: genIte c, n
+  of IteS: genIte c, n
   of WhileS: genWhile c, n
   of LoopS: genLoop c, n
+  of ContinueS:
+    # The loop's trailing back-edge (`genLoop` emits `while (NIM_TRUE)`):
+    # `(continue .)` is the fall-through, `(continue X)` leaves unless `X`.
+    n.into:
+      if n.kind == DotToken:
+        inc n
+      else:
+        c.add IfKeyword
+        c.add ParLe
+        c.add "!"
+        c.genCond n
+        c.add ParRi
+        c.add Space
+        c.add BreakKeyword
+        c.add Semicolon
+      while n.hasMore: skip n
   of BreakS:
     n.into:
       c.add BreakKeyword

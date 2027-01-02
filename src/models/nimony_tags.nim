@@ -27,8 +27,8 @@ type
     SizeofX = (ord(SizeofTagId), "sizeof")  ## `sizeof` operation
     AlignofX = (ord(AlignofTagId), "alignof")  ## `alignof` operation
     OffsetofX = (ord(OffsetofTagId), "offsetof")  ## `offsetof` operation
-    OconstrX = (ord(OconstrTagId), "oconstr")  ## object constructor. **Total**: it names every field of `T` — inherited ones included, in any order — so a consumer may store exactly the fields listed and zero nothing, which is what the native back end does. Sem fills in whatever the source omitted (`buildDefaultObjConstr`); a hexer pass that synthesizes a constructor for a type it invented owes the same and gets its defaults from `hexer/defaultvalues`. A `(union)` type is the exception: its members share storage, so only the active one is named
-    AconstrX = (ord(AconstrTagId), "aconstr")  ## array constructor
+    OconstrX = (ord(OconstrTagId), "oconstr")  ## object constructor. **Total**: it names every field of `T` — inherited ones included, in any order — so a consumer may store exactly the fields listed and zero nothing, which is what the native back end does. Sem fills in whatever the source omitted (`buildDefaultObjConstr`), and a constructor whose case selector is only known at run time, so it can name no branch, becomes a call of a hidden init proc (`objinit.0.I<key>`, folded across modules like a generic instance) whose arms are total constructors; a hexer pass that synthesizes a constructor for a type it invented owes the same and gets its defaults from `hexer/defaultvalues`. A `(union)` type is the exception: its members share storage, so only the active one is named
+    AconstrX = (ord(AconstrTagId), "aconstr")  ## array constructor. With no `X` it is the all-zero array of type `T`, whatever its length: desugar emits it for a zero `default(array)` (nimony#2846) so a huge array stays one node, and a back end fills `sizeof(T)` zero bytes in place
     BracketX = (ord(BracketTagId), "bracket")  ## untyped array constructor
     CurlyX = (ord(CurlyTagId), "curly")  ## untyped set constructor
     CurlyatX = (ord(CurlyatTagId), "curlyat")  ## curly expression `a{i}`
@@ -37,8 +37,8 @@ type
     AddX = (ord(AddTagId), "add")
     SubX = (ord(SubTagId), "sub")
     MulX = (ord(MulTagId), "mul")
-    DivX = (ord(DivTagId), "div")
-    ModX = (ord(ModTagId), "mod")
+    DivX = (ord(DivTagId), "div")  ## a trailing `.` says the divisor is proven non-zero, so no division-by-zero check is owed. The contract prover writes it into the published (post-sem) module, so every reader of a published body sees it (`expreval`, `renderer`, the hexer passes up to `desugar`, which drops it); no Leng tree carries it
+    ModX = (ord(ModTagId), "mod")  ## like `div`
     ShrX = (ord(ShrTagId), "shr")
     ShlX = (ord(ShlTagId), "shl")
     BitandX = (ord(BitandTagId), "bitand")
@@ -77,7 +77,7 @@ type
     HcallX = (ord(HcallTagId), "hcall")  ## hidden converter call
     CompilesX = (ord(CompilesTagId), "compiles")
     DeclaredX = (ord(DeclaredTagId), "declared")
-    DefinedX = (ord(DefinedTagId), "defined")
+    DefinedX = (ord(DefinedTagId), "defined")  ## `defined(x)`; in Leng (and in Nimony under `.feature: "totalWhens"`) `(defined "linux" "bsd")`: true if one of the string literals is a platform fact (`--os`, `--cpu`, `--plat`). The code generator collapses an `ite` over it to the taken arm
     AstToStrX = (ord(AstToStrTagId), "astToStr")  ## converts AST to string
     BindSymX = (ord(BindSymTagId), "bindSym")  ## hygienic symbol reference inside a macro body: at sem time, resolves the string-literal argument in the macro's *definition* scope and replaces the call with a `(call newSymNode "<full-sym-name>")` so the plugin emits a NIF Symbol token that bypasses call-site lookup
     BindSymNameX = (ord(BindSymNameTagId), "bindSymName")  ## plugin-side cousin of `bindSym`: at sem time, resolves the string-literal argument in the surrounding module's *definition* scope and replaces the call with a `StringLit` carrying the fully-qualified symbol name. Plugin authors feed the resulting string to `addSymUse(builder, name)` so the emitted NIF contains a resolved `Symbol` token.
@@ -89,7 +89,7 @@ type
     UnpackX = (ord(UnpackTagId), "unpack")  ## magic varargs expansion — see *Tuple Unpacking* section below
     FieldsX = (ord(FieldsTagId), "fields")  ## fields iterator
     FieldpairsX = (ord(FieldpairsTagId), "fieldpairs")  ## fieldPairs iterator
-    EnumtostrX = (ord(EnumtostrTagId), "enumtostr")
+    EnumtostrX = (ord(EnumtostrTagId), "enumtostr")  ## `$` of an enum value `X`. Sem keeps it, `expreval` folds it, and hexer's `desugar` turns it into a call of the enum type's `$`, which it generates under the instantiation name `` `dollar.0.I<key>.<module> `` so DCE keeps one copy program-wide
     IsmainmoduleX = (ord(IsmainmoduleTagId), "ismainmodule")
     InstantiationinfoX = (ord(InstantiationinfoTagId), "instantiationinfo")  ## the call site as a `(filename, line, column)` tuple; inside a template body, the site of the template call
     DefaultobjX = (ord(DefaultobjTagId), "defaultobj")
@@ -111,6 +111,8 @@ type
     LtsetX = (ord(LtsetTagId), "ltset")
     InsetX = (ord(InsetTagId), "inset")
     CardX = (ord(CardTagId), "card")
+    SuccX = (ord(SuccTagId), "succ")  ## successor of an ordinal of type `T`, the optional step defaults to 1; for a `range` `T` the result owes `T`'s range. Lowered to `add` by the hexer
+    PredX = (ord(PredTagId), "pred")  ## predecessor; like `succ`
     EmoveX = (ord(EmoveTagId), "emove")
     DestroyX = (ord(DestroyTagId), "destroy")
     DupX = (ord(DupTagId), "dup")
@@ -126,9 +128,10 @@ type
     ToClosureX = (ord(ToClosureTagId), "toClosure")  ## converts non closure proc to closure proc
     PluginCallX = (ord(PluginCallTagId), "pluginCall")  ## the parked form of a **deferred plugin call**: a `.plugin` template invocation that answered `(deferexpansion)` because its arguments still mention type variables. `Y` is the template symbol, the rest are its sem-checked arguments. Having its own tag is what keeps it apart from the three other meanings of `(at …)` — subscript, explicit generic instantiation, generic type invocation — none of which a pass has to probe for any more. Whether it stands for a TYPE or a VALUE is deliberately NOT in the node: the template's declared return type says, `typedesc` meaning a type and anything else (`untyped` included) meaning a value
     CanFormCyclesX = (ord(CanFormCyclesTagId), "canFormCycles")  ## `canFormCycles(T)`: does the cycle collector trace through a value of type `T` (it owns a ref that can be part of a cycle)? Folded to `(true)`/`(false)` by `derefs`, with the lifter's own `needsTrace`; always false unless the runtime says `{.enableTrace.}`. Containers that own their buffer through a raw pointer use it to fence structural changes against a concurrent collector (`seq`, `--mm:yrc`)
+    SupportsCopyMemX = (ord(SupportsCopyMemTagId), "supportsCopyMem")  ## `supportsCopyMem(T)`: can a value of type `T` be moved and copied as its bytes, i.e. has it no hooks at all (no `=destroy`, `=dup`, `=copy`, nothing owned through a `ref`, `string`, `seq` or closure)? Raw pointers do not count. Folded to `(true)`/`(false)` by `derefs`, with the lifter's own `isTrivial`. `std/channels` uses it to keep values that own heap memory off a `Writer` that may leave the process
 
-proc rawTagIsNimonyExpr*(raw: TagEnum): bool {.inline.} =
-  raw in {ErrTagId, SufTagId, AtTagId, DerefTagId, DotTagId, PatTagId, ParTagId, AddrTagId, NilTagId, InfTagId, NeginfTagId, NanTagId, FalseTagId, TrueTagId, AndTagId, OrTagId, XorTagId, NotTagId, NegTagId, SizeofTagId, AlignofTagId, OffsetofTagId, OconstrTagId, AconstrTagId, BracketTagId, CurlyTagId, CurlyatTagId, KvTagId, OvfTagId, AddTagId, SubTagId, MulTagId, DivTagId, ModTagId, ShrTagId, ShlTagId, BitandTagId, BitorTagId, BitxorTagId, BitnotTagId, EqTagId, NeqTagId, LeTagId, LtTagId, CastTagId, ConvTagId, CallTagId, CmdTagId, CchoiceTagId, OchoiceTagId, PragmaxTagId, StaticTagId, QuotedTagId, HderefTagId, DdotTagId, HaddrTagId, NewrefTagId, NewobjTagId, TupTagId, TupconstrTagId, SetconstrTagId, TabconstrTagId, AshrTagId, BaseobjTagId, HconvTagId, DconvTagId, CallstrlitTagId, InfixTagId, PrefixTagId, HcallTagId, CompilesTagId, DeclaredTagId, DefinedTagId, AstToStrTagId, BindSymTagId, BindSymNameTagId, InstanceofTagId, ProccallTagId, HighTagId, LowTagId, TypeofTagId, UnpackTagId, FieldsTagId, FieldpairsTagId, EnumtostrTagId, IsmainmoduleTagId, InstantiationinfoTagId, DefaultobjTagId, DefaulttupTagId, DefaultdistinctTagId, DelayTagId, Delay0TagId, SuspendTagId, ExprTagId, DoTagId, ArratTagId, TupatTagId, PlussetTagId, MinussetTagId, MulsetTagId, XorsetTagId, EqsetTagId, LesetTagId, LtsetTagId, InsetTagId, CardTagId, EmoveTagId, DestroyTagId, DupTagId, CopyTagId, WasmovedTagId, SinkhTagId, TraceTagId, InternalTypeNameTagId, InternalFieldPairsTagId, FailedTagId, IsTagId, EnvpTagId, ToClosureTagId, PluginCallTagId, CanFormCyclesTagId}
+func rawTagIsNimonyExpr*(raw: TagEnum): bool {.inline.} =
+  raw in {ErrTagId, SufTagId, AtTagId, DerefTagId, DotTagId, PatTagId, ParTagId, AddrTagId, NilTagId, InfTagId, NeginfTagId, NanTagId, FalseTagId, TrueTagId, AndTagId, OrTagId, XorTagId, NotTagId, NegTagId, SizeofTagId, AlignofTagId, OffsetofTagId, OconstrTagId, AconstrTagId, BracketTagId, CurlyTagId, CurlyatTagId, KvTagId, OvfTagId, AddTagId, SubTagId, MulTagId, DivTagId, ModTagId, ShrTagId, ShlTagId, BitandTagId, BitorTagId, BitxorTagId, BitnotTagId, EqTagId, NeqTagId, LeTagId, LtTagId, CastTagId, ConvTagId, CallTagId, CmdTagId, CchoiceTagId, OchoiceTagId, PragmaxTagId, StaticTagId, QuotedTagId, HderefTagId, DdotTagId, HaddrTagId, NewrefTagId, NewobjTagId, TupTagId, TupconstrTagId, SetconstrTagId, TabconstrTagId, AshrTagId, BaseobjTagId, HconvTagId, DconvTagId, CallstrlitTagId, InfixTagId, PrefixTagId, HcallTagId, CompilesTagId, DeclaredTagId, DefinedTagId, AstToStrTagId, BindSymTagId, BindSymNameTagId, InstanceofTagId, ProccallTagId, HighTagId, LowTagId, TypeofTagId, UnpackTagId, FieldsTagId, FieldpairsTagId, EnumtostrTagId, IsmainmoduleTagId, InstantiationinfoTagId, DefaultobjTagId, DefaulttupTagId, DefaultdistinctTagId, DelayTagId, Delay0TagId, SuspendTagId, ExprTagId, DoTagId, ArratTagId, TupatTagId, PlussetTagId, MinussetTagId, MulsetTagId, XorsetTagId, EqsetTagId, LesetTagId, LtsetTagId, InsetTagId, CardTagId, SuccTagId, PredTagId, EmoveTagId, DestroyTagId, DupTagId, CopyTagId, WasmovedTagId, SinkhTagId, TraceTagId, InternalTypeNameTagId, InternalFieldPairsTagId, FailedTagId, IsTagId, EnvpTagId, ToClosureTagId, PluginCallTagId, CanFormCyclesTagId, SupportsCopyMemTagId}
 
 type
   NimonyStmt* = enum
@@ -160,12 +163,12 @@ type
     IfS = (ord(IfTagId), "if")  ## if statement header
     WhenS = (ord(WhenTagId), "when")  ## when statement header
     BreakS = (ord(BreakTagId), "break")  ## `break` statement
-    ContinueS = (ord(ContinueTagId), "continue")  ## `continue` statement
+    ContinueS = (ord(ContinueTagId), "continue")  ## `continue` statement. In Leng and the multi-join IR it is a `(loop)` body's last statement, its sole back-edge: `(continue .)` always repeats, `(continue X)` repeats while `X` holds and otherwise leaves the loop. `X` has no effect: no call, no write, no flag read (`ovf`); a load is fine
     ForS = (ord(ForTagId), "for")  ## for statement
     WhileS = (ord(WhileTagId), "while")  ## `while` statement
-    CoroforS = (ord(CoroforTagId), "corofor")  ## closure-iterator for loop, lowered shape used between iterinliner and cps; first child is the iterator call, second child is a `(stmts ...)` whose first inner statement is a `(var :forLoopVar T .)` declaration that receives each yielded value
+    CoroforS = (ord(CoroforTagId), "corofor")  ## `for` loop over a `.closure` or `.passive` iterator, from iterinliner to lambdalifting; first child is the iterator call, whose last argument is the address of the loop variable, second child is the loop body. Lambdalifting lays the loop out and leaves `(corofor X Y)` for cps where it starts a `.passive` iterator: `Y` is the pointer to the loop's `system.Join`
     CaseS = (ord(CaseTagId), "case")  ## `case` statement
-    LabS = (ord(LabTagId), "lab")  ## label, target of a `jmp` instruction. Also a **Nimony** statement: `xelim` lowers short-circuit `and`/`or` chains to the flat `(if c (jmp L))` / `(lab L)` form (the two-target condition compiler, see `doc/final_ir.md`), which needs a merge label that is not an enclosing region's end — something `(block)`/`(break)` cannot express without one wrapper per merge
+    LabS = (ord(LabTagId), "lab")  ## label, target of a `jmp` instruction. Also a **Nimony** statement: `xelim` lowers short-circuit `and`/`or` chains to the flat `(if c (jmp L))` / `(lab L)` form (the two-target condition compiler, see `doc/internals/multi_join_ir.md`), which needs a merge label that is not an enclosing region's end — something `(block)`/`(break)` cannot express without one wrapper per merge
     JmpS = (ord(JmpTagId), "jmp")  ## jump/goto instruction. In Nimony IR it is **forward-only and scoped**: it may leave enclosing constructs but never enter one, and it never crosses a scope that owns destructible locals
     RetS = (ord(RetTagId), "ret")  ## `return` instruction
     YldS = (ord(YldTagId), "yld")  ## yield statement
@@ -174,6 +177,8 @@ type
     PragmaxS = (ord(PragmaxTagId), "pragmax")  ## pragma expressions
     InclS = (ord(InclTagId), "incl")  ## `incl` set operation; first child is the set's element type
     ExclS = (ord(ExclTagId), "excl")  ## `excl` set operation; first child is the set's element type
+    IncS = (ord(IncTagId), "inc")  ## `inc` of an ordinal location; `T` is the location's type, the optional step defaults to 1. A `range` location owes its range, like `x = succ(x, y)`. Lowered to `asgn`/`add` by the hexer
+    DecS = (ord(DecTagId), "dec")  ## `dec` of an ordinal location; like `inc`
     IncludeS = (ord(IncludeTagId), "include")  ## `include` statement
     ImportS = (ord(ImportTagId), "import")  ## `import` statement
     ImportasS = (ord(ImportasTagId), "importas")  ## `import as` statement
@@ -188,6 +193,7 @@ type
     UnpackdeclS = (ord(UnpackdeclTagId), "unpackdecl")  ## unpack var/let/const declaration
     AssumeS = (ord(AssumeTagId), "assume")  ## `assume` pragma/annotation
     AssertS = (ord(AssertTagId), "assert")  ## `assert` pragma/annotation
+    InvariantS = (ord(InvariantTagId), "invariant")  ## `invariant` pragma: a loop invariant, the first statement of a loop body
     CallstrlitS = (ord(CallstrlitTagId), "callstrlit")
     InfixS = (ord(InfixTagId), "infix")  ## infix call form kept verbatim inside unsem'd bodies: operator followed by two or more operands (extra args come from default parameters, e.g. `s $ 80` → `` `$`(s, 80, defaultReplacement) ``)
     PrefixS = (ord(PrefixTagId), "prefix")  ## prefix call form kept verbatim inside unsem'd bodies: operator followed by single operand
@@ -200,8 +206,8 @@ type
     DeferS = (ord(DeferTagId), "defer")  ## `defer` statement
     AlwaysS = (ord(AlwaysTagId), "always")  ## the statements of one replicated `finally` section: the eraiser emits one `(always …)` per way out of a `try`, so each copy stays recognizable as "runs on every path" after the `try` itself is gone. Like `stmts`, it opens no scope. Currently pure meta information: `lengcgen` emits its statements unwrapped, so `lengc`/`arkham` never see it. It is meant for checking that every path destroys a value and, later, for precise stack unwinding that runs custom logic
 
-proc rawTagIsNimonyStmt*(raw: TagEnum): bool {.inline.} =
-  raw in {CallTagId, CmdTagId, GvarTagId, TvarTagId, VarTagId, ConstTagId, ResultTagId, GletTagId, TletTagId, LetTagId, CursorTagId, PatternvarTagId, ProcTagId, FuncTagId, IteratorTagId, ConverterTagId, MethodTagId, MacroTagId, TemplateTagId, TypeTagId, BlockTagId, EmitTagId, AsgnTagId, ScopeTagId, IfTagId, WhenTagId, BreakTagId, ContinueTagId, ForTagId, WhileTagId, CoroforTagId, CaseTagId, LabTagId, JmpTagId, RetTagId, YldTagId, StmtsTagId, PragmasTagId, PragmaxTagId, InclTagId, ExclTagId, IncludeTagId, ImportTagId, ImportasTagId, FromimportTagId, ImportexceptTagId, ExportTagId, ExportexceptTagId, CommentTagId, DiscardTagId, TryTagId, RaiseTagId, UnpackdeclTagId, AssumeTagId, AssertTagId, CallstrlitTagId, InfixTagId, PrefixTagId, HcallTagId, StaticstmtTagId, BindTagId, MixinTagId, UsingTagId, AsmTagId, DeferTagId, AlwaysTagId}
+func rawTagIsNimonyStmt*(raw: TagEnum): bool {.inline.} =
+  raw in {CallTagId, CmdTagId, GvarTagId, TvarTagId, VarTagId, ConstTagId, ResultTagId, GletTagId, TletTagId, LetTagId, CursorTagId, PatternvarTagId, ProcTagId, FuncTagId, IteratorTagId, ConverterTagId, MethodTagId, MacroTagId, TemplateTagId, TypeTagId, BlockTagId, EmitTagId, AsgnTagId, ScopeTagId, IfTagId, WhenTagId, BreakTagId, ContinueTagId, ForTagId, WhileTagId, CoroforTagId, CaseTagId, LabTagId, JmpTagId, RetTagId, YldTagId, StmtsTagId, PragmasTagId, PragmaxTagId, InclTagId, ExclTagId, IncTagId, DecTagId, IncludeTagId, ImportTagId, ImportasTagId, FromimportTagId, ImportexceptTagId, ExportTagId, ExportexceptTagId, CommentTagId, DiscardTagId, TryTagId, RaiseTagId, UnpackdeclTagId, AssumeTagId, AssertTagId, InvariantTagId, CallstrlitTagId, InfixTagId, PrefixTagId, HcallTagId, StaticstmtTagId, BindTagId, MixinTagId, UsingTagId, AsmTagId, DeferTagId, AlwaysTagId}
 
 type
   NimonyType* = enum
@@ -259,7 +265,7 @@ type
     OrdinalT = (ord(OrdinalTagId), "ordinal")  ## `ordinal` type
     PluginCallT = (ord(PluginCallTagId), "pluginCall")  ## the parked form of a **deferred plugin call**: a `.plugin` template invocation that answered `(deferexpansion)` because its arguments still mention type variables. `Y` is the template symbol, the rest are its sem-checked arguments. Having its own tag is what keeps it apart from the three other meanings of `(at …)` — subscript, explicit generic instantiation, generic type invocation — none of which a pass has to probe for any more. Whether it stands for a TYPE or a VALUE is deliberately NOT in the node: the template's declared return type says, `typedesc` meaning a type and anything else (`untyped` included) meaning a value
 
-proc rawTagIsNimonyType*(raw: TagEnum): bool {.inline.} =
+func rawTagIsNimonyType*(raw: TagEnum): bool {.inline.} =
   raw in {ErrTagId, AtTagId, AndTagId, OrTagId, NotTagId, ProcTagId, FuncTagId, IteratorTagId, ConverterTagId, MethodTagId, MacroTagId, TemplateTagId, ObjectTagId, EnumTagId, ProctypeTagId, ITagId, UTagId, FTagId, CTagId, BoolTagId, VoidTagId, PtrTagId, ArrayTagId, VarargsTagId, StaticTagId, TupleTagId, ClosureTupleTagId, OnumTagId, AnumTagId, RefTagId, MutTagId, OutTagId, LentTagId, SinkTagId, OwnedTagId, NiltTagId, ConceptTagId, DistinctTagId, ItertypeTagId, RangetypeTagId, UarrayTagId, SetTagId, AutoTagId, SymkindTagId, TypekindTagId, TypedescTagId, UntypedTagId, TypedTagId, CstringTagId, PointerTagId, OrdinalTagId, PluginCallTagId}
 
 type
@@ -299,7 +305,7 @@ type
     DeferexpansionU = (ord(DeferexpansionTagId), "deferexpansion")  ## emitted by a template *plugin* as its entire output to say "I cannot answer while the argument still contains type variables — ask me again after instantiation". The compiler then parks the sem-checked call in the tree as `(pluginCall <template> <args>…)` instead of replacing it with an expansion. `subsGenericProc` substitutes into it like any other tree, and the instantiation's re-sem turns it back into a call, which drives the plugin again with concrete arguments. Rejected (a hard error) when no argument contains a generic parameter, which is what makes the retry well-founded
     NeedtypesU = (ord(NeedtypesTagId), "needtypes")  ## emitted by a template *plugin* as its entire output to ask the compiler for the declarations of the named symbols. The compiler appends them to the plugin's second input (`loadTypeDefinitions()`) and runs the plugin again. This is how a plugin resolves a nominal type: it arrives in the main input as an opaque `Symbol`, and a plugin runs in its own process with no way to look it up. Only what is asked for is shipped, so a plugin that never asks pays nothing. Requesting a symbol that was already provided is a hard error, which is what bounds the loop
 
-proc rawTagIsNimonyOther*(raw: TagEnum): bool {.inline.} =
+func rawTagIsNimonyOther*(raw: TagEnum): bool {.inline.} =
   raw in {NilTagId, NotnilTagId, UncheckedTagId, KvTagId, VvTagId, RangeTagId, RangesTagId, ParamTagId, TypevarTagId, StaticTypevarTagId, StaticParamTagId, EfldTagId, FldTagId, GfldTagId, WhenTagId, ElifTagId, ElseTagId, TypevarsTagId, CaseTagId, OfTagId, StmtsTagId, ParamsTagId, PragmasTagId, EitherTagId, JoinTagId, UnpackflatTagId, UnpacktupTagId, CallargsTagId, ForcallTagId, ExceptTagId, FinTagId, DeferexpansionTagId, NeedtypesTagId}
 
 type
@@ -332,6 +338,7 @@ type
     BorrowP = (ord(BorrowTagId), "borrow")  ## `borrow` pragma
     NoSideEffectP = (ord(NoSideEffectTagId), "noSideEffect")  ## `noSideEffect` pragma
     NodestroyP = (ord(NodestroyTagId), "nodestroy")  ## `nodestroy` pragma
+    LiftedP = (ord(LiftedTagId), "lifted")  ## the lifter generated this hook (a *derived* hook, `lifter.genProcDecl`); a written hook, or an instance of one, has no `(lifted)`. Never written by the user
     PluginP = (ord(PluginTagId), "plugin")  ## `plugin` pragma
     BycopyP = (ord(BycopyTagId), "bycopy")  ## `bycopy` pragma
     ByrefP = (ord(ByrefTagId), "byref")  ## `byref` pragma
@@ -340,6 +347,7 @@ type
     EnsuresP = (ord(EnsuresTagId), "ensures")  ## `ensures` pragma
     AssumeP = (ord(AssumeTagId), "assume")  ## `assume` pragma/annotation
     AssertP = (ord(AssertTagId), "assert")  ## `assert` pragma/annotation
+    InvariantP = (ord(InvariantTagId), "invariant")  ## `invariant` pragma: a loop invariant, the first statement of a loop body
     BuildP = (ord(BuildTagId), "build")  ## `build` pragma; in the index, each `(tup …)` entry is `(lang source flags [objectName])` for a `compile`d file, or `(builder tool args [linkflags])` for a `build` backend
     FeatureP = (ord(FeatureTagId), "feature")  ## `feature` pragma
     StringP = (ord(StringTagId), "string")  ## `string` pragma
@@ -376,28 +384,30 @@ type
     ProfilerP = (ord(ProfilerTagId), "profiler")  ## `profiler` pragma; accepted for Nim source compatibility, semantically ignored
     StacktraceP = (ord(StacktraceTagId), "stacktrace")  ## `stackTrace` pragma; accepted for Nim source compatibility, semantically ignored
     GcsafeP = (ord(GcsafeTagId), "gcsafe")  ## `gcsafe` pragma; accepted for Nim source compatibility, semantically ignored
-    UsedP = (ord(UsedTagId), "used")  ## `used` pragma; accepted for Nim source compatibility, semantically ignored
+    UsedP = (ord(UsedTagId), "used")  ## `used` pragma: exempts a let/var/const local from the unused check; sem also puts it on the locals a template expansion declares
     CompileP = (ord(CompileTagId), "compile")  ## `compile` pragma (Nim-compatible): compile a foreign C/C++/ObjC source and link its object; the source language is inferred from the file extension, e.g. `.m` → Objective-C. Every argument is a constant string expression; the tuple form is `(pattern, objectPattern)`
     BundleP = (ord(BundleTagId), "bundle")  ## `bundle` pragma: a custom linker command override `(builder, tool[, args])`; the `tool` is built on demand by `builder` and replaces the final link step, consuming the project's link manifest
     SyncP = (ord(SyncTagId), "sync")  ## `sync` routine pragma: the routine may operate on a shared global (or a field of one) passed to one of its `var`/`ptr` parameters; inside its body those parameters are themselves only usable as such arguments to other `.sync` routines
     AssumeSyncP = (ord(AssumeSyncTagId), "assumeSync")  ## `assumeSync` marker; only valid inside `{.cast(assumeSync).}:` pragma blocks (the block may access shared globals freely)
     InstructionP = (ord(InstructionTagId), "instruction")  ## target-pinned instruction annotation; the argument is an opcode NAME from `lib/intrinsics`'s `IntrinsicOp`, spelled as a string literal (`{.instruction: "bsf".}`). A string, not an ident: the name is data resolved by table lookup, it is never subject to scope or overload resolution, and an ident would additionally have to dodge Nim's keywords. The proc is a *declaration* of one machine instruction: calls to it become `(instr …)`, never an ABI call. Its signature spelling is dictated by the row's operand roles and checked at the declaration
-    IntrinsicP = (ord(IntrinsicTagId), "intrinsic")  ## portable-intrinsic annotation; like `instruction` (same string-literal argument) but the opcode is target-neutral and may expand to any number of instructions (`Memcpy`, `AtomicFetchAdd`, …). Its signature is unified against the row's shape at the declaration
+    IntrinsicP = (ord(IntrinsicTagId), "intrinsic")  ## portable-intrinsic annotation; like `instruction` (same string-literal argument) but the opcode is target-neutral and may expand to any number of instructions (`copyMemIns`, `AtomicFetchAdd`, …). Its signature is unified against the row's shape at the declaration
     RegisterP = (ord(RegisterTagId), "register")  ## pins a parameter, result or local to a named machine register (`{.register: "rdi".}`). In an `{.assembler.}` proc this is an *assertion* the back end verifies; in an ordinary proc it is a hard pin the register allocator honours
     StackP = (ord(StackTagId), "stack")  ## pins a local to a stack slot rather than a register (`{.stack.}`) — the memory counterpart of `(register …)`
     AssemblerP = (ord(AssemblerTagId), "assembler")  ## the `{.assembler.}` **proc pragma** (no children): every construct in the body maps one-to-one to assembler, in source order, with no temporaries invented and no operand materialised. The back end (arkham) owns that checking — see `nativenif/doc/intrinsics.md` §8. Spelled `assembler` rather than `asm` because Nim's parser reads a pragma entry as an expression and so cannot accept a keyword there; it is unrelated to the `(asm X+)` statement
     AlwaysInlineP = (ord(AlwaysInlineTagId), "alwaysInline")  ## the `{.alwaysInline.}` proc pragma: splice this proc at every call site, unconditionally — no size bound, no per-call-site score. Unlike `(inline)`, which is an *emission* annotation the inlining policy deliberately ignores, this one overrides the policy. It is the author asserting what a token count cannot see: typically "my hot path is two instructions and the bulk is a cold tail behind a `(noinline)` callee". Only the recursion guard still applies — that is termination, not heuristics
     NakedP = (ord(NakedTagId), "naked")  ## the `{.naked.}` **proc pragma** (no children): emit NO prologue and NO epilogue — the proc never touches SP, so on entry SP still points straight at the return address the `call` pushed. That is the one thing an ordinary proc cannot observe about its caller, and it is what lets `getStackTrace` seed a stack walk with a frame it did not create. Only legal together with `(assembler)`: without a frame there is nowhere to spill, so every location must already be declared. The back end (arkham) owns the checking
-    InterruptP = (ord(InterruptTagId), "interrupt")  ## the `{.interrupt: "SysTick".}` **proc pragma**: this routine is the handler for the named exception or interrupt, and the back end installs its address in the interrupt table. WHICH names exist is a target question — arkham's, exactly as for `(register)` — so sem checks only what is true of every part: a handler is invoked by hardware, which passes no arguments and has nowhere to put a result, so the routine must take no parameters and return nothing. It is also a DCE ROOT: nothing in the program calls it, it is reached only through the table, and without that it is deleted and the device silently never responds. The C and LLVM backends refuse it — they have no interrupt table to install anything into, and `{.exportc.}` is what binds a handler by name against a vendor startup file
+    InterruptP = (ord(InterruptTagId), "interrupt")  ## the `{.interrupt: "SysTick".}` **proc pragma**: this routine is the handler for the named exception or interrupt, and the back end installs its address in the interrupt table. WHICH names exist is a target question — arkham's, exactly as for `(register)` — so sem checks only what is true of every part: a handler is invoked by hardware, which passes no arguments and has nowhere to put a result, so the routine must take no parameters and return nothing. It is also a DCE ROOT: nothing in the program calls it, it is reached only through the table, and without that it is deleted and the device silently never responds. The C and LLVM backends refuse it — they have no interrupt table to install anything into, and `{.exportc.}` is what binds a handler by name against a vendor startup file. On x86-64 there is no table to install into — the kernel builds its IDT at run time from the handlers' addresses — so there the name selects only the FRAME the handler finds: whether the CPU pushed an error code (`GP`, `PF`, … versus `BP`, `UD`, …, `irq`; see nativenif's `doc/internals/x64_efi.md`)
     ImportjsP = (ord(ImportjsTagId), "importjs")  ## the `{.importjs.}` **proc pragma**: a bodyless proc whose argument is the raw JavaScript splice template, in Nim 2's language (`#` consumes the next operand, `$1`/`$#` name the proc, `$$` a literal `$`, `@` spreads the operands left) so the existing `lib/js` binding declarations port verbatim. The template rides into the decl unchanged and is forwarded across Leng for the JS back end to splice at the call site; the C and native back ends have no lowering for it and reject the pragma.
     LinkP = (ord(LinkTagId), "link")  ## `link` pragma (Nim-compatible): link a prebuilt object file or static library into the program; the argument is a constant string expression naming a path relative to the pragma's file (`.o` is appended when it has no extension). In the index, the absolute paths of every `link`ed file of the module
     IntdefineP = (ord(IntdefineTagId), "intdefine")  ## `intdefine` pragma (Nim-compatible): on a `const`, the command line may override the written initializer. The key is the constant's name, or the optional string literal when one is given; `-d:key=42` then supplies the value, which is parsed as an integer literal and re-semchecked against the constant's declared type, so a narrower type still range-checks
     BooldefineP = (ord(BooldefineTagId), "booldefine")  ## `booldefine` pragma (Nim-compatible): like `intdefine`, but the value is a boolean. A bare `-d:key` means `true`; `on`/`off` and `1`/`0` are accepted alongside `true`/`false`
     StrdefineP = (ord(StrdefineTagId), "strdefine")  ## `strdefine` pragma (Nim-compatible): like `intdefine`, but the value is taken verbatim as a string literal
     EnableTraceP = (ord(EnableTraceTagId), "enableTrace")  ## `{.enableTrace.}` statement in the body of a memory management runtime's `nimTraceRef`: the runtime collects cycles, so the compiler lifts `=trace` and hooks refs for it (see `lib/std/system/orc.nim`)
+    LinearObligationP = (ord(LinearObligationTagId), "linearObligation")  ## `{.linearObligation(x, i).}` or `{.linearObligation(x, i, "reason").}` statement: from here to the end of its statement list, `x` may only be written element-wise, at `x[i]` or `x[i ± c]` for an integer literal `c`, with one offset, through built-in indexing or a `system.linear` accessor; once `x` is written, no other element of it may be read. `derefs` reports a violation, with the reason, and drops the statement. The `std/parfor` plugin emits it for the variables a parallel `for` body shares: `derefs` knows the `var` parameters and `var T` results it cannot see
+    HasViewP = (ord(HasViewTagId), "hasView")  ## `hasView` pragma, internal: added by sem to a nominal type that holds a view by value without being one (`semdecls.markHasView`). The borrow rules treat such a type as a view, but unlike `.view` a `var` of it is an ordinary pointer: its non-view fields can be written
 
-proc rawTagIsNimonyPragma*(raw: TagEnum): bool {.inline.} =
-  raw in {CastTagId, CursorTagId, EmitTagId, UnionTagId, InlineTagId, NoinlineTagId, ClosureTagId, VarargsTagId, SelectanyTagId, AlignTagId, BitsTagId, NodeclTagId, RaisesTagId, UntypedTagId, MagicTagId, ImportcTagId, ImportcppTagId, DynlibTagId, ExportcTagId, HeaderTagId, ThreadvarTagId, GlobalTagId, DiscardableTagId, NoreturnTagId, BorrowTagId, NoSideEffectTagId, NodestroyTagId, PluginTagId, BycopyTagId, ByrefTagId, NoinitTagId, RequiresTagId, EnsuresTagId, AssumeTagId, AssertTagId, BuildTagId, FeatureTagId, StringTagId, ViewTagId, EstablishesBorrowTagId, IncompleteStructTagId, InjectTagId, GensymTagId, DirtyTagId, ErrorTagId, ReportTagId, TagsTagId, DeprecatedTagId, SideEffectTagId, KeepOverflowFlagTagId, SemanticsTagId, InheritableTagId, BaseTagId, PureTagId, FinalTagId, AcyclicTagId, PragmaTagId, PackedTagId, PassiveTagId, PushTagId, CallConvTagId, PopTagId, PassLTagId, PassCTagId, MethodsTagId, SizeTagId, UncheckedAccessTagId, UncheckedAssignTagId, ProfilerTagId, StacktraceTagId, GcsafeTagId, UsedTagId, CompileTagId, BundleTagId, SyncTagId, AssumeSyncTagId, InstructionTagId, IntrinsicTagId, RegisterTagId, StackTagId, AssemblerTagId, AlwaysInlineTagId, NakedTagId, InterruptTagId, ImportjsTagId, LinkTagId, IntdefineTagId, BooldefineTagId, StrdefineTagId, EnableTraceTagId}
+func rawTagIsNimonyPragma*(raw: TagEnum): bool {.inline.} =
+  raw in {CastTagId, CursorTagId, EmitTagId, UnionTagId, InlineTagId, NoinlineTagId, ClosureTagId, VarargsTagId, SelectanyTagId, AlignTagId, BitsTagId, NodeclTagId, RaisesTagId, UntypedTagId, MagicTagId, ImportcTagId, ImportcppTagId, DynlibTagId, ExportcTagId, HeaderTagId, ThreadvarTagId, GlobalTagId, DiscardableTagId, NoreturnTagId, BorrowTagId, NoSideEffectTagId, NodestroyTagId, LiftedTagId, PluginTagId, BycopyTagId, ByrefTagId, NoinitTagId, RequiresTagId, EnsuresTagId, AssumeTagId, AssertTagId, InvariantTagId, BuildTagId, FeatureTagId, StringTagId, ViewTagId, EstablishesBorrowTagId, IncompleteStructTagId, InjectTagId, GensymTagId, DirtyTagId, ErrorTagId, ReportTagId, TagsTagId, DeprecatedTagId, SideEffectTagId, KeepOverflowFlagTagId, SemanticsTagId, InheritableTagId, BaseTagId, PureTagId, FinalTagId, AcyclicTagId, PragmaTagId, PackedTagId, PassiveTagId, PushTagId, CallConvTagId, PopTagId, PassLTagId, PassCTagId, MethodsTagId, SizeTagId, UncheckedAccessTagId, UncheckedAssignTagId, ProfilerTagId, StacktraceTagId, GcsafeTagId, UsedTagId, CompileTagId, BundleTagId, SyncTagId, AssumeSyncTagId, InstructionTagId, IntrinsicTagId, RegisterTagId, StackTagId, AssemblerTagId, AlwaysInlineTagId, NakedTagId, InterruptTagId, ImportjsTagId, LinkTagId, IntdefineTagId, BooldefineTagId, StrdefineTagId, EnableTraceTagId, LinearObligationTagId, HasViewTagId}
 
 type
   NimonySym* = enum
@@ -430,9 +440,9 @@ type
     BlockY = (ord(BlockTagId), "block")  ## block declaration
     ModuleY = (ord(ModuleTagId), "module")  ## module declaration
     CchoiceY = (ord(CchoiceTagId), "cchoice")  ## closed choice
-    LabY = (ord(LabTagId), "lab")  ## label, target of a `jmp` instruction. Also a **Nimony** statement: `xelim` lowers short-circuit `and`/`or` chains to the flat `(if c (jmp L))` / `(lab L)` form (the two-target condition compiler, see `doc/final_ir.md`), which needs a merge label that is not an enclosing region's end — something `(block)`/`(break)` cannot express without one wrapper per merge
+    LabY = (ord(LabTagId), "lab")  ## label, target of a `jmp` instruction. Also a **Nimony** statement: `xelim` lowers short-circuit `and`/`or` chains to the flat `(if c (jmp L))` / `(lab L)` form (the two-target condition compiler, see `doc/internals/multi_join_ir.md`), which needs a merge label that is not an enclosing region's end — something `(block)`/`(break)` cannot express without one wrapper per merge
 
-proc rawTagIsNimonySym*(raw: TagEnum): bool {.inline.} =
+func rawTagIsNimonySym*(raw: TagEnum): bool {.inline.} =
   raw in {GvarTagId, TvarTagId, VarTagId, ParamTagId, ConstTagId, ResultTagId, GletTagId, TletTagId, LetTagId, CursorTagId, PatternvarTagId, TypevarTagId, StaticTypevarTagId, StaticParamTagId, EfldTagId, FldTagId, GfldTagId, ProcTagId, FuncTagId, IteratorTagId, ConverterTagId, MethodTagId, MacroTagId, TemplateTagId, TypeTagId, BlockTagId, ModuleTagId, CchoiceTagId, LabTagId}
 
 type
@@ -445,17 +455,17 @@ type
     SinkhH = (ord(SinkhTagId), "sinkh")
     TraceH = (ord(TraceTagId), "trace")
 
-proc rawTagIsHookKind*(raw: TagEnum): bool {.inline.} =
+func rawTagIsHookKind*(raw: TagEnum): bool {.inline.} =
   raw >= DestroyTagId and raw <= TraceTagId
 
 type
   ControlFlowKind* = enum
     NoControlFlow
-    IteF = (ord(IteTagId), "ite")  ## if-then-else, optionally followed by `join` information and by a label. The Final IR and `controlflow.nim` use the three-child form, whose else-part may be `.`; the `join` slot is Leng's
+    IteF = (ord(IteTagId), "ite")  ## if-then-else, optionally followed by `join` information and by a label. The multi-join IR and `controlflow.nim` use the three-child form, whose else-part may be `.`; the `join` slot is Leng's
     GraphF = (ord(GraphTagId), "graph")  ## disjoint subgraph annotation
     ForbindF = (ord(ForbindTagId), "forbind")  ## bindings for a `for` loop but the loop itself is mapped to gotos
     KillF = (ord(KillTagId), "kill")  ## some.var is about to disappear (scope exit)
 
-proc rawTagIsControlFlowKind*(raw: TagEnum): bool {.inline.} =
+func rawTagIsControlFlowKind*(raw: TagEnum): bool {.inline.} =
   raw in {IteTagId, GraphTagId, ForbindTagId, KillTagId}
 

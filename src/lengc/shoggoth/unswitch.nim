@@ -7,14 +7,14 @@
 #    distribution, for details about the copyright.
 #
 
-## Hoists a loop-INVARIANT `if` condition out of a `while` by duplicating the
+## Hoists a loop-invariant `if` condition out of a `while` by duplicating the
 ## loop — classic loop unswitching. The motivating shape is an inlined string
 ## accessor inside a per-char loop:
 ##
 ##   (while (lt i len)
 ##     … (if (elif (le SSO-TEST 14) (stmts SHORT)) (else LONG)) …)
 ##
-## `s[i]`'s "is this string short?" test is re-evaluated EVERY iteration — in
+## `s[i]`'s "is this string short?" test is re-evaluated every iteration — in
 ## nifbuilder's `addSymbol` the same test runs four times per character — while
 ## gcc -O3 evaluates it once and splits the whole path. After unswitching:
 ##
@@ -26,19 +26,23 @@
 ## executed once before the loop.
 ##
 ## Soundness gates:
-##  * the condition is a PURE, trap-free expression: symbols, literals, field
+##  * the condition is a pure, trap-free expression: symbols, literals, field
 ##    reads of named slots, conversions, comparisons and non-trapping arithmetic
 ##    — no calls, no deref/indexing, no div/mod (it is evaluated unconditionally
 ##    now, even when the loop body would never have reached it);
-##  * every symbol the condition reads is INVARIANT across the loop: never
+##  * every symbol the condition reads is invariant across the loop: never
 ##    assigned inside it, and — when the symbol is address-taken anywhere in the
 ##    proc, or is a global — the loop body must additionally contain no call and
 ##    no store the scan cannot attribute to a named local slot (nothing can
 ##    write memory behind the scan's back);
 ##  * the loop is small enough to duplicate (`MaxUnswitchSpan` tokens).
 ##
-## The second copy's declarations (labels AND locals) are freshened
-## (`` `us.<n> ``, locals of the body being duplicated). Fixpoint driver:
+## The second copy's declarations (labels and locals) are freshened
+## (`` `us.<n> ``, locals of the body being duplicated).
+##
+## `vectorizer.runLoopOpts` drives this module. It splits an innermost loop
+## with `splitGuardedLoop` when that lets a copy vectorize, and runs
+## `runUnswitch` where hoisting the test pays for itself. That is a fixpoint:
 ## one loop per round; iterated rounds hoist a condition out of nested loops
 ## level by level (the inner unswitch leaves `(if C (while…)…)` directly in the
 ## outer body, which the next round can hoist again).
@@ -46,16 +50,23 @@
 import std / [assertions, tables, sets]
 import ".." / ".." / "lib" / nifcoreparse   # re-exports nifcore
 import ".." / ".." / "lib" / nifcdecl        # stmtKind/exprKind/substructureKind
+from ".." / ".." / "lib" / lengaa import lvalueRoot
 import ".." / ".." / "models" / tags         # tag ids for synthesis
 import patchsets
 
 const
-  MaxUnswitchSpan = 600   ## max tokens of a `while` we are willing to duplicate
+  MaxUnswitchSpan* = 600   ## max tokens of a `while` we are willing to duplicate
   MaxRounds = 16
   MaxSubstDepth = 8       ## how deep the loop-local temp chase goes
-  SingleTestMinCost = 3   ## what a ONCE-tested condition must cost to qualify
+  SingleTestMinCost = 2   ## what a condition tested once must cost to qualify:
+                          ## a comparison over arithmetic (`jj + 3 < jMax`,
+                          ## the vectorizer's run test), not a bare flag or
+                          ## `a < b`. At 2 the tiled matmul kernels hoist the
+                          ## vector-path test out of their k loop (-4% Ir);
+                          ## nifbench is unchanged (+18 of 1.8G Ir) and native
+                          ## nimsem grows 0.09%.
 
-  ControlStmts = {IfS, CaseS, WhileS, TryS, IteS, ItecS, LoopS, OnerrS}
+  ControlStmts = {IfS, CaseS, WhileS, TryS, IteS, LoopS, OnerrS}
     ## statements a definition can hide inside: a def under one of these does
     ## not necessarily run before the test does, so it is not chased.
 
@@ -63,22 +74,27 @@ type
   Candidate = object
     whilePos: int               ## the loop to duplicate (orig position)
     condPos: int                ## the invariant condition (orig position)
+    opaque: bool                ## what `scanEffects` said about the loop
 
-  Context = object
-    orig: ptr TokenBuf
-    counter: int
-    procAddrTaken: HashSet[SymId]
+  Unswitcher* = object
+    orig*: ptr TokenBuf         ## the buffer the loops under consideration live in
+    counter*: int               ## of the `` `us `` names minted so far
+    procAddrTaken*: HashSet[SymId]
     defs: Table[SymId, int]
       ## the loop currently under consideration: every loop-local symbol with
-      ## exactly ONE straight-line definition, mapped to the position of the
+      ## exactly one straight-line definition, mapped to the position of the
       ## defining expression. See `scanLoopDefs`.
 
-proc child0(c: Cursor): Cursor {.inline.} =
+func child0(c: Cursor): Cursor {.inline.} =
   result = c
   inc result
 
-proc isLocalSym(c: Context; s: SymId): bool {.inline.} =
+func isLocalSym(c: Unswitcher; s: SymId): bool {.inline.} =
   c.orig[].pool.symIsLocal(s)
+
+func writableByOpaque(c: Unswitcher; s: SymId): bool {.inline.} =
+  ## Could a call or a through-pointer store of an `opaque` loop write `s`?
+  s in c.procAddrTaken or not isLocalSym(c, s)
 
 # ── structural equality ──────────────────────────────────────────────────────
 
@@ -137,7 +153,7 @@ proc pureCondImpl(n: var Cursor; syms: var seq[SymId]): bool =
         while n.hasMore:
           if not pureCondImpl(n, syms): result = false
     of AddC, SubC, MulC, NegC, ShlC, ShrC, BitandC, BitorC, BitxorC, BitnotC:
-      # arithmetic carries its result TYPE as the first operand — `(bitand
+      # arithmetic carries its result type as the first operand — `(bitand
       # (u 64) x 255u)` — and a type subtree is metadata, not a value. Walking
       # it as one made every inlined accessor's mask look impure, which is why
       # the SSO shape never reached the invariance test at all.
@@ -177,24 +193,6 @@ proc pureCond(c: Cursor; syms: var seq[SymId]): bool =
 
 # ── loop-body effect scan ────────────────────────────────────────────────────
 
-proc slotRoot(c: Cursor): SymId =
-  ## The named slot an lvalue writes, or SymId(0) for a through-pointer or
-  ## unmodelled destination (the deref-aware root, mirroring the inliner's
-  ## `slotRootOf`).
-  result = SymId(0)
-  var n = c
-  while true:
-    case n.kind
-    of Symbol: return n.symId
-    of TagLit:
-      case n.exprKind
-      of DerefC, PatC: return SymId(0)
-      of DotC, AtC: inc n
-      of ConvC, CastC:
-        inc n; skip n                          # past the type
-      else: return SymId(0)
-    else: return SymId(0)
-
 proc scanEffects(c: Cursor; assigned: var HashSet[SymId];
                  opaque: var bool) =
   ## Collect the symbols the subtree assigns; set `opaque` when it could write
@@ -204,11 +202,11 @@ proc scanEffects(c: Cursor; assigned: var HashSet[SymId];
   if c.kind != TagLit: return
   case c.stmtKind
   of AsgnS:
-    let s = slotRoot(child0(c))
+    let s = lvalueRoot(child0(c))
     if s == SymId(0): opaque = true
     else: assigned.incl s
   of VarS, ConstS, GvarS, TvarS, MflagS, VflagS:
-    # A declaration INSIDE the loop re-initializes its symbol every iteration —
+    # A declaration inside the loop re-initializes its symbol every iteration —
     # a loop-local existence is per-iteration by construction, so its value can
     # never be loop-invariant. (Missing this hoisted an enum-range check whose
     # `ii` was the loop body's own conversion temp: the hoisted condition read
@@ -229,10 +227,10 @@ proc scanEffects(c: Cursor; assigned: var HashSet[SymId];
     scanEffects(n, assigned, opaque)
     skip n
 
-proc collectAddrTaken(c: Cursor; acc: var HashSet[SymId]) =
+proc collectAddrTaken*(c: Cursor; acc: var HashSet[SymId]) =
   if c.kind != TagLit: return
   if c.exprKind in AddrKinds:
-    let s = slotRoot(child0(c))
+    let s = lvalueRoot(child0(c))
     if s != SymId(0): acc.incl s
   var n = c
   n.loopInto:
@@ -252,9 +250,9 @@ proc scanLoopDefs(orig: ptr TokenBuf; n: Cursor; straight: bool;
   ##   (if (elif (lt 14 `x) …))
   ##
   ## `x` is written every iteration, so the plain "never assigned in the loop"
-  ## test rejects it although its VALUE is loop-invariant. This collects the
+  ## test rejects it although its value is loop-invariant. This collects the
   ## temps whose definition may be substituted back into the condition: exactly
-  ## ONE definition, on the loop's straight-line path — not under an `if`, a
+  ## one definition, on the loop's straight-line path — not under an `if`, a
   ## `case` or an inner `while` — so the value the test reads is always that
   ## expression, evaluated from that expression's symbols.
   if n.kind != TagLit: return
@@ -294,7 +292,7 @@ proc scanLoopDefs(orig: ptr TokenBuf; n: Cursor; straight: bool;
       if straight and not defs.hasKey(s): defs[s] = cursorToPosition(orig[], val)
       else: multi.incl s
     else:
-      let s = slotRoot(dst)
+      let s = lvalueRoot(dst)
       if s != SymId(0): multi.incl s
   else: discard
   let inner = straight and n.stmtKind notin ControlStmts
@@ -303,16 +301,21 @@ proc scanLoopDefs(orig: ptr TokenBuf; n: Cursor; straight: bool;
     scanLoopDefs(orig, it, inner, defs, multi, blocked)
     skip it
 
-proc collectLoopDefs(c: var Context; whileCur: Cursor) =
+proc collectLoopDefs(c: var Unswitcher; whileCur: Cursor; opaque: bool) =
   ## Fill `c.defs` for one loop. A symbol defined twice, or defined anywhere but
   ## the straight-line path, is dropped: only a single unconditional definition
   ## lets the condition be rewritten in terms of the definition's own symbols.
+  ## The same goes for a symbol that a call or a through-pointer store of an
+  ## `opaque` loop (`scanEffects`) could write: its definition is then not its
+  ## only one.
   c.defs = initTable[SymId, int]()
   var multi = initHashSet[SymId]()
   var blocked = false
   var body = whileCur
   body.into:
-    if body.hasMore: skip body                   # the loop condition
+    # `(while COND BODY)` leads with its condition; `(loop BODY (continue
+    # COND))` leads with the body, which is exactly what must be scanned.
+    if whileCur.stmtKind == WhileS and body.hasMore: skip body
     while body.hasMore:
       scanLoopDefs(c.orig, body, true, c.defs, multi, blocked)
       skip body
@@ -320,48 +323,59 @@ proc collectLoopDefs(c: var Context; whileCur: Cursor) =
     c.defs.clear()
   else:
     for s in multi: c.defs.del s
+    if opaque:
+      var writable: seq[SymId] = @[]
+      for s in c.defs.keys:
+        if writableByOpaque(c, s): writable.add s
+      for s in writable: c.defs.del s
 
-proc expandCond(c: Context; dest: var TokenBuf; n: Cursor; bound: int;
-                depth: int; active: var HashSet[SymId]) =
+proc expandCond(c: Unswitcher; dest: var TokenBuf; n: Cursor; bound: int;
+                depth: int) =
   ## Copy the expression at `n` into `dest`, replacing every chaseable symbol by
   ## its defining expression, so the result speaks only of symbols that exist
-  ## OUTSIDE the loop. `bound` is the position of the condition being
+  ## outside the loop. `bound` is the position of the condition being
   ## canonicalized: a definition that comes after it did not produce the value
-  ## the test reads, so it is not substituted.
+  ## the test reads, so it is not substituted. A definition's own symbols are
+  ## read where it stands, so its position is the bound for them.
   case n.kind
   of Symbol:
     let s = symId(n)
     let dp = c.defs.getOrDefault(s, -1)
-    if dp >= 0 and dp < bound and depth < MaxSubstDepth and s notin active:
-      active.incl s
+    if dp >= 0 and dp < bound and depth < MaxSubstDepth:
       let d = cursorAt(c.orig[], dp)
-      expandCond(c, dest, d, bound, depth + 1, active)
-      active.excl s
+      expandCond(c, dest, d, dp, depth + 1)
     else:
       dest.addSubtree n
   of TagLit:
     let li = rawLineInfo(n)
     dest.openTag n.cursorTagId
     if li.isValid: dest.appendLineInfo li
+    # the selector of a `dot` and the key of a `kv` are field names, not temps
+    let named = n.exprKind == DotC or n.substructureKind == KvU
+    let isSel = n.exprKind == DotC
     var it = n
+    var idx = 0
     it.loopInto:
-      expandCond(c, dest, it, bound, depth, active)
+      if not named or (idx == 0) == isSel:
+        expandCond(c, dest, it, bound, depth)
+      else:
+        dest.addSubtree it
+      inc idx
       skip it
     dest.closeTag()
   else:
     dest.addSubtree n
 
-proc canonCond(c: Context; condPos: int): TokenBuf =
+proc canonCond(c: Unswitcher; condPos: int): TokenBuf =
   ## The condition at `condPos` with every chaseable temp substituted away.
-  ## This is what gets hoisted, and what conditions are compared BY: two tests
+  ## This is what gets hoisted, and what conditions are compared by: two tests
   ## reading two different inlined copies of the same accessor are the same
   ## test, and only the canonical form says so.
   result = createTokenBuf(32, c.orig[].pool, c.orig[].tags)
-  var active = initHashSet[SymId]()
   let cur = cursorAt(c.orig[], condPos)
-  expandCond(c, result, cur, condPos, 0, active)
+  expandCond(c, result, cur, condPos, 0)
 
-proc canonAt(c: Context; cond: Cursor): TokenBuf {.inline.} =
+proc canonAt(c: Unswitcher; cond: Cursor): TokenBuf {.inline.} =
   canonCond(c, cursorToPosition(c.orig[], cond))
 
 proc condCost(n: Cursor): int =
@@ -373,7 +387,7 @@ proc condCost(n: Cursor): int =
   case n.exprKind
   of DotC, DerefC, PatC, AtC: result = 2
   of ConvC, CastC:
-    result = 0                                # the first child is the TYPE
+    result = 0                                # the first child is the type
     skipFirst = true
   of AddC, SubC, MulC, NegC, ShlC, ShrC, BitandC, BitorC, BitxorC, BitnotC:
     result = 1                                # ditto: `(bitand (u 64) x 255u)`
@@ -390,38 +404,43 @@ proc condCost(n: Cursor): int =
 
 # ── candidate discovery ──────────────────────────────────────────────────────
 
-proc subtreeSpan(orig: ptr TokenBuf; n: Cursor): int =
+func subtreeSpan*(orig: ptr TokenBuf; n: Cursor): int =
   let a = cursorToPosition(orig[], n)
   var e = n
   skip e
   cursorToPosition(orig[], e) - a
 
-proc invariantConds(c: var Context; n: Cursor;
+proc considerCond(c: var Unswitcher; cond: Cursor; assigned: HashSet[SymId];
+                  opaque: bool; conds: var seq[int]) =
+  ## Record `cond` (an `elif`'s or an `ite`'s) when it is pure and invariant.
+  if cond.kind == TagLit and cond.exprKind in {TrueC, FalseC}: return
+  # Purity and invariance are asked of the canonical condition — the one with
+  # the loop's own temps substituted away — because that is the expression that
+  # will be evaluated before the loop.
+  var canon = canonAt(c, cond)
+  var syms: seq[SymId] = @[]
+  if pureCond(cursorAt(canon, 0), syms) and syms.len > 0:
+    var ok = true
+    for s in syms:
+      if s in assigned: ok = false
+      elif opaque and writableByOpaque(c, s): ok = false
+    if ok:
+      conds.add cursorToPosition(c.orig[], cond)
+
+proc invariantConds(c: var Unswitcher; n: Cursor;
                     assigned: HashSet[SymId]; opaque: bool;
                     conds: var seq[int]) =
-  ## Every elif condition under `n` (not descending into nested whiles) that is
-  ## pure and invariant w.r.t. the enclosing loop, as orig positions.
+  ## Every elif/ite condition under `n` (not descending into nested loops) that
+  ## is pure and invariant w.r.t. the enclosing loop, as orig positions.
   if n.kind != TagLit: return
-  if n.stmtKind == WhileS: return              # inner loop: its own candidate
-  if n.stmtKind == IfS:
+  if n.stmtKind in {WhileS, LoopS}: return     # inner loop: its own candidate
+  if n.stmtKind == IteS:
+    considerCond(c, child0(n), assigned, opaque, conds)
+  elif n.stmtKind == IfS:
     var it = n
     it.loopInto:
       if it.substructureKind == ElifU:
-        let cond = child0(it)
-        if not (cond.kind == TagLit and cond.exprKind in {TrueC, FalseC}):
-          # Purity and invariance are asked of the CANONICAL condition — the one
-          # with the loop's own temps substituted away — because that is the
-          # expression that will be evaluated before the loop.
-          var canon = canonAt(c, cond)
-          var syms: seq[SymId] = @[]
-          if pureCond(cursorAt(canon, 0), syms) and syms.len > 0:
-            var ok = true
-            for s in syms:
-              if s in assigned: ok = false
-              elif (s in c.procAddrTaken or not isLocalSym(c, s)) and
-                   opaque: ok = false
-            if ok:
-              conds.add cursorToPosition(c.orig[], cond)
+        considerCond(c, child0(it), assigned, opaque, conds)
         # a nested if inside this elif's body is caught by the recursion below
       skip it
   var it = n
@@ -429,34 +448,55 @@ proc invariantConds(c: var Context; n: Cursor;
     invariantConds(c, it, assigned, opaque, conds)
     skip it
 
-proc scanWhiles(c: var Context; n: Cursor; cands: var seq[Candidate]) =
+proc loopConds(c: var Unswitcher; loop: Cursor; opaque: var bool): seq[int] =
+  ## The positions of every invariant condition `loop` tests. Leaves `c.defs`
+  ## on `loop`, which `canonCond` needs. `opaque` is `scanEffects`' verdict.
+  result = @[]
+  var assigned = initHashSet[SymId]()
+  opaque = false
+  scanEffects(loop, assigned, opaque)
+  collectLoopDefs(c, loop, opaque)
+  var body = loop
+  body.into:
+    if loop.stmtKind == WhileS and body.hasMore: skip body   # the loop condition
+    while body.hasMore:
+      invariantConds(c, body, assigned, opaque, result)
+      skip body
+
+proc distinctTests*(c: var Unswitcher; loop: Cursor): seq[int] =
+  ## Every invariant condition of `loop`, once per canonical form, without
+  ## judging whether hoisting it pays: that is the caller's question.
+  result = @[]
+  var canons: seq[TokenBuf] = @[]
+  var opaque = false
+  for pos in loopConds(c, loop, opaque):
+    var canon = canonCond(c, pos)
+    var known = false
+    for i in 0 ..< canons.len:
+      if sameTree(cursorAt(canons[i], 0), cursorAt(canon, 0)): known = true
+    if not known:
+      result.add pos
+      canons.add ensureMove(canon)
+
+proc scanWhiles(c: var Unswitcher; n: Cursor; cands: var seq[Candidate]) =
   ## Find every unswitchable loop (innermost matches first — a nested while is
   ## scanned by the generic recursion below and its ifs are invisible to the
   ## enclosing loop's `invariantConds`).
   if n.kind != TagLit: return
-  if n.stmtKind == WhileS and subtreeSpan(c.orig, n) <= MaxUnswitchSpan:
-    var assigned = initHashSet[SymId]()
+  if n.stmtKind in {WhileS, LoopS} and subtreeSpan(c.orig, n) <= MaxUnswitchSpan:
     var opaque = false
-    scanEffects(n, assigned, opaque)
-    collectLoopDefs(c, n)
-    var conds: seq[int] = @[]
-    var body = n
-    body.into:
-      if body.hasMore: skip body               # the loop condition
-      while body.hasMore:
-        invariantConds(c, body, assigned, opaque, conds)
-        skip body
-    # PROFITABILITY. Two ways to qualify, and both are about what the loop pays
+    let conds = loopConds(c, n, opaque)
+    # Profitability. Two ways to qualify, and both are about what the loop pays
     # per iteration for the test itself:
-    #  * tested at least TWICE — unswitching deletes every repeat (the SSO test
+    #  * tested at least twice — unswitching deletes every repeat (the SSO test
     #    runs four times per character in nifbuilder's `addSymbol`);
-    #  * tested once but EXPENSIVE — a load plus arithmetic plus the branch,
+    #  * tested once but expensive — a load plus arithmetic plus the branch,
     #    which is what an inlined `s[i]` costs (`SingleTestMinCost`). A bare
     #    `(elif flag …)` costs 0 by `condCost` and is left alone: hoisting it
     #    would trade one `cmp` for a duplicated loop, and doing that
     #    indiscriminately tripled `addSymbol`'s loop count when the pass was
     #    first written.
-    # Conditions are grouped by their CANONICAL form, so two tests reading two
+    # Conditions are grouped by their canonical form, so two tests reading two
     # different inlined copies of the same accessor count as the same test.
     var canons: seq[TokenBuf] = @[]
     for pos in conds: canons.add canonCond(c, pos)
@@ -476,7 +516,7 @@ proc scanWhiles(c: var Context; n: Cursor; cands: var seq[Candidate]) =
         bestPos = conds[i]
     if bestPos >= 0:
       cands.add Candidate(whilePos: cursorToPosition(c.orig[], n),
-                          condPos: bestPos)
+                          condPos: bestPos, opaque: opaque)
   var it = n
   it.loopInto:
     scanWhiles(c, it, cands)
@@ -484,8 +524,8 @@ proc scanWhiles(c: var Context; n: Cursor; cands: var seq[Candidate]) =
 
 # ── specialized duplication ──────────────────────────────────────────────────
 
-proc collectDefs(n: Cursor; c: var Context; rename: var Table[SymId, string]) =
-  ## Mint a fresh symbol NAME for every SymbolDef in the subtree (labels +
+proc collectDefs(n: Cursor; c: var Unswitcher; rename: var Table[SymId, string]) =
+  ## Mint a fresh symbol name for every SymbolDef in the subtree (labels +
   ## locals of the second copy must not collide with the first); the name is
   ## interned by `addSymDef`/`addSymUse` at emission.
   var it = n
@@ -500,10 +540,10 @@ proc collectDefs(n: Cursor; c: var Context; rename: var Table[SymId, string]) =
       skip it
   else: discard
 
-proc emitSpec(c: var Context; dest: var TokenBuf; n: Cursor; cond: Cursor;
+proc emitSpec(c: var Unswitcher; dest: var TokenBuf; n: Cursor; cond: Cursor;
               condTrue: bool; rename: Table[SymId, string])
 
-proc emitSpecChildren(c: var Context; dest: var TokenBuf; n: Cursor;
+proc emitSpecChildren(c: var Unswitcher; dest: var TokenBuf; n: Cursor;
                       cond: Cursor; condTrue: bool;
                       rename: Table[SymId, string]) =
   var it = n
@@ -511,13 +551,28 @@ proc emitSpecChildren(c: var Context; dest: var TokenBuf; n: Cursor;
     emitSpec(c, dest, it, cond, condTrue, rename)
     skip it
 
-proc emitSpec(c: var Context; dest: var TokenBuf; n: Cursor; cond: Cursor;
+proc emitSpec(c: var Unswitcher; dest: var TokenBuf; n: Cursor; cond: Cursor;
               condTrue: bool; rename: Table[SymId, string]) =
   ## Copy subtree `n`, renaming defs/uses per `rename` and folding every `if`
   ## one of whose elif conditions canonicalizes to `cond` to the `condTrue`
   ## branch shape.
   case n.kind
   of TagLit:
+    if n.stmtKind == IteS:
+      var cc = canonAt(c, child0(n))
+      if sameTree(cursorAt(cc, 0), cond):
+        # the known arm replaces the `ite`; a missing else-branch leaves nothing
+        var it = n
+        it.into:
+          skip it                              # the condition
+          if not condTrue: skip it             # the then-branch
+          if condTrue or (it.hasMore and it.kind != DotToken):
+            emitSpec(c, dest, it, cond, condTrue, rename)
+          else:
+            dest.openTag TagId(ord(StmtsTagId))
+            dest.closeTag()
+          while it.hasMore: skip it
+        return
     if n.stmtKind == IfS:
       # does any elif carry the hoisted condition?
       var matchIdx = -1
@@ -526,7 +581,7 @@ proc emitSpec(c: var Context; dest: var TokenBuf; n: Cursor; cond: Cursor;
         var it = n
         it.loopInto:
           if it.substructureKind == ElifU and matchIdx < 0:
-            # `cond` is the CANONICAL (substituted) hoisted condition, so every
+            # `cond` is the canonical (substituted) hoisted condition, so every
             # elif is canonicalized too before the comparison: the copies of an
             # inlined accessor each test their own temp, and only the canonical
             # form makes those the same test.
@@ -611,7 +666,20 @@ proc emitSpec(c: var Context; dest: var TokenBuf; n: Cursor; cond: Cursor;
     let li = rawLineInfo(n)
     dest.openTag n.cursorTagId
     if li.isValid: dest.appendLineInfo li
-    emitSpecChildren(c, dest, n, cond, condTrue, rename)
+    if n.exprKind == DotC or n.substructureKind == KvU:
+      # a field shares its symbol with a local of the same name, not its
+      # identity: only the object of a `dot` and the value of a `kv` are
+      # renamed; the selector, depth and key stay
+      let isSel = n.exprKind == DotC
+      var it = n
+      var idx = 0
+      it.loopInto:
+        if (idx == 0) == isSel: emitSpec(c, dest, it, cond, condTrue, rename)
+        else: dest.addSubtree it
+        inc idx
+        skip it
+    else:
+      emitSpecChildren(c, dest, n, cond, condTrue, rename)
     dest.closeTag()
   of Symbol:
     if rename.hasKey(n.symId): dest.addSymUse rename.getOrDefault(n.symId)
@@ -622,33 +690,153 @@ proc emitSpec(c: var Context; dest: var TokenBuf; n: Cursor; cond: Cursor;
   else:
     dest.addSubtree n                          # any literal/dot leaf
 
-proc applyCandidate(c: var Context; cand: Candidate): TokenBuf =
+proc countReads(n: Cursor; reads: var CountTable[SymId]) =
+  ## Every mention of a symbol other than its declaration and the target of a
+  ## plain assignment. Taking its address counts.
+  if n.kind == Symbol:
+    reads.inc n.symId
+  elif n.kind == TagLit:
+    var it = n.childCursor
+    if n.stmtKind == AsgnS and it.kind == Symbol: skip it
+    while it.hasMore:
+      countReads(it, reads)
+      skip it
+
+proc collectLocals(n: Cursor; locals: var HashSet[SymId]) =
+  if n.kind == TagLit:
+    if n.stmtKind == VarS: locals.incl n.childCursor.symId
+    var it = n.childCursor
+    while it.hasMore:
+      collectLocals(it, locals)
+      skip it
+
+proc isDeadStore(n: Cursor; dead: HashSet[SymId]): bool =
+  ## A declaration of, or an assignment to, a local nobody reads, whose value
+  ## can be dropped along with it.
+  result = false
+  if n.stmtKind in {VarS, AsgnS}:
+    var it = n.childCursor
+    if it.kind in {Symbol, SymbolDef} and it.symId in dead:
+      skip it
+      if n.stmtKind == VarS:
+        skip it                                # pragmas
+        skip it                                # type
+      var syms: seq[SymId] = @[]
+      result = it.kind == DotToken or pureCond(it, syms)
+
+proc keepImpureStores(n: Cursor; dead: var HashSet[SymId]) =
+  ## Remove from `dead` every local with a store that `isDeadStore` rejects.
+  if n.kind == TagLit:
+    if n.stmtKind in {VarS, AsgnS}:
+      let target = n.childCursor
+      if target.kind in {Symbol, SymbolDef} and target.symId in dead and
+         not isDeadStore(n, dead):
+        dead.excl target.symId
+    var it = n.childCursor
+    while it.hasMore:
+      keepImpureStores(it, dead)
+      skip it
+
+proc copyLive(dest: var TokenBuf; n: Cursor; dead: HashSet[SymId]; dropped: var bool) =
+  if n.kind != TagLit:
+    dest.addSubtree n
+  elif isDeadStore(n, dead):
+    dest.openTag TagId(ord(StmtsTagId))
+    dest.closeTag()
+    dropped = true
+  else:
+    let li = rawLineInfo(n)
+    dest.openTag n.cursorTagId
+    if li.isValid: dest.appendLineInfo li
+    var it = n.childCursor
+    while it.hasMore:
+      copyLive(dest, it, dead, dropped)
+      skip it
+    dest.closeTag()
+
+proc dropDeadTemps(loop: var TokenBuf) =
+  ## Specializing a loop leaves the temps its test was computed from without a
+  ## reader. They are locals of the loop body, so nothing after it reads them
+  ## either. A temp is kept as a whole when one of its stores must stay.
+  var progress = true
+  while progress:
+    progress = false
+    var reads = initCountTable[SymId]()
+    var locals = initHashSet[SymId]()
+    var dead = initHashSet[SymId]()
+    let root = cursorAt(loop, 0)
+    countReads(root, reads)
+    collectLocals(root, locals)
+    for s in locals:
+      if reads.getOrDefault(s) == 0: dead.incl s
+    keepImpureStores(root, dead)
+    if dead.len > 0:
+      var live = createTokenBuf(loop.len, loop.pool, loop.tags)
+      copyLive(live, root, dead, progress)
+      loop = ensureMove(live)
+
+proc splitGuardedLoop*(c: var Unswitcher; guard, loop: Cursor; condPos: int): TokenBuf =
+  ## `(ite GUARD (stmts LOOP) .)` split on the invariant condition at `condPos`:
+  ##
+  ##   (ite COND (stmts (ite GUARD (stmts LOOP1) .)) (stmts (ite GUARD (stmts LOOP2) .)))
+  ##
+  ## Each copy sits under its own entry guard, so it is a canonical guarded
+  ## loop again. That moves COND in front of GUARD, which is fine as COND is
+  ## pure and cannot trap.
+  ##
+  ## `condPos` is from `distinctTests(c, loop)`, which must be the last thing
+  ## `c` was asked: it left `c.defs` on this loop.
+  var canon = canonCond(c, condPos)
+  let cond = cursorAt(canon, 0)
+  result = createTokenBuf(256, c.orig[].pool, c.orig[].tags)
+  result.openTag TagId(ord(IteTagId))
+  result.addSubtree cond
+  for condTrue in [true, false]:
+    var rename = initTable[SymId, string]()
+    if not condTrue: collectDefs(loop, c, rename)
+    var copy = createTokenBuf(256, c.orig[].pool, c.orig[].tags)
+    emitSpec(c, copy, loop, cond, condTrue, rename)
+    dropDeadTemps(copy)
+    result.openTag TagId(ord(StmtsTagId))
+    result.openTag TagId(ord(IteTagId))
+    result.addSubtree child0(guard)
+    result.openTag TagId(ord(StmtsTagId))
+    result.addBufferSamePool copy
+    result.closeTag()
+    result.addDotToken()
+    result.closeTag()
+    result.closeTag()
+  result.closeTag()
+
+proc applyCandidate(c: var Unswitcher; cand: Candidate): TokenBuf =
   let whileCur = cursorAt(c.orig[], cand.whilePos)
-  # The hoisted test is the CANONICAL condition: the loop's own temps do not
+  # The hoisted test is the canonical condition: the loop's own temps do not
   # exist in front of the loop, so what is emitted there is the expression they
   # were computed from. `collectLoopDefs` re-establishes this loop's def map —
   # `scanWhiles` left `c.defs` on whatever loop it looked at last.
-  collectLoopDefs(c, whileCur)
+  collectLoopDefs(c, whileCur, cand.opaque)
   var canon = canonCond(c, cand.condPos)
   let cond = cursorAt(canon, 0)
   var repl = createTokenBuf(256, c.orig[].pool, c.orig[].tags)
-  repl.openTag TagId(ord(IfTagId))
+  # A `(loop)` is the new form, and so is the `ite` that dispatches its copies.
+  let asIte = whileCur.stmtKind == LoopS
+  repl.openTag TagId(ord(if asIte: IteTagId else: IfTagId))
   block trueArm:
-    repl.openTag TagId(ord(ElifTagId))
+    if not asIte: repl.openTag TagId(ord(ElifTagId))
     repl.addSubtree cond
     repl.openTag TagId(ord(StmtsTagId))
     let empty = initTable[SymId, string]()
     emitSpec(c, repl, whileCur, cond, condTrue = true, empty)
     repl.closeTag()
-    repl.closeTag()
+    if not asIte: repl.closeTag()
   block falseArm:
-    repl.openTag TagId(ord(ElseTagId))
+    if not asIte: repl.openTag TagId(ord(ElseTagId))
     repl.openTag TagId(ord(StmtsTagId))
     var rename = initTable[SymId, string]()
     collectDefs(whileCur, c, rename)
     emitSpec(c, repl, whileCur, cond, condTrue = false, rename)
     repl.closeTag()
-    repl.closeTag()
+    if not asIte: repl.closeTag()
   repl.closeTag()
   var ps = initPatchset(c.orig)
   ps.addSubst(cand.whilePos, cursorAt(repl, 0))
@@ -656,15 +844,15 @@ proc applyCandidate(c: var Context; cand: Candidate): TokenBuf =
 
 # ── public entry ─────────────────────────────────────────────────────────────
 
-proc runUnswitch*(buf: var TokenBuf): int {.discardable.} =
+proc runUnswitch*(buf: var TokenBuf; minted: var int): int {.discardable.} =
   ## Fixpoint: unswitch one loop per round (the innermost candidate), rebuild,
-  ## rescan. Returns the number of loops unswitched.
+  ## rescan. Returns the number of loops unswitched. `minted` is the body's
+  ## `` `us `` counter, kept across pipeline rounds.
   result = 0
   var rounds = 0
-  var minted = 0
   while rounds < MaxRounds:
     inc rounds
-    var c = Context(orig: addr buf, counter: minted,
+    var c = Unswitcher(orig: addr buf, counter: minted,
                     procAddrTaken: initHashSet[SymId]())
     block:
       let root = beginRead(buf)
@@ -679,6 +867,10 @@ proc runUnswitch*(buf: var TokenBuf): int {.discardable.} =
     minted = c.counter
     buf = ensureMove(newBuf)
     inc result
+
+proc runUnswitch*(buf: var TokenBuf): int {.discardable.} =
+  var minted = 0
+  result = runUnswitch(buf, minted)
 
 # ── self-tests ───────────────────────────────────────────────────────────────
 
@@ -739,7 +931,7 @@ when isMainModule:
     doAssert unswitched(src) == canon(src)
 
   block call_in_loop_ok_for_plain_local:
-    # same loop, but the condition symbol is a LOCAL (single-dot name) whose
+    # same loop, but the condition symbol is a local (single-dot name) whose
     # address is never taken: a call cannot touch it, so the unswitch is legal.
     let got = unswitched(
       "(stmts (while (lt i.0 n.0) (stmts " &
@@ -751,7 +943,7 @@ when isMainModule:
     doAssert got.count("(while") == 2, got
 
   block call_in_loop_blocks_global_cond:
-    # a GLOBAL condition symbol (module-suffixed name) with a call in the loop:
+    # a global condition symbol (module-suffixed name) with a call in the loop:
     # the callee may assign the global directly, so decline.
     let src =
       "(stmts (while (lt i.0.M n.0.M) (stmts " &
@@ -773,7 +965,7 @@ when isMainModule:
     doAssert "`us" in got, got
 
   block loop_local_condition_left_alone:
-    # the condition reads a symbol DECLARED inside the loop (per-iteration
+    # the condition reads a symbol declared inside the loop (per-iteration
     # existence): never invariant, even though nothing `asgn`s it
     let src =
       "(stmts (while (lt i.0 n.0) (stmts " &
@@ -784,7 +976,7 @@ when isMainModule:
     doAssert unswitched(src) == canon(src)
 
   block repeated_condition_deduped:
-    # the SAME test twice in the body: unswitching once removes both
+    # the same test twice in the body: unswitching once removes both
     let got = unswitched(
       "(stmts (while (lt i.0.M n.0.M) (stmts " &
       "(if (elif (le k.0.M 14) (stmts (asgn a.0.M 1))) (else (stmts (asgn a.0.M 2)))) " &
@@ -793,9 +985,9 @@ when isMainModule:
     doAssert got.count("(le k.0.M 14)") == 1, got
 
   block chased_temp_hoisted:
-    # THE MOTIVATING SHAPE, as `nimony c`/`n` actually produce it: the test does
+    # The motivating shape, as `nimony c`/`n` actually produce it: the test does
     # not read an outer symbol, it reads a temp the loop computes from one —
-    # an inlined `s[i]`'s "is this string short?" test. Tested ONCE, but a load
+    # an inlined `s[i]`'s "is this string short?" test. Tested once, but a load
     # plus a mask plus a compare, so the cost rule qualifies it.
     let got = unswitched(
       "(stmts (while (lt i.0 n.0) (stmts " &
@@ -807,8 +999,20 @@ when isMainModule:
     doAssert got.count("(elif") == 1, got      # the hoisted one; both ifs folded
     doAssert "(dot b.0.M" in got, got          # hoisted in terms of `b`, not `x.1`
 
+  block chased_temp_hoisted_loop_form:
+    # The same shape in the rotated `(loop BODY (continue COND))` form, whose
+    # first child is the body, not a condition: the temps are defined there.
+    let got = unswitched(
+      "(stmts (loop (stmts " &
+      "(var :bytes.1 . (u 64) (dot b.0.M bytes.0.M 0)) " &
+      "(var :x.1 . (i 64) (conv (i 64) (bitand (u 64) bytes.1 255u))) " &
+      "(ite (lt 14 x.1) (stmts (asgn a.0 1)) (stmts (asgn a.0 2))) " &
+      "(asgn i.0 (add (i 64) i.0 1))) (continue (lt i.0 n.0))))")
+    doAssert got.count("(loop") == 2, got
+    doAssert "(dot b.0.M" in got, got          # hoisted in terms of `b`, not `x.1`
+
   block chased_temps_dedup_across_copies:
-    # two tests reading two DIFFERENT temps with the same defining expression:
+    # two tests reading two different temps with the same defining expression:
     # the same test, and only the canonical form says so
     let got = unswitched(
       "(stmts (while (lt i.0 n.0) (stmts " &
@@ -851,6 +1055,15 @@ when isMainModule:
       "(stmts (while (lt i.0 n.0) (stmts " &
       "(var :x.1 . (i 64) (add (i 64) i.0 1)) " &
       "(if (elif (lt 14 x.1) (stmts (asgn a.0 1))) (else (stmts (asgn a.0 2)))) " &
+      "(asgn i.0 (add (i 64) i.0 1)))))"
+    doAssert unswitched(src) == canon(src)
+
+  block chased_temp_operand_reassigned_after_definition:
+    let src =
+      "(stmts (while (lt i.0 n.0) (stmts " &
+      "(asgn b.0 (mul (i 64) a.0 3)) " &
+      "(asgn a.0 (sub (i 64) y.0 x.0)) " &
+      "(if (elif (lt b.0 50) (stmts (asgn r.0 1)))) " &
       "(asgn i.0 (add (i 64) i.0 1)))))"
     doAssert unswitched(src) == canon(src)
 

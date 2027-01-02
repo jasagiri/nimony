@@ -34,6 +34,9 @@ The result matches nimsem's `default(T)` shape for shape, which for every
 type Nim can default-construct is also the type's all-zero bit pattern —
 the one state in which a `=destroy` is a no-op, which is what makes it
 safe to store into a field whose real value has not been assigned yet.
+A default that an object type declares for a field (`x: int = f()`) is not
+used: these constructors construct no value the program asked for, so they
+must not evaluate it. The assignment that follows brings the real value.
 
 Not handled, deliberately: `openarray`/`uarray`, `varargs`, `void`,
 concepts and the meta types. None of them can be a field, so reaching one
@@ -48,10 +51,11 @@ include ".." / lib / nifprelude
 include ".." / lib / compat2
 import ".." / nimony / [nimony_model, decls, programs, typeprops, expreval,
   xints, reporters]
+import closuretypes
 
 proc addDefaultValue*(dest: var TokenBuf; typ: Cursor; info: NifLineInfo; ptrSize: int)
 
-proc bitsOf(impl: Cursor; ptrSize: int): int =
+func bitsOf(impl: Cursor; ptrSize: int): int =
   ## Width of an `(i|u|f BITS)` type. `-1` is `int`/`uint`/`float`'s
   ## "whatever the target's pointer is", spelled that way by sem because
   ## the target is not known there; here it is.
@@ -74,7 +78,7 @@ proc addSuffixedZero(dest: var TokenBuf; impl: Cursor; info: NifLineInfo;
 proc addNil(dest: var TokenBuf; typ: Cursor; info: NifLineInfo) =
   ## `(nil T)`. The type slot is not decoration: `derefs.nim` types every
   ## `nil` the frontend produces and `lengcgen` keeps it, because that is
-  ## what tells `intramodinliner` which pointer it is splicing.
+  ## what tells `inliner` which pointer it is splicing.
   dest.addParLe(NilX, info)
   dest.addSubtree typ
   dest.addParRi()
@@ -86,21 +90,14 @@ proc addDefaultField(dest: var TokenBuf; n: var Cursor; info: NifLineInfo;
                      ptrSize: int; depth: int; isUnion: bool) =
   let field = takeLocal(n, SkipFinalParRi)
   if isUnion:
-    # A union has ONE active member, and sibling designated initializers
+    # A union has a single active member, and sibling designated initializers
     # for the others would zero it back out under C's last-wins rule. So a
     # union constructor is the one that stays partial — mirroring nimsem,
     # which skips the unset members here for the same reason.
     return
   dest.addParLe(KvU, info)
   dest.addSymUse(field.name.symId, info)
-  if not field.val.isDotToken:
-    # `x: int = -1` — the field declares its own default and construction
-    # owes the reader that value, not the type's zero. Already semchecked
-    # at the type declaration, and hexer sees no generic types, so it can
-    # go out as it stands.
-    dest.addSubtree field.val
-  else:
-    addDefaultValue(dest, field.typ, info, ptrSize)
+  addDefaultValue(dest, closureValueType(field.typ), info, ptrSize)
   if depth != 0:
     dest.addIntLit(depth, info)
   dest.addParRi()
@@ -114,8 +111,7 @@ proc addDefaultFields(dest: var TokenBuf; n: var Cursor; info: NifLineInfo;
       body = sub(body) # bound the branch walk; `body` is a copy
       addDefaultField(dest, body, info, ptrSize, depth, isUnion = false)
       # With no discriminator supplied there is no branch to select, so
-      # take the first one, as nimsem's `fieldsPresentInBranch` does for
-      # its `bestBranch`. The branches overlap in storage; filling more
+      # take the first one. The branches overlap in storage; filling more
       # than one would have them overwrite each other.
       var branch = default(Cursor)
       while body.hasMore:
@@ -202,22 +198,22 @@ proc addDefaultValue*(dest: var TokenBuf; typ: Cursor; info: NifLineInfo; ptrSiz
   of MutT, LentT:
     # `var T` / `lent T` is a pointer in Leng, and naturally so — `var array[8,
     # char]` is `(ptr array)`. A VIEW is the one exception, and it is forced
-    # rather than chosen: a view IS the reference, so `var` adds no indirection
-    # and there is nothing for a pointer to point AT. `openArrays.scratch`
+    # rather than chosen: a view is the reference itself, so `var` adds no indirection
+    # and there is nothing for a pointer to point at. `openArrays.scratch`
     # returns `var openArray[char]` built by `toOpenArray(buf, …)` — the two
     # words are constructed in the callee and have no storage of their own, so
     # a `ptr openArray` return would name a temporary. `lengcgen.trType`'s
-    # `isViewType` arm is where that is decided (it drops the `ptr` it was
+    # `varIsTheView` arm is where that is decided (it drops the `ptr` it was
     # about to write), and this consults the same predicate.
     #
     # The two must agree because they are one decision made twice. `(nil T)` is
-    # a nil POINTER (`doc/tags.md`), so `(nil (mut <view>))` lowers to a nil
+    # a nil pointer (`doc/tags.md`), so `(nil (mut <view>))` lowers to a nil
     # against a two-word struct — malformed Leng that only C's `.field = 0`
     # meaning `{0}` hid. arkham rejects it, which is how it surfaced: a
     # `var openArray` temp in a `.passive` proc becomes a coroutine-frame field
     # and this is the constructor for that frame.
     var base = impl.childCursor
-    if isViewType(base):
+    if varIsTheView(base):
       addDefaultValue(dest, base, info, ptrSize)
     else:
       addNil(dest, typ, info)

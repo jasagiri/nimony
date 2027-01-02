@@ -2,7 +2,7 @@
 ## every parallel-safe test in the tree ends up in one saturated pool.
 ##
 ## A directory describes how it is tested with two optional files:
-##   setup.nim     — a custom runner program that OWNS the directory (and its
+##   setup.nim     — a custom runner program that owns the directory (and its
 ##                   subtree): hastur compiles+runs it, passes context on argv,
 ##                   and takes its exit code as the verdict. This is the escape
 ##                   hatch for suites that aren't "a folder of inputs" (boot,
@@ -15,8 +15,8 @@
 ## directory's own `.nim` files (category from its `hastur.mode`) and recursion
 ## continues.
 
-import std / [syncio, os, osproc, strutils, times, algorithm]
-import context, counters, category, joined, nativelist, parallel, runner, coverage
+import std / [syncio, os, osproc, strutils, times, algorithm, math]
+import context, counters, category, joined, parallel, runner, coverage
 
 var walkBuiltAll = false
   ## A `setup.hastur` of this walk ran a plain `build` (= `build all`): the
@@ -27,7 +27,7 @@ const CoveredByBuildAll = ["nimony", "nifler", "nifler2", "lengc",
                            "shoggoth", "niflink", "nifmake", "validator",
                            "dagon", "pnak"]
   ## `build <x>` targets that `build all` always builds (arkham and nifasm only
-  ## when `../nativenif` is there, so they are not listed).
+  ## on a 64-bit host, so they are not listed).
 
 proc runSetupHastur*(dir: string) =
   ## Prep step for a built-in-runner directory: run each line of
@@ -92,12 +92,12 @@ proc setupDirCmd*(dir: string; overwrite: bool; forward: string) =
     quit "FAILURE: Some tests failed."
 
 type WalkPlan = object
-  ## Accumulated during the tree walk so the run phase can drive ONE
+  ## Accumulated during the tree walk so the run phase can drive a single
   ## saturated parallel pool instead of one pool per directory. The old
   ## walk ran each leaf directory to completion before starting the next,
   ## so every directory boundary was a hard pool barrier (N-1 cores idle on
-  ## its tail test) plus a fresh `warmupSharedCache` spawn. Flattening every
-  ## parallel-safe file into a single queue pays warmup/prebuild once and
+  ## its tail test) plus a fresh shared-object prebuild. Flattening every
+  ## parallel-safe file into a single queue pays the prebuild once and
   ## keeps the pool full across the whole run — the win is largest where
   ## process spawns are expensive (Windows CI).
   parItems: seq[WorkItem]            # parallel-safe units of work, flattened
@@ -126,8 +126,7 @@ proc collectTests*(c: var TestCounters; plan: var WalkPlan; dir, forward: string
     # suites were half the wall time of `hastur all`. Otherwise (a suite named
     # directly, or a serial run) it runs right here and may build what it needs.
     if not isRoot and parallelJobs > 1 and (skipBuild or walkBuiltAll):
-      plan.parItems.add WorkItem(path: dir, setup: true, weight: 1,
-                                 noPrefill: true)
+      plan.parItems.add WorkItem(path: dir, setup: true, weight: 1)
     else:
       runSetupNimDir(c, dir, forward, overwrite)
     return
@@ -155,32 +154,23 @@ proc collectTests*(c: var TestCounters; plan: var WalkPlan; dir, forward: string
         quit "FAILURE: " & dir & " groups test suites (" & s &
              " is one) but also holds test files:\n  " & strays.join("\n  ") &
              "\nMove them into a suite directory — left here they hide the whole tree."
-    # Leaf test directory: gather its own `.nim` files and do NOT descend.
+    # Leaf test directory: gather its own `.nim` files and do not descend.
     # Nested dirs here (`deps/`, `imp/`, `system/`, …) hold import fixtures
     # pulled in by those tests, not standalone tests — the old per-category
     # runner never entered them either.
     if parallelJobs > 1 and canRunParallel(cat):
-      # The directory's plain tests become ONE unit (a `joined` worker compiles
+      # The directory's plain tests become a single unit (a `joined` worker compiles
       # them into a single program); whatever cannot be joined stays a unit of
       # its own. Both kinds go into the same flat queue.
       let members = joinMembers(dir, cat, overwrite)
       let joined = members.len >= MinJoinGroup
       if joined:
-        # Mirrors `joinedTest`'s own all-or-nothing rule, so the prefill the
-        # parent hands the worker is the one the worker will want.
-        var groupNative = nativeJoinable(dir)
-        if groupNative:
-          for f in members:
-            if not walkUsesNative(f, cat): groupNative = false; break
-        plan.parItems.add WorkItem(path: dir, joined: true, weight: members.len,
-                                   native: groupNative)
+        plan.parItems.add WorkItem(path: dir, joined: true, weight: members.len)
       for x in walkDir(dir):
         if x.kind == pcFile and x.path.endsWith(".nim") and
            not isGeneratedTestFile(x.path) and
            not (joined and joinable(x.path, cat)):
-          plan.parItems.add WorkItem(path: x.path, weight: 1,
-                                     native: walkUsesNative(x.path, cat),
-                                     noPrefill: not prefillable(cat))
+          plan.parItems.add WorkItem(path: x.path, weight: 1)
     else:
       # A serial (`--jobs:1`) run keeps the in-process `testFile` path, where
       # `Basics`/`Compat` reset the one shared `nimcache/` around their loop.
@@ -189,6 +179,42 @@ proc collectTests*(c: var TestCounters; plan: var WalkPlan; dir, forward: string
     # Pure grouping directory (e.g. `tests/`, `tests/nimony/`): recurse.
     sort subs
     for s in subs: collectTests(c, plan, s, forward, overwrite, isRoot = false)
+
+proc shardCost(it: WorkItem): int =
+  ## What an item is guessed to cost, for splitting the walk into shards. It
+  ## must come from the tree alone: every shard computes the split on its own
+  ## runner, and the recorded times in `nimcache_static/` differ per machine,
+  ## so using them could drop an item or run it twice. A joined group costs
+  ## about a second a member (tests/nimony/stdlib, 136 members: ~200s); a
+  ## `setup.nim` suite is a build of its own (incremental, hastur: 40-60s).
+  if it.setup: 40 else: it.weight
+
+proc keepShard(plan: var WalkPlan) =
+  ## Keep only this run's share of `plan`. Longest-processing-time-first:
+  ## the items, most expensive first and tied by path, each go to the
+  ## cheapest shard so far, so the long poles land on different runners.
+  if shardCount <= 1: return
+  var items = plan.parItems
+  sort items, proc (a, b: WorkItem): int =
+    result = cmp(shardCost(b), shardCost(a))
+    if result == 0: result = cmp(a.path, b.path)
+  var load = newSeq[int](shardCount)
+  plan.parItems.setLen 0
+  for it in items:
+    var s = 0
+    for i in 1 ..< shardCount:
+      if load[i] < load[s]: s = i
+    load[s] += shardCost(it)
+    if s == shardIndex - 1: plan.parItems.add it
+  # A `--jobs:1` run's serial directories have no cost estimate; deal them out
+  # in turn.
+  var serial: seq[(string, Category)] = @[]
+  for i, d in plan.serialDirs:
+    if i mod shardCount == shardIndex - 1: serial.add d
+  plan.serialDirs = serial
+  echo "[shard ", shardIndex, "/", shardCount, "] ", plan.parItems.len,
+    " of ", items.len, " work items, estimated cost ", load[shardIndex - 1],
+    " of ", sum(load)
 
 proc walkRoots*(roots: openArray[string]; forward: string; overwrite: bool) =
   ## Run one or more test trees, accumulating into shared counters and
@@ -200,6 +226,7 @@ proc walkRoots*(roots: openArray[string]; forward: string; overwrite: bool) =
   for r in roots:
     if not dirExists(r): quit "FAILURE: not a directory: " & r
     collectTests(c, plan, r, forward, overwrite, isRoot = true)
+  keepShard plan
   # Serial suites first: `Basics`/`Compat` wipe the whole `nimcache/`, which
   # would delete the pool's per-test cache dirs if it ran afterwards. They
   # finish and reset the cache, then the single flat pool populates it.

@@ -2,18 +2,14 @@ import std/[assertions, fenv]
 import std/math/common
 export common
 
-when defined(nimNativeIo):
-  import std/math/frexp
-  import std/math/rounding
-  import std/math/power
-  import std/math/exponential
-  import std/math/trig
-  import std/math/hyperbolic
-  import std/math/special
-  export frexp, rounding, power, exponential, trig, hyperbolic, special
-else:
-  import std/math/cmath
-  export cmath
+import std/math/frexp
+import std/math/rounding
+import std/math/power
+import std/math/exponential
+import std/math/trig
+import std/math/hyperbolic
+import std/math/special
+export frexp, rounding, power, exponential, trig, hyperbolic, special
 
 func almostEqual*[T: SomeFloat](x, y: T; unitsInLastPlace: int = 4): bool {.
     untyped.} =
@@ -57,6 +53,20 @@ func log*[T: SomeFloat](x, base: T): T {.untyped.} =
     assert log(8.0, -2.0).isNaN
 
   ln(x) / ln(base)
+
+func round*[T: float32|float64](x: T; places: int): T {.untyped.} =
+  ## Rounds `x` to `places` decimal digits; a negative `places` rounds to
+  ## tens, hundreds, ... The result carries binary floating-point error, so
+  ## it is not always the nearest float to the decimal it stands for.
+  runnableExamples:
+    assert round(3.14159, 2) == 3.14
+    assert round(1234.5, -2) == 1200.0
+
+  if places == 0:
+    result = round(x)
+  else:
+    let mult = pow(T(10), T(places))
+    result = round(x * mult) / mult
 
 func `^`*[T: SomeNumber and Arithmetic](x: T; y: Natural): T =
   ## Computes `x` to the power of `y`.
@@ -128,9 +138,13 @@ func splitDecimal*[T: SomeFloat and FloatArithmetic and HasDefault](x: T): tuple
     assert splitDecimal(5.25) == (intpart: 5.0, floatpart: 0.25)
     assert splitDecimal(-2.73) == (intpart: -2.0, floatpart: -0.73)
   result = default(tuple[intpart: T, floatpart: T])
+  if classify(x) in {fcInf, fcNegInf}:   # modf: (±inf, ±0), not inf - inf
+    result.intpart = x
+    result.floatpart = copySign(T(0), x)
+    return
   var absolute = abs(x)
   result.intpart = floor(absolute)
   result.floatpart = absolute - result.intpart
-  if x < T(0):
+  if signbit(x):   # not x < 0: -0.0 keeps its sign, as modf
     result.intpart = -result.intpart
     result.floatpart = -result.floatpart

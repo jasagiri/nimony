@@ -26,7 +26,7 @@ func rotl(x: uint32; n: int): uint32 {.inline.} =
   (x shl n) or (x shr (32 - n))
 
 func load32le(b: openArray[byte]; o: int): uint32 {.inline,
-    requires: o >= 0 and o + 3 < b.len.} =
+    requires: o >= 0 and o < b.len - 3.} =
   uint32(b[o]) or (uint32(b[o+1]) shl 8) or (uint32(b[o+2]) shl 16) or
     (uint32(b[o+3]) shl 24)
 
@@ -87,7 +87,11 @@ func chachaBlock*(key: ChaChaKey; counter: uint32; nonce: ChaChaNonce;
 func chacha20Xor*(key: ChaChaKey; counter: uint32; nonce: ChaChaNonce;
                   data: var openArray[byte]) =
   ## Encrypts (or, identically, decrypts) `data` in place with the keystream
-  ## starting at block `counter`.
+  ## starting at block `counter`. The 32-bit block counter is all one
+  ## (key, nonce) pair has: `data` longer than the blocks left before it would
+  ## wrap is a bug in the caller and stops the program, because past the wrap
+  ## the keystream repeats -- from block 0, which the AEAD uses as the
+  ## Poly1305 key.
   var ks = default(array[64, byte])
   var ctr = counter
   var pos = 0
@@ -98,6 +102,9 @@ func chacha20Xor*(key: ChaChaKey; counter: uint32; nonce: ChaChaNonce;
       data[pos] = data[pos] xor ks[j]
       inc pos
       inc j
+    if ctr == high(uint32) and pos < data.len:
+      {.cast(noSideEffect).}:
+        panic "chacha20: data too long for one nonce (block counter wraps)\n"
     ctr = ctr + 1'u32
 
 # --------------------------------------------------------------- Poly1305 ---
@@ -115,7 +122,7 @@ when defined(nimNativeBackend) and defined(amd64):
       buf: array[16, byte]
       bufLen: range[0..15]
 
-  func le64at(b: openArray[byte]; o: int): uint64 {.requires: o >= 0 and o + 7 < b.len.} =
+  func le64at(b: openArray[byte]; o: int): uint64 {.requires: o >= 0 and o < b.len - 7.} =
     result = uint64(b[o]) or (uint64(b[o+1]) shl 8) or (uint64(b[o+2]) shl 16) or
       (uint64(b[o+3]) shl 24) or (uint64(b[o+4]) shl 32) or (uint64(b[o+5]) shl 40) or
       (uint64(b[o+6]) shl 48) or (uint64(b[o+7]) shl 56)
@@ -247,7 +254,7 @@ else:
 
   func padTo16(p: var Poly1305) =
     ## The AEAD pads each part with zeros to a whole block. Flushing the partial
-    ## block as a FULL block (hibit set, zeros after) is exactly that.
+    ## block as a full block (hibit set, zeros after) is exactly that.
     if p.bufLen > 0:
       var n: int = p.bufLen
       while n < 16:
@@ -345,10 +352,16 @@ func aeadTag(key: ChaChaKey; nonce: ChaChaNonce;
   p.update(le64(uint64(ciphertext.len)))
   result = p.finish()
 
+const
+  MaxAeadData* = (1'i64 shl 32 - 1) * 64
+    ## The most bytes one (key, nonce) pair can seal (RFC 8439 §2.8's P_MAX):
+    ## the data blocks are counted from 1 up to `high(uint32)`.
+
 func chacha20Poly1305Seal*(key: ChaChaKey; nonce: ChaChaNonce;
                            aad: openArray[byte]; data: var openArray[byte]): Poly1305Tag =
   ## Encrypts `data` in place and returns the tag that authenticates it
-  ## together with `aad`.
+  ## together with `aad`. At most `MaxAeadData` bytes; more is a bug that
+  ## stops the program (see `chacha20Xor`).
   chacha20Xor(key, 1'u32, nonce, data)
   result = aeadTag(key, nonce, aad, data)
 
@@ -357,7 +370,9 @@ func chacha20Poly1305Open*(key: ChaChaKey; nonce: ChaChaNonce;
                            tag: openArray[byte]): bool =
   ## Checks `tag` and, only if it is right, decrypts `data` in place. On
   ## `false` the ciphertext is left untouched: nothing derived from an
-  ## unauthenticated message ever reaches the caller.
+  ## unauthenticated message ever reaches the caller. More than
+  ## `MaxAeadData` bytes cannot have been sealed and are refused.
+  if int64(data.len) > MaxAeadData: return false
   let expected = aeadTag(key, nonce, aad, data)
   if not constantTimeEquals(expected, tag): return false
   chacha20Xor(key, 1'u32, nonce, data)

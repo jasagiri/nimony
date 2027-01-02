@@ -7,8 +7,9 @@ when defined(windows):
   echo "fd-less ops nops=1 timers=2"
   echo "connect ok res=0"
   echo "connect refused neg=true"
+  echo "sleepAsync done=8 early=0"
 else:
-  import std / [ioring, assertions, syncio]
+  import std / [ioring, assertions, atomics, syncio, threadpool]
   import std/posix/posix
 
   const
@@ -144,7 +145,7 @@ else:
   block connectWorks:
     # A real non-blocking connect through the ring, to a listener we own.
     # Port 0: the kernel picks, so a parallel run cannot collide with us.
-    let lfd = listenTcp(0'u16)
+    let lfd = try: listenTcp(0'u16) except ErrorCode: quit "listen failed"
     let port = boundPort(lfd)
     assert port != 0'u16, "no port was bound"
     let s = socketNonBlocking()
@@ -162,7 +163,7 @@ else:
     # Nothing is listening: the ring must report the errno, not a bare -1, and
     # not hang until the deadline.
     # A port nothing is listening on: bind one, learn its number, close it.
-    let probe = listenTcp(0'u16)
+    let probe = try: listenTcp(0'u16) except ErrorCode: quit "listen failed"
     let deadPort = boundPort(probe)
     closeFd(probe)
     let s = socketNonBlocking()
@@ -178,5 +179,22 @@ else:
     assert c.result < 0, "a refused connect must report the error"
     echo "connect refused neg=true"
     closeFd(s)
+
+  var sleepsDone = 0
+  var sleepsEarly = 0
+
+  proc sleeper(ms: int) {.passive.} =
+    let dl = afterMs(ms)
+    sleepAsync(dl)
+    if monoNow() < dl: atomicInc(sleepsEarly)
+    atomicInc(sleepsDone)
+
+  block sleepAsyncParks:
+    for i in 0 ..< 6: submit(delay(sleeper(10 + 10 * i)))
+    submit(delay(sleeper(-5)))   # already passed
+    sleeper(20)                  # a regular proc's call waits for the end
+    while atomicLoad(sleepsDone) < 8:
+      if not poolHelp(): discard reactorPoll(1)
+    echo "sleepAsync done=", sleepsDone, " early=", sleepsEarly
 
 {.feature: "assumeSync".}  # test program: globals shared freely

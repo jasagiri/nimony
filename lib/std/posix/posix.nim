@@ -5,9 +5,13 @@
 ##
 ## Every binding is header-free: types and constants are ABI transcriptions
 ## (see linux/, macos/, freebsd/, and illumos/) and procs bind real libc/kernel symbols.
-## `-d:useLibc` changes which allocator and stdio implementation the
-## stdlib uses, never which declarations exist.
+## `-d:useLibc` changes which allocator the stdlib uses, never which
+## declarations exist.
 ## ABI declarations are checked by tests/nimony/stdlib/tposixabi.nim.
+
+when defined(haiku):
+  # On Haiku wait4 lives in libbsd
+  {.passL: "-lbsd".}
 
 # Workaround https://github.com/nim-lang/nimony/issues/985
 when defined(posix):
@@ -30,6 +34,12 @@ when defined(posix):
     FileHandle* = cint
     SocketHandle* = cint
     Pid* = cint  ## pid_t
+    Uid* = cuint  ## uid_t
+    Gid* = cuint  ## gid_t
+    PollFd* {.pure.} = object ## struct pollfd
+      fd*: cint
+      events*: cshort
+      revents*: cshort
 
   # Private includes preserve the public namespace and type identity.
   # Order: foundations, OS constants/layouts, shared helpers, OS operations.
@@ -61,9 +71,9 @@ when defined(posix):
     ## operations such as open/stat/fork; linux/arm64/raw implements them
     ## using the available *at/*2/clone calls.
     ##
-    ## `nimNoLibc`, NOT `nimNativeIo`: the C backend still LINKS libc, so
-    ## there open/stat are real symbols. Using nimNativeIo here would emit
-    ## newfstatat calls, which glibc does not export under that name.
+    ## `nimNoLibc`: the C backend still links libc, so there open/stat are
+    ## real symbols. Raw bindings there would emit newfstatat calls, which
+    ## glibc does not export under that name.
 
   const freebsdRaw* = defined(freebsd) and defined(nimNoLibc)
     ## FreeBSD freestanding bindings use raw syscalls; nifasm normalizes
@@ -82,7 +92,9 @@ when defined(posix):
   # GCC treats POSIX functions like execve as builtins and diagnoses pointer
   # qualifier differences in our header-free bindings despite identical ABI
   # (nim-lang/nimony#2148). Clang has no such warning, so guard this to GCC.
-  when defined(gcc):
+  # On macOS, iOS and Android the default `gcc` command is commonly a clang
+  # alias; clang rejects the GCC-only flag with `-Wunknown-warning-option`.
+  when defined(gcc) and not (defined(osx) or defined(ios) or defined(android)):
     {.passC: "-Wno-builtin-declaration-mismatch".}
 
   proc fcntl*(a1: cint, a2: cint): cint {.varargs, importc: "fcntl", sideEffect.}
@@ -91,21 +103,21 @@ when defined(posix):
   # Header macros reimplemented from the file-type bits, identical across
   # the supported ABIs.
   template fileType(m: Mode): uint32 = uint32(m) and 0o170000'u32 # S_IFMT
-  proc S_ISBLK*(m: Mode): bool = fileType(m) == 0o060000'u32
-  proc S_ISCHR*(m: Mode): bool = fileType(m) == 0o020000'u32
-  proc S_ISDIR*(m: Mode): bool = fileType(m) == 0o040000'u32
-  proc S_ISFIFO*(m: Mode): bool = fileType(m) == 0o010000'u32
-  proc S_ISREG*(m: Mode): bool = fileType(m) == 0o100000'u32
-  proc S_ISLNK*(m: Mode): bool = fileType(m) == 0o120000'u32
-  proc S_ISSOCK*(m: Mode): bool = fileType(m) == 0o140000'u32
+  func S_ISBLK*(m: Mode): bool = fileType(m) == 0o060000'u32
+  func S_ISCHR*(m: Mode): bool = fileType(m) == 0o020000'u32
+  func S_ISDIR*(m: Mode): bool = fileType(m) == 0o040000'u32
+  func S_ISFIFO*(m: Mode): bool = fileType(m) == 0o010000'u32
+  func S_ISREG*(m: Mode): bool = fileType(m) == 0o100000'u32
+  func S_ISLNK*(m: Mode): bool = fileType(m) == 0o120000'u32
+  func S_ISSOCK*(m: Mode): bool = fileType(m) == 0o140000'u32
 
   # C size_t must not be declared as int when another binding includes
   # sys/mman.h in the same C unit.
   proc munmap*(a1: nil pointer, a2: csize_t): cint {.importc: "munmap".}
 
   # errno is libc's: a freestanding build has none, and every raw call returns
-  # its error as -errno instead (`pcall`). The C backend still links libc even
-  # with nimNativeIo, and libc writes its own errno slot.
+  # its error as -errno instead (`pcall`). The C backend still links libc, and
+  # libc writes its own errno slot.
   when not rawSyscalls:
     when defined(osx):
       include "macos/errno"
@@ -145,15 +157,15 @@ when defined(posix):
   proc realpath*(path, resolved: cstring): cstring {.importc: "realpath", sideEffect.}
 
   # Platform operations depend on the shared pcall/errno helpers above.
-  # A single FIXED-ARITY `open` with a defaulted `mode`. A `varargs` form would
+  # A single fixed-arity `open` with a defaulted `mode`. A `varargs` form would
   # be monomorphized by sem into separate 2- and 3-argument variants that both
-  # `importc "open"` — and `nimony n` lowers each importc syscall to ONE
+  # `importc "open"` — and `nimony n` lowers each importc syscall to a single
   # register-signature stub keyed by the C name, so two different arities would
   # collapse to a single stub and the shorter call would leave a declared arg
   # unbound. With a default, `open(fc, flags)` and `open(fc, flags, mode)` are
-  # the SAME 3-arg call (the kernel ignores `mode` unless O_CREAT is set).
+  # the same 3-arg call (the kernel ignores `mode` unless O_CREAT is set).
   #
-  # On i386 every symbol that touches a 64-bit `Off` binds the glibc LFS
+  # On i386 and 32-bit ARM every symbol that touches a 64-bit `Off` binds the LFS
   # variant (`open64`/`stat64`/...): the plain names there speak the legacy
   # 32-bit-off_t ABI, and our `Off` is int64 on every architecture.
   # Directory entry type constants shared by the supported ABIs.
@@ -198,19 +210,19 @@ when defined(posix):
 
   when not defined(illumos):
     # sys/wait.h status macros, reimplemented natively.
-    proc WEXITSTATUS*(s: cint): cint = (s and 0xff00) shr 8
-    proc WTERMSIG*(s: cint): cint = s and 0x7f
-    proc WSTOPSIG*(s: cint): cint = WEXITSTATUS(s)
-    proc WIFEXITED*(s: cint): bool = WTERMSIG(s) == 0
-    proc WIFSTOPPED*(s: cint): bool = (s and 0xff) == 0x7f
+    func WEXITSTATUS*(s: cint): cint = (s and 0xff00) shr 8
+    func WTERMSIG*(s: cint): cint = s and 0x7f
+    func WSTOPSIG*(s: cint): cint = WEXITSTATUS(s)
+    func WIFEXITED*(s: cint): bool = WTERMSIG(s) == 0
+    func WIFSTOPPED*(s: cint): bool = (s and 0xff) == 0x7f
     when defined(freebsd):
       # FreeBSD reports a continued child as SIGCONT, not a terminating signal.
-      proc WIFCONTINUED*(s: cint): bool = s == SIGCONT
-      proc WIFSIGNALED*(s: cint): bool =
+      func WIFCONTINUED*(s: cint): bool = s == SIGCONT
+      func WIFSIGNALED*(s: cint): bool =
         WTERMSIG(s) != 0x7f and WTERMSIG(s) != 0 and s != SIGCONT
     else:
-      proc WIFSIGNALED*(s: cint): bool = (cast[int8]((s and 0x7f) + 1) shr 1) > 0
-      proc WIFCONTINUED*(s: cint): bool = s == WCONTINUED
+      func WIFSIGNALED*(s: cint): bool = (cast[int8]((s and 0x7f) + 1) shr 1) > 0
+      func WIFCONTINUED*(s: cint): bool = s == WCONTINUED
 
   # Use plain C char for execve's char** (cstring uses unsigned char*).
   type CChar* {.importc: "char", nodecl.} = int8
@@ -229,6 +241,39 @@ when defined(posix):
       wait4(pid, status, options, nil)
   proc kill*(pid: Pid; sig: cint): cint {.importc: "kill", sideEffect.}
   proc setpgid*(pid, pgid: Pid): cint {.importc: "setpgid", sideEffect.}
+  proc getuid*(): Uid {.importc: "getuid", sideEffect.}
+  proc geteuid*(): Uid {.importc: "geteuid", sideEffect.}
+  const
+    F_OK* = cint(0)
+    R_OK* = cint(4)
+    W_OK* = cint(2)
+    X_OK* = cint(1)
+  when not linuxA64Raw:
+    proc access*(path: cstring; mode: cint): cint {.importc: "access", sideEffect.}
+  # On linuxA64Raw, `access` is the `faccessat` wrapper in linux/arm64/raw.
+  proc getgid*(): Gid {.importc: "getgid", sideEffect.}
+  proc getegid*(): Gid {.importc: "getegid", sideEffect.}
+  const
+    LOCK_SH* = cint(1)
+    LOCK_EX* = cint(2)
+    LOCK_NB* = cint(4)
+    LOCK_UN* = cint(8)
+  proc flock*(fd: cint; operation: cint): cint {.importc: "flock", sideEffect.}
+  proc getsockopt*(a1: SocketHandle; a2, a3: cint; a4: pointer;
+                   a5: ptr SockLen): cint {.importc: "getsockopt", sideEffect.}
+  proc setsockopt*(a1: SocketHandle; a2, a3: cint; a4: pointer;
+                   a5: SockLen): cint {.importc: "setsockopt", sideEffect.}
+  const
+    POLLIN* = cshort(0x0001)
+    POLLPRI* = cshort(0x0002)
+    POLLOUT* = cshort(0x0004)
+    POLLERR* = cshort(0x0008)
+    POLLHUP* = cshort(0x0010)
+    POLLNVAL* = cshort(0x0020)
+  when not linuxA64Raw:
+    proc poll*(fds: ptr PollFd; nfds: cuint; timeout: cint): cint {.
+      importc: "poll", sideEffect.}
+  # On linuxA64Raw, `poll` is the `ppoll` wrapper in linux/arm64/raw.
   proc exitnow*(status: cint) {.importc: "_exit", noreturn.}
   proc read*(fildes: cint; buf: pointer; nbyte: int): int {.importc: "read", sideEffect.}
   proc write*(fildes: cint; buf: pointer; nbyte: int): int {.importc: "write", sideEffect.}

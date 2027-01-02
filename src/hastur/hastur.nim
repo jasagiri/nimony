@@ -1,7 +1,7 @@
 ## Hastur - Tester tool for Nimony and its related subsystems (Leng etc).
 ## (c) 2024-2025 Andreas Rumpf
 ##
-## This module is the COMMAND LINE — the usage text, the option parsing and the
+## This module is the command line — the usage text, the option parsing and the
 ## dispatch. Everything it dispatches to lives in a sibling module here in
 ## `src/hastur/`, and `kit.nim` re-exports that surface for a test directory's
 ## `setup.nim` custom runner.
@@ -16,8 +16,8 @@ when defined(windows):
 import std / [assertions, parseopt, strutils, os, osproc]
 
 import context, category, joined, nativelist, runner, walk, builders, deps,
-       tiers, boot, native, record, bugcmd, gitcmds, wasmdiff, parallel
-import install
+       tiers, boot, native, record, bugcmd, gitcmds, wasmdiff
+import install, package
 import ".." / lib / nimversion
 
 const
@@ -32,10 +32,8 @@ Commands:
                        `nifbench` is the NIF micro-benchmark suite (bench/),
                        built with host Nim so it can be compared against the same
                        source built by `nimony c` and `nimony n`.
-                       `all` builds arkham + nifasm too when the sibling
-                       `../nativenif` is checked out, and says so when it is not;
-                       `native` (arkham + nifasm + shoggoth) asks for them by
-                       name and errors out instead.
+                       `all` builds arkham + nifasm too on a 64-bit host;
+                       `native` (arkham + nifasm + shoggoth) rebuilds only them.
   tiers [native]       compile every module on the bootstrap list with nimony.
                        `native` uses `nimony n` (arkham + nifasm) instead of
                        `nimony c`: the list is a walk of the bootstrap DAG from
@@ -53,10 +51,11 @@ Commands:
                        fixed number of self-compile passes and leaves the
                        results in place — nothing is installed back to
                        `bin/`. Extra args are forwarded to every
-                       `nimony c` invocation. With `../nativenif` checked
-                       out, every stage also compiles the web back end
-                       (`jorogumo`, JS + wasm) so it keeps building with
-                       Nimony; it joins the stage comparison from stage 1.
+                       `nimony c` invocation. On a 64-bit host every stage
+                       also compiles the back-end tools (jorogumo,
+                       arkham, nifasm, ghast) into `binN/nativenif/` so they
+                       keep building with Nimony; they join the stage
+                       comparison from stage 1.
                        Every stage is compiled with `-d:release` by default
                        (the wider test: shoggoth + the `when defined(release)`
                        paths). `--no-release` boots at the default opt level.
@@ -83,14 +82,16 @@ Commands:
                        (`lib/std/system/valgrind.nim`) describes the heap
                        truthfully rather than plausibly. Linux/AArch64 for now,
                        which is where `VgClientRequest` has a lowering.
-  native               run the curated native-backend regression set through
-                       `nimony n` (arkham + nifasm, from the sibling
-                       `../nativenif` checkout). See `NativeTestDirs`/`Files`.
+  native [files]       run the native-backend regression set through
+                       `nimony n` (arkham + nifasm), in parallel (`--jobs`, default
+                       every core). On Linux amd64 that is every plain test
+                       minus the C-pinned ones and `NativeBlacklistLinuxX64`;
+                       elsewhere the `NativeTestDirs`/`Files` whitelist. With
+                       files: just those.
   wasmdiff             differential harness: run every `tests/ithaqua/*.nim`
                        through BOTH the native backend (arkham, the oracle)
                        and the wasm backend (`jorogumo w`) and require matching
-                       stdout + exit code. Needs the sibling `../nativenif`
-                       and `node` on PATH.
+                       stdout + exit code. Needs `node` on PATH.
   lengc                 run Leng tests.
   test <file>/<dir>    run a single test <file>, or a flat <dir> of tests.
   joined <dir>         run <dir>'s joinable tests as ONE program (see
@@ -101,13 +102,6 @@ Commands:
                        If no file is provided `bug.nim` is used.
   rep                  repeat the last failing tool command from the session.
   record <file> <tout> track the results to make it part of the test suite.
-  update deps          re-pin `src/nativenif.commit` — the sibling nativenif
-                       commit arkham and nifasm are built from — to whatever
-                       `../nativenif` currently has checked out. Every other
-                       command PUTS nativenif on that commit before building
-                       it (a dirty nativenif tree is left alone, with a
-                       warning). The file is read at run time; an empty or
-                       absent one means "build whatever is checked out".
   update parser        re-pin `src/nifler/nimparser/upstream.commit` — Nim's
                        own `compiler/parser.nim`, which nifler parses `.nim`
                        source with — to the tip of nim-lang/Nim `devel`, and
@@ -119,9 +113,26 @@ Commands:
                        prepend the toolchain dirs to `$PATH` for the current
                        shell. On Windows, also download MinGW+LLVM (gcc,
                        clang, lld) and Nim's DLL deps into `external/`.
+                       In an installed release: make it the default.
+  install <version|latest>
+                       make that release the default, downloading it first if
+                       it is not installed. Releases are in `$NIMONY_ROOT` or
+                       `~/nimony-releases`; an installed one uses the
+                       directory it is in.
+  package [dir]        pack `bin/` and the files it needs as a release archive
+                       plus `.sha256` into `dir` (default: `.`), next to a copy
+                       of hastur for the install scripts. Run by CI for every
+                       tag that `publish_release` pushes.
   clean                remove all generated files.
   sync [new-branch]    delete current branch and pull the latest
                        changes from remote. Optionally creates a new branch.
+  publish_release [version]
+                       tag `master` with the version in `doc/version.md` and
+                       push the tag. Bump and commit `doc/version.md` first;
+                       this only checks it: `major.minor.patch` with an even
+                       `patch` (odd = in development), `major + minor + 2020`
+                       is the current year, newer than every existing tag.
+                       `version`, if given, must match the file.
 
 Arguments are forwarded to the Nimony compiler.
 
@@ -129,8 +140,7 @@ Options:
   --overwrite           overwrite the selected test results. Implies
                         `--joined:off`: a golden is regenerated from the test
                         running on its own. A plain test that prints without
-                        an `.output` file gets one written here — that is what
-                        makes it joinable.
+                        an `.output` file fails; here it gets one written.
   --ast                 track the contents of the AST too
   --codegen             track the contents of the code generator too
   --version             show the version
@@ -145,6 +155,10 @@ Options:
                         `boot` it additionally compiles the bootstrapped
                         nimony's own output with --opt:speed
   --jobs:N|auto         run up to N tests in parallel (auto = #cores)
+  --parallelBuild:N     run at most N build processes at once: caps hastur's
+                        concurrent tool builds and is passed on to every
+                        `nim c` / `nimony` it runs (0, the default = one per
+                        core). For hosts that kill busy builds (Termux)
   --joined:on|off       compile a directory's plain tests into ONE program
                         (default on) instead of one per test. Most of a test's
                         cost is the process tree behind it — nifler, nimsem,
@@ -163,7 +177,6 @@ Options:
                         (implies --no-build). Binaries not found there are
                         looked up on `$PATH`.
   --no-build            skip the setup.hastur prep step during the tree walk
-  --prefill:DIR         (pool worker) seed --cachedir from the warmup cache DIR
   --scratch             (pool worker) --cachedir is private: start it empty and
                         delete it again when the work item passed
   --skip:DIR            leave DIR out of the tree walk (repeatable). For
@@ -171,6 +184,10 @@ Options:
                         passes `--skip:tests/boot` while a second job runs
                         `hastur tests/boot`. Unlike `hastur.mode = skip` this
                         does not change what a plain local run covers.
+  --shard:I/N           run only shard I (1-based) of N of the tree walk. Every
+                        shard walks the same tree and splits it the same way,
+                        so N runners with I = 1..N cover it exactly once. For
+                        splitting the slowest CI row across runners.
   --native-debug        build arkham + nifasm unoptimized (they default to
                         -d:release); for `-d:arkhamDbgSym` / gdb toolchain work
   --boot-backend:auto|c|native
@@ -202,7 +219,7 @@ Files (per test directory, all optional):
                         reproducible in a shared process, or that races with
                         its neighbours over a shared build artifact.
   hastur.mode           this directory's category for the built-in nimony
-                        runner: nosystem, track, compat, valgrind, opt, or
+                        runner: nosystem, track, check, checkfull, compat, valgrind, opt, or
                         skip (excluded from the sweep, but still run when
                         pointed at directly). Absent means normal.
 """
@@ -219,8 +236,8 @@ proc handleCmdLine =
   var overwrite = false
   var forward = ""
   var withValgrind = false
-  var prefillDir = ""
   var scratchCache = false
+  var jobsGiven = false
   for kind, key, val in getopt():
     case kind
     of cmdArgument:
@@ -232,7 +249,7 @@ proc handleCmdLine =
     of cmdLongOption, cmdShortOption:
       # `--cachedir` / `--jobs` / `--forward` can appear anywhere — they
       # configure the test runner regardless of position relative to the
-      # primary cmd. `--forward` in particular MUST be position-agnostic
+      # primary cmd. `--forward` in particular must be position-agnostic
       # because the parallel test runner spawns child `hastur test ...`
       # invocations and threads the forward value back in after `test`,
       # so requiring it before the subcommand would silently lose it in
@@ -251,17 +268,18 @@ proc handleCmdLine =
         toolchainDir = val
         skipBuild = true
       of "jobs", "j":
+        jobsGiven = true
         if val == "auto" or val.len == 0:
           parallelJobs = countProcessors()
         else:
           try: parallelJobs = max(1, parseInt(val))
           except: writeHelp()
+      of "parallelbuild":
+        try: parallelBuild = parseInt(val)
+        except: writeHelp()
+        if parallelBuild < 0: writeHelp()
       of "no-build", "nobuild":
         skipBuild = true
-      of "prefill":
-        # Set by the parallel pool on its workers: seed `--cachedir` from this
-        # warmup cache before doing anything else (`prefillFromWarmup`).
-        prefillDir = val
       of "scratch":
         # Set by the parallel pool on its workers: `--cachedir` is private to
         # this one run, so it starts empty and is deleted again once the work
@@ -270,6 +288,14 @@ proc handleCmdLine =
       of "skip":
         if val.len == 0: writeHelp()
         skipDirs.add normalizeDirKey(val)
+      of "shard":
+        let parts = val.split('/')
+        if parts.len != 2: writeHelp()
+        try:
+          shardIndex = parseInt(parts[0])
+          shardCount = parseInt(parts[1])
+        except ValueError: writeHelp()
+        if shardCount < 1 or shardIndex < 1 or shardIndex > shardCount: writeHelp()
       of "joined":
         # `--joined:off` gives every test its own process again. The joined
         # runner already falls back to that per group on failure; this is for
@@ -278,20 +304,21 @@ proc handleCmdLine =
       of "native":
         # `--native:off` puts the Windows tree walk back on the C backend for
         # the whitelisted tests it would otherwise compile with `nimony n`
-        # (see `nativelist.walkUsesNative`). Nothing anywhere else reads it.
+        # (see `nativelist.walkUsesNative`); the pool passes it on to its
+        # workers.
         walkNative = val.normalize notin ["off", "no", "false", "0"]
       of "native-debug", "nativedebug":
-        # Build arkham + nifasm UNOPTIMIZED (they default to -d:release; see
+        # Build arkham + nifasm unoptimized (they default to -d:release; see
         # nativeToolPrefix). For `-d:arkhamDbgSym` / gdb work on the toolchain.
         nativeToolsDebug = true
       of "debug":
-        # Build the front-end tools UNOPTIMIZED (they default to -d:release;
+        # Build the front-end tools unoptimized (they default to -d:release;
         # see nimcPrefix). Position-agnostic like `--release` below: these
         # decide how the toolchain is built, and the tree walk rebuilds it
         # via `setup.hastur` long after the subcommand was parsed.
         debugBuild = true
       of "release":
-        # Build-mode-wise a no-op (release IS the default), for the toolchain
+        # Build-mode-wise a no-op (release is the default), for the toolchain
         # itself *and* — since it is now `boot`'s default — for the toolchain
         # `boot` compiles. Retained as the explicit spelling of that default.
         bootRelease = true
@@ -344,8 +371,6 @@ proc handleCmdLine =
     # A leftover from an earlier run in the same `nimcache/` (one without a
     # `build` in between) must not count as a warm cache.
     removeDir nimcacheDir
-  if prefillDir.len > 0:
-    prefillFromWarmup(prefillDir, nimcacheDir)
 
   case primaryCmd
   of "all":
@@ -380,7 +405,7 @@ proc handleCmdLine =
     tierTests(tiersNative, forward)
 
   of "boot":
-    # Same reason, one step further: `bin0/` is a COPY of `bin/`, so a stale
+    # Same reason, one step further: `bin0/` is a copy of `bin/`, so a stale
     # nimsem or hexer there is what every later stage is grown from.
     if not skipBuild: buildNimonyToolchain()
     var bootArgs = ""
@@ -435,11 +460,10 @@ proc handleCmdLine =
       # `nimony w` run the same `bin/jorogumo`.
       buildJorogumo(showProgress)
     of "native":
-      # The C-free native toolchain used by `nimony n`: arkham + nifasm (from
-      # the sibling `../nativenif`) plus shoggoth (hexer and the opt-gated Leng
-      # optimizer, both of which feed the native path). `all` builds these three too; this
-      # spelling is the one that rebuilds JUST them, and errors out rather than
-      # skip when the sibling checkout is missing.
+      # The C-free native toolchain used by `nimony n`: arkham + nifasm plus
+      # shoggoth (hexer and the opt-gated Leng optimizer, both of which feed the
+      # native path). `all` builds these three too; this spelling is the one
+      # that rebuilds only them.
       buildArkham(showProgress)
       buildNifasm(showProgress)
       buildShoggoth(showProgress)
@@ -455,22 +479,22 @@ proc handleCmdLine =
       buildPnak(showProgress)
     else:
       writeHelp()
-    removeDir "nimcache"
+    removeDir nimcacheDir
 
   of "native":
     # Run the curated native-backend regression set through `nimony n`. Build the
-    # front end AND the C-free native toolchain (arkham + nifasm + shoggoth live in
-    # the sibling `../nativenif`; nifmake drives the `n` pipeline).
+    # front end and the C-free native toolchain (arkham + nifasm + shoggoth;
+    # nifmake drives the `n` pipeline).
     #
-    # The front end is rebuilt HERE and not left to whatever `bin/` happens to
+    # The front end is rebuilt here and not left to whatever `bin/` happens to
     # hold. The shared host-Nim artifact cache is restored through a
     # `restore-keys:` prefix, so a commit that changes `src/**` misses the exact
-    # key and still gets the PREVIOUS commit's `bin/` handed to it — which is how
+    # key and still gets the previous commit's `bin/` handed to it — which is how
     # the new closure tests of #2292 came to be run against the pre-#2292 hexer
     # and reported as eight "native gap" failures.
     #
     # nimsem/nimony/hexer and not `nifler`: those three share `programs.nim` and
-    # ARE what a native run exercises, while nifler is the tier-0 Nim parser in
+    # are what a native run exercises, while nifler is the tier-0 Nim parser in
     # front of them — and the most expensive tool in the tree by a distance
     # (28s cold, more than the three together). `build all` covers it, in this
     # same job for CI and via `tests/setup.hastur` for a tree walk.
@@ -479,12 +503,17 @@ proc handleCmdLine =
       buildNifmake()
       buildArkham()
       buildNifasm()
-    nativetests(overwrite)
+    if args.len > 0:
+      # A pool worker (or a hand-run subset): just these tests.
+      nativeTestFiles(args, overwrite)
+    else:
+      # ~850 native compiles on Linux amd64: every core unless `--jobs` says.
+      nativetests(overwrite, if jobsGiven: parallelJobs else: countProcessors())
 
   of "nativevalgrind":
     # The same corpus as `native`, built with `-d:valgrind` and run under
     # memcheck. Separate command rather than part of `native` because it is a
-    # different question (is the ALLOCATOR's story to valgrind true?) at maybe
+    # different question (is the allocator's story to valgrind true?) at maybe
     # twenty times the runtime — memcheck's interpretation is not cheap.
     if not skipBuild:
       buildNimonyToolchain()
@@ -548,22 +577,22 @@ proc handleCmdLine =
         for f in walkDirRec(root):
           if isGeneratedTestFile(f) and f.endsWith(".nim"): removeFile f
   of "update":
-    # `update <what>` rather than a bare `update`: there is more than one pin,
-    # and they do not move together. `deps` is the sibling nativenif checkout;
-    # `parser` is Nim's own `compiler/parser.nim` that nifler is built with,
-    # whose bump can break the build on an older host install and so is never
-    # something to inherit from a nativenif re-pin.
-    if args.len == 1 and args[0] == "deps": updateDepsCmd()
-    elif args.len == 1 and args[0] == "parser": updateParserCmd()
+    # `update <what>` rather than a bare `update`: `parser` is Nim's own
+    # `compiler/parser.nim` that nifler is built with.
+    if args.len == 1 and args[0] == "parser": updateParserCmd()
     else: writeHelp()
   of "install":
     runInstall(args)
+  of "package":
+    packageCmd(args)
   of "sync":
     syncCmd(if args.len > 0: args[0] else: "")
   of "pull":
     pullpush("pull")
   of "push":
     pullpush("push")
+  of "publishrelease":
+    publishReleaseCmd(if args.len > 0: args[0] else: "")
   else:
     if dirExists(rawPrimary):
       walkCmd(rawPrimary, forward, overwrite)

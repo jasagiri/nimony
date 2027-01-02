@@ -37,9 +37,6 @@ once per module:
 - `(case sel (of …)* (else …)?)` — the selector forks into the branches
 - `(try body (except …)* (fin …)?)` — body and handlers are all successors
 - `(ret v)` / `(raise v)`    — read `v`, then the path ends
-- `(corofor call body…)`     — `call` once, then `body` zero or more times;
-                               `cps` lowers it, so it is still here for the
-                               duplifier and the destroyer
 
 Reasoning about the same tree the duplifier rewrites also removes a whole class
 of bug: the goto form could impose an evaluation order that a later pass then
@@ -93,8 +90,8 @@ proc rootOf*(n: Cursor; mode = CanFollowDerefs): SymId =
       else:
         break
     of NoExpr, ErrX, SufX, ParX, NilX, InfX, NeginfX, NanX, FalseX, TrueX,
-       AndX, OrX, XorX, NotX, NegX, SizeofX, CanFormCyclesX, AlignofX, OffsetofX, OconstrX,
-       AconstrX, BracketX, CurlyX, CurlyatX, KvX, OvfX, AddX, SubX, MulX,
+       AndX, OrX, XorX, NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX, OconstrX,
+       AconstrX, BracketX, CurlyX, CurlyatX, KvX, OvfX, AddX, SubX, SuccX, PredX, MulX,
        DivX, ModX, ShrX, ShlX, BitandX, BitorX, BitxorX, BitnotX, EqX, NeqX,
        LeX, LtX, CchoiceX, OchoiceX, PragmaxX, QuotedX, DdotX, NewrefX,
        NewobjX, TupX, TupconstrX, SetconstrX, TabconstrX, AshrX, CompilesX, StaticX,
@@ -165,7 +162,7 @@ proc accessDepth(n: Cursor; r: SymId): int =
     inc n
   if n.kind != Symbol or n.symId != r: result = -1
 
-proc accessorAt(n: Cursor; depth, level: int): Cursor =
+func accessorAt(n: Cursor; depth, level: int): Cursor =
   ## The accessor `level` steps out from the root in a chain of `depth`.
   result = n
   for _ in 0 ..< depth - 1 - level: inc result
@@ -251,8 +248,6 @@ type
     ncStmtList   ## `stmts`/`scope`: children are consecutive statements
     ncRoutine    ## a routine: its body is a control-flow boundary
     ncLoop       ## `(loop body)`: falling off `body` is the back-edge
-    ncCorofor    ## `(corofor call body…)`: after `call` and after the body,
-                 ## the body may run (again) or the loop may end
     ncIte        ## `(ite cond then else)` / `(itec …)`
     ncCase       ## `(case sel (of …)* (else …)?)`
     ncTry        ## `(try body (except …)* (fin …)?)`
@@ -273,7 +268,7 @@ const
     ## inheritance depth — never a read. `containsRoot` skips them for the same
     ## reason; the sibling scan in `afterNode` must too.
 
-proc classify(n: Cursor): NodeClass =
+func classify(n: Cursor): NodeClass =
   case n.stmtKind
   of BlockLikeKinds, AlwaysS: result = ncStmtList
   of RoutineKinds: result = ncRoutine
@@ -282,21 +277,20 @@ proc classify(n: Cursor): NodeClass =
   of RetS, RaiseS: result = ncExit
   of NoStmt:
     case n.finalIrKind
-    of IteV, ItecV: result = ncIte
+    of IteV: result = ncIte
     of LoopV: result = ncLoop
     else:
       if n.substructureKind in BranchKinds: result = ncBranch
       else: result = ncOther
   of CallS, CmdS, GvarS, TvarS, VarS, ConstS, ResultS, GletS, TletS, LetS,
      CursorS, PatternvarS, TypeS, EmitS, AsgnS, ContinueS, LabS, JmpS, YldS,
-     PragmasS, InclS, ExclS, IncludeS, ImportS, ImportasS, FromimportS,
+     CoroforS, PragmasS, InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS, FromimportS,
      ImportexceptS, ExportS, ExportexceptS, CommentS, DiscardS, AssumeS,
-     AssertS, CallstrlitS, InfixS, PrefixS, HcallS, BindS, MixinS, UsingS:
+     AssertS, InvariantS, CallstrlitS, InfixS, PrefixS, HcallS, BindS, MixinS, UsingS:
     # Nothing here forks or joins: whatever follows the node follows the
     # statement. `jmp`/`lab`/`continue` are transfers `execStmt` resolves by
     # name, not by where they sit, so they need no class of their own.
     result = ncOther
-  of CoroforS: result = ncCorofor
   of IfS, WhenS, WhileS, ForS, BlockS, BreakS, AsmS, DeferS:
     # `finalir.nim` lowered all of these; `execStmt` `bug`s on one, and until
     # then it is a node like any other.
@@ -321,7 +315,7 @@ proc lastChild(base: Cursor; pos: int32): int32 =
     p = endOf(base, p)
 
 proc enclosingLoop(m: MoverContext; base: Cursor; pos: int32): int32 =
-  ## The `(loop …)` or `(corofor …)` a `(continue .)` at `pos` belongs to,
+  ## The `(loop …)` a `(continue .)` at `pos` belongs to,
   ## or -1.
   result = -1
   var child = pos
@@ -329,7 +323,7 @@ proc enclosingLoop(m: MoverContext; base: Cursor; pos: int32): int32 =
     let par = m.parents[child]
     if par < 0: break
     let p = at(base, par)
-    if p.finalIrKind == LoopV or p.stmtKind == CoroforS:
+    if p.finalIrKind == LoopV:
       result = par
       break
     if p.stmtKind in RoutineKinds: break
@@ -411,15 +405,6 @@ proc afterNode(m: MoverContext; base: Cursor; pos: int32; x: Cursor;
     of ncLoop:
       pcs.add firstChild(base, par)   # the back-edge
       return
-    of ncCorofor:
-      let bodyPos = endOf(base, firstChild(base, par))
-      if child != firstChild(base, par) and childEnd < parEnd:
-        pcs.add childEnd              # the next statement of the body
-        return
-      # the iterator call or a pass through the body is over: the iterator
-      # may yield again (run the body) or finish (continue after the loop)
-      if bodyPos < parEnd: pcs.add bodyPos
-      child = par
     of ncIte:
       if childEnd >= parEnd:
         child = par                   # nothing follows the arm
@@ -464,6 +449,21 @@ proc afterNode(m: MoverContext; base: Cursor; pos: int32; x: Cursor;
     of ncBranch:
       child = par                     # a branch body finished
     of ncOther:
+      let isAsgn = p.stmtKind == AsgnS
+      if isAsgn or p.exprKind in CallKinds:
+        # A location the node writes only after all its operands are read: an
+        # assignment's partial LHS, a call's `var` argument (`haddr`). In
+        # `x.f = x` and `add(x.s, x)` that write through `x` follows the read,
+        # like a later `x.f = v` (see `execStmt`).
+        var q = firstChild(base, par)
+        while q < child:
+          var t = at(base, q)
+          let isStore = if isAsgn: t.kind != Symbol and not sameTrees(t, x)
+                        else: t.exprKind == HaddrX
+          if isStore and containsRoot(t, x):
+            otherUsage = at(base, q)
+            return false
+          q = endOf(base, q)
       if p.exprKind notin SelectorOnlyExprs:
         var q = childEnd
         while q < parEnd:
@@ -525,11 +525,6 @@ proc execStmt(m: MoverContext; base: Cursor; pc: int32; x: Cursor; root: SymId;
     let loop = enclosingLoop(m, base, pc)
     if loop < 0:
       result = true
-    elif at(base, loop).stmtKind == CoroforS:
-      # the iterator steps: the body runs again, or the loop ends
-      let bodyPos = endOf(base, firstChild(base, loop))
-      if bodyPos < endOf(base, loop): pcs.add bodyPos
-      result = afterNode(m, base, loop, x, pcs, otherUsage)
     else:
       pcs.add firstChild(base, loop)
       result = true
@@ -539,15 +534,15 @@ proc execStmt(m: MoverContext; base: Cursor; pc: int32; x: Cursor; root: SymId;
     let lhsRedefinesRoot = (lhs.kind == Symbol and lhs.symId == root) or
                            sameTrees(lhs, x)
     if not lhsRedefinesRoot:
-      # A *partial* write — `x.field = v`, `x[i] = v`, `x[] = v` — still READS
+      # A *partial* write — `x.field = v`, `x[i] = v`, `x[] = v` — still reads
       # the base `x`: for a `ref` it dereferences the pointer, for a value
       # object it keeps the object live. `containsRoot` skips statically
       # disjoint sibling fields, so `a.other = v` after a move of `a.field`
       # still sinks.
       if scanAt(base, lhsPos, x, otherUsage): return false
     # The RHS is evaluated *before* the store, so a read of the old value here
-    # (as in `x = f(x)`) means the earlier occurrence is NOT the last use —
-    # even when the LHS fully redefines `root`. This MUST be checked before the
+    # (as in `x = f(x)`) means the earlier occurrence is not the last use —
+    # even when the LHS fully redefines `root`. This must be checked before the
     # redefinition case below.
     let rhsPos = endOf(base, lhsPos)
     if rhsPos < endOf(base, pc) and scanAt(base, rhsPos, x, otherUsage):
@@ -559,7 +554,7 @@ proc execStmt(m: MoverContext; base: Cursor; pc: int32; x: Cursor; root: SymId;
   of VarS, LetS, CursorS, PatternvarS, ConstS, ResultS, GvarS, TvarS, GletS, TletS:
     let namePos = firstChild(base, pc)
     let name = at(base, namePos)
-    let value = lastChild(base, pc) # name, export marker, pragmas, type, VALUE
+    let value = lastChild(base, pc) # name, export marker, pragmas, type, value
     if root != NoSymId and name.kind == SymbolDef and name.symId == root:
       result = true # the declaration itself: the location gets a new value
     elif value >= 0 and scanAt(base, value, x, otherUsage):
@@ -578,7 +573,7 @@ proc execStmt(m: MoverContext; base: Cursor; pc: int32; x: Cursor; root: SymId;
     result = true
   of NoStmt:
     case n.finalIrKind
-    of IteV, ItecV:
+    of IteV:
       let condPos = firstChild(base, pc)
       if scanAt(base, condPos, x, otherUsage):
         result = false
@@ -598,7 +593,7 @@ proc execStmt(m: MoverContext; base: Cursor; pc: int32; x: Cursor; root: SymId;
       else:
         result = afterNode(m, base, pc, x, pcs, otherUsage)
   of CallS, CmdS, CallstrlitS, InfixS, PrefixS, HcallS, DiscardS, EmitS,
-     InclS, ExclS, YldS:
+     InclS, ExclS, IncS, DecS, YldS, CoroforS:
     # `(yld .)` from the closure-iter rewrite carries no operand; scanning it
     # is harmless and keeps the shape uniform.
     if scanAt(base, pc, x, otherUsage):
@@ -606,18 +601,11 @@ proc execStmt(m: MoverContext; base: Cursor; pc: int32; x: Cursor; root: SymId;
     else:
       result = afterNode(m, base, pc, x, pcs, otherUsage)
   of RoutineKinds + {TypeS,
-     AssumeS, AssertS, CommentS, PragmasS, IncludeS, ImportS,
+     AssumeS, AssertS, InvariantS, CommentS, PragmasS, IncludeS, ImportS,
      ImportasS, FromimportS, ImportexceptS, ExportS, ExportexceptS, BindS,
      MixinS, UsingS}:
     # declarative junk we don't care about: it evaluates nothing
     result = afterNode(m, base, pc, x, pcs, otherUsage)
-  of CoroforS:
-    # The iterator call runs first; `afterNode` schedules the body from there.
-    let callPos = firstChild(base, pc)
-    if scanAt(base, callPos, x, otherUsage):
-      result = false
-    else:
-      result = afterNode(m, base, callPos, x, pcs, otherUsage)
   of IfS, WhenS, WhileS, ForS, BlockS, BreakS, AsmS, DeferS:
     # `finalir.nim` lowered all of these; seeing one means a pass regressed the
     # normal form (see `doc/final_ir.md`).
