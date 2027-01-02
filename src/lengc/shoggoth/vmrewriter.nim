@@ -81,7 +81,7 @@ proc isPureSubtree*(c: Cursor): bool =
   else:
     false
 
-proc subtreeEqual*(a, b: Cursor): bool =
+func subtreeEqual*(a, b: Cursor): bool =
   ## Structural equality of two subtrees in the same pool/tag space.
   if a.kind != b.kind: return false
   if a.kind == TagLit:
@@ -100,7 +100,7 @@ proc subtreeEqual*(a, b: Cursor): bool =
       rem -= w
     return true
   else:
-    return a.load == b.load
+    return sameAtom(a, b)
 
 # ---- pattern representation -----------------------------------------------
 #
@@ -188,16 +188,18 @@ type
     dispatch: Table[TagId, int]  # root tag -> dfa index
     preds: Table[TagId, PredProc]
     dslIds: array[rtRules..rtSame, TagId]  # DSL vocabulary tag ids (see ruleTok)
+    stmtsTag, scopeTag: TagId    # statement lists: a member rewritten to `.` is dropped
+    keepovfTag: TagId            # its operation must survive, see `rewriteNode`
     # meta-tag vocabulary for compiled patterns (in `tags`)
     metaWild, metaAnyInt, metaAnySym, metaAnyLit, metaPure, metaSame: TagId
     tagVar, tagParam: TagId      # NIFC local-var / parameter decl tags
 
-proc ruleTok(e: Engine; c: Cursor): RuleTok =
+func ruleTok(e: Engine; c: Cursor): RuleTok =
   ## Map a cursor's tag to the DSL enum. An 11-entry scan instead of the old
-  ## contiguous-id cast: with a SHARED tag pool (the production pipeline hands
+  ## contiguous-id cast: with a shared tag pool (the production pipeline hands
   ## the module's Leng pool in, see `newEngine`) a DSL name that already exists
   ## as a Leng tag — `pure` is one — gets its pre-existing id, so the DSL ids
-  ## are not contiguous. Only consulted on RULE-file cursors (parse + DO
+  ## are not contiguous. Only consulted on rule-file cursors (parse + DO
   ## templates), never in the hot matching path.
   if c.kind != TagLit: return rtOther
   let t = cursorTagId(c)
@@ -282,7 +284,7 @@ proc patKindOf(e: Engine; c: Cursor): PatKind =
   else:
     fail "bad pattern node: " & $c.kind
 
-proc patReg(c: Cursor): int =
+func patReg(c: Cursor): int =
   ## The register stored as the `IntLit` child of a meta node.
   var cc = c
   cc.into:
@@ -295,7 +297,7 @@ proc patCapReg(e: Engine; c: Cursor): int =
   of pkWild, pkAnyInt, pkAnySym, pkAnyLit, pkPure: patReg(c)
   else: -1
 
-proc childCursors(node: Cursor): seq[Cursor] =
+func childCursors(node: Cursor): seq[Cursor] =
   ## Cursors to each child of a (compiled) tag node, in order.
   result = @[]
   var c = node
@@ -308,7 +310,7 @@ proc childCursors(node: Cursor): seq[Cursor] =
 
 type Item = tuple[entry, idx: int]
 
-proc cmpItem(x, y: Item): int =
+func cmpItem(x, y: Item): int =
   ## The canonical order on an item set. `buildScopeDFA` keys its state table on
   ## the *sorted* item seq, so this is what makes two orderings of the same set
   ## one state. Written out because Nimony's `algorithm.sort` has no
@@ -317,7 +319,7 @@ proc cmpItem(x, y: Item): int =
   result = x.entry - y.entry
   if result == 0: result = x.idx - y.idx
 
-proc cmpRuleId(x, y: int): int = x - y
+func cmpRuleId(x, y: int): int = x - y
   ## Likewise for the accept list, whose elements are rule ids.
 
 proc patMatchesDisc(e: Engine; p: Cursor; d: Disc):
@@ -581,8 +583,56 @@ proc isIntTPred(args: openArray[Cursor]): bool =
   let c = args[0]
   c.kind == TagLit and c.tags.tagName(c.cursorTagId) == "i"
 
+type LitOrder = enum
+  loUnknown, loLess, loEqual, loGreater
+
+proc litOrder(a0, b0: Cursor): LitOrder =
+  ## How two literal operands of a comparison order. The literal kind carries
+  ## the comparison's signedness; a `(suf 14 "i64")` is its literal (both
+  ## operands have the same type); `false < true`, `nil == nil`. Floats stay unknown — NaN is no literal,
+  ## but there is nothing to gain from deciding them either.
+  template peel(c: Cursor): Cursor =
+    (if c.kind == TagLit and c.tags.tagName(c.cursorTagId) == "suf": c.childCursor else: c)
+  template order(x, y: untyped): LitOrder =
+    (if x < y: loLess elif x == y: loEqual else: loGreater)
+  proc nullary(c: Cursor): int =
+    ## `(nil)`, `(false)`, `(true)` as 0, 1, 2; anything else -1.
+    if c.kind != TagLit or c.childCursor.hasMore: return -1
+    case c.tags.tagName(c.cursorTagId)
+    of "nil": 0
+    of "false": 1
+    of "true": 2
+    else: -1
+  let a = peel(a0)
+  let b = peel(b0)
+  if a.kind != b.kind: return loUnknown
+  case a.kind
+  of IntLit: order(intVal(a), intVal(b))
+  of UIntLit: order(uintVal(a), uintVal(b))
+  of CharLit: order(charLit(a), charLit(b))
+  of TagLit:
+    let x = nullary(a)
+    let y = nullary(b)
+    # nil is not ordered against a bool: such an operand pair is ill-typed
+    if x < 0 or y < 0 or (x == 0) != (y == 0): loUnknown
+    else: order(x, y)
+  else: loUnknown
+
+proc litLtPred(args: openArray[Cursor]): bool =
+  ## `(WHEN (litLt X Y))`: X and Y are literals and X < Y.
+  litOrder(args[0], args[1]) == loLess
+
+proc litLePred(args: openArray[Cursor]): bool =
+  litOrder(args[0], args[1]) in {loLess, loEqual}
+
+proc litEqPred(args: openArray[Cursor]): bool =
+  litOrder(args[0], args[1]) == loEqual
+
+proc litNeqPred(args: openArray[Cursor]): bool =
+  litOrder(args[0], args[1]) in {loLess, loGreater}
+
 proc newEngine*(rulesSrc: string; pool: Pool = nil; tags: TagPool = nil): Engine =
-  ## Build an engine from a rules source. Pass the MODULE's `pool`/`tags` (e.g.
+  ## Build an engine from a rules source. Pass the module's `pool`/`tags` (e.g.
   ## the typenav context's, as `optdriver` does) so the compiled patterns' tag
   ## ids line up with the buffers the engine will rewrite; with no pool given
   ## (tests, fuzzing) the engine owns a private one and inputs go through
@@ -592,6 +642,9 @@ proc newEngine*(rulesSrc: string; pool: Pool = nil; tags: TagPool = nil): Engine
                   dispatch: initTable[TagId, int](),
                   preds: initTable[TagId, PredProc]())
   result.metaWild   = result.tags.registerTag("@wild")
+  result.stmtsTag   = result.tags.registerTag("stmts")
+  result.scopeTag   = result.tags.registerTag("scope")
+  result.keepovfTag = result.tags.registerTag("keepovf")
   result.metaAnyInt = result.tags.registerTag("@anyint")
   result.metaAnySym = result.tags.registerTag("@anysym")
   result.metaAnyLit = result.tags.registerTag("@anylit")
@@ -602,6 +655,10 @@ proc newEngine*(rulesSrc: string; pool: Pool = nil; tags: TagPool = nil): Engine
   result.tagVar   = result.tags.registerTag("var")
   result.tagParam = result.tags.registerTag("param")
   result.preds[result.tags.registerTag("isIntT")] = isIntTPred   # built-in guard
+  result.preds[result.tags.registerTag("litLt")] = litLtPred
+  result.preds[result.tags.registerTag("litLe")] = litLePred
+  result.preds[result.tags.registerTag("litEq")] = litEqPred
+  result.preds[result.tags.registerTag("litNeq")] = litNeqPred
   result.ruleBuf = parseFromBuffer(rulesSrc, "R", 256, result.pool, result.tags)
   parseRules(result)
   finalizeRules(result)
@@ -734,26 +791,45 @@ proc tryRulesAt(e: Engine; node: Cursor; dest: var TokenBuf): bool =
   return false
 
 proc rewriteNode(e: Engine; src: var Cursor; dest: var TokenBuf;
-                 fired: var bool) =
+                 fired: var bool; inList = false; setsFlag = false) =
+  ## `inList`: `src` is a member of a `(stmts …)`/`(scope …)`. A statement a rule
+  ## rewrites to `.` — `(ite (false) A .)` — is then dropped instead of left as
+  ## a hole: Leng lists carry none.
+  ## `setsFlag`: `src` is the operation of a `(keepovf Op Lvalue)`. The `(ovf)`
+  ## that follows reads the flag it sets, so it stays an operation: only its
+  ## operands are rewritten.
   if src.kind != TagLit:
     dest.addSubtree src
     skip src
     return
   let tagId = cursorTagId(src)
-  let li = rawLineInfo(src)
-  var tmp = createTokenBuf(16, e.pool, e.tags)
-  tmp.openTag tagId
-  tmp.appendLineInfo li
+  let isList = tagId == e.stmtsTag or tagId == e.scopeTag
+  # The children are rewritten straight into `dest`, and the rules are tried on
+  # the node right where it landed. Building every node in a buffer of its own
+  # and copying it into its parent's copied each node once per ancestor, and
+  # cost two buffers per node, rules or not.
+  let start = dest.len
+  dest.openTag tagId
+  dest.appendLineInfo rawLineInfo(src)
+  var isOp = tagId == e.keepovfTag      # the first child only
   src.into:
     while src.hasMore:
-      rewriteNode(e, src, tmp, fired)
-  tmp.closeTag()
-  var tc = tmp.beginRead()
-  if tryRulesAt(e, tc, dest):
+      rewriteNode(e, src, dest, fired, isList, isOp)
+      isOp = false
+  dest.closeTag()
+  if setsFlag: return
+  if e.dispatch.getOrDefault(tagId, -1) < 0: return   # no rule has this head
+  var node = cursorAt(dest, start)
+  var res = createTokenBuf(16, e.pool, e.tags)
+  let hit = tryRulesAt(e, node, res)
+  endRead node            # before `dest` changes again (no copy-on-write)
+  if hit:
     fired = true
-  else:
-    var tc2 = tmp.beginRead()
-    dest.addSubtree tc2
+    dest.shrink start
+    var rc = res.beginRead()
+    if not (inList and rc.kind == DotToken):
+      dest.addSubtree rc
+    endRead rc
 
 proc runRewrites*(e: Engine; buf: var TokenBuf): bool =
   var fired = false
@@ -860,6 +936,19 @@ when isMainModule:
       echo "FAILED. got:\n", toString(buf), "\nexpected:\n", toString(exp)
       quit 1
 
+  block dead_ite_leaves_no_hole:
+    # `(ite (false) A .)` rewrites to its missing else-arm, `.`; as a statement
+    # list member that is a hole, so it goes instead.
+    var buf = e.parseInput("(stmts (asgn x.0.M 1) (ite (false) (stmts (asgn x.0.M 2)) .) (asgn y.0.M 3))")
+    discard runRewrites(e, buf)
+    check buf, "(stmts (asgn x.0.M 1) (asgn y.0.M 3))"
+
+  block dead_ite_in_fixed_slot_keeps_dot:
+    # The same rewrite as an `ite` ARM is a slot, not a list member: keep `.`.
+    var buf = e.parseInput("(stmts (ite c.0.M (ite (false) (stmts (asgn x.0.M 2)) .) .))")
+    discard runRewrites(e, buf)
+    check buf, "(stmts (ite c.0.M . .))"
+
   block add_zero:
     var buf = e.parseInput("(stmts (asgn x.0.M (add (i 32) x.0.M 0)))")
     discard runRewrites(e, buf)
@@ -920,8 +1009,19 @@ when isMainModule:
     discard runRewrites(e, buf)
     check buf, "(stmts (asgn x.0.M 0))"
 
+  block sub_same_wide_literal:
+    var buf = e.parseInput("(stmts (asgn x.0.M (sub (i 64) 268435457 268435457)))")
+    discard runRewrites(e, buf)
+    check buf, "(stmts (asgn x.0.M 0))"
+
+  block sub_wide_literals_differ:
+    # 2^28 + 1 and 2^56 + 1 take several tokens, the first of which is that of `1`.
+    var buf = e.parseInput("(stmts (asgn x.0.M (sub (i 64) 268435457 1)) (asgn y.0.M (sub (i 64) 1 72057594037927937)))")
+    discard runRewrites(e, buf)
+    check buf, "(stmts (asgn x.0.M (sub (i 64) 268435457 1)) (asgn y.0.M (sub (i 64) 1 72057594037927937)))"
+
   block sub_same_float_blocked:
-    # x - x is NOT 0.0 under IEEE (NaN/Inf), and the `0` template would be
+    # x - x is not 0.0 under IEEE (NaN/Inf), and the `0` template would be
     # ill-typed for a float sub — the rule is gated to `(i W)`.
     var buf = e.parseInput("(stmts (asgn x.0.M (sub (f 64) y.0.M y.0.M)))")
     discard runRewrites(e, buf)
@@ -944,7 +1044,7 @@ when isMainModule:
   # express correctly until it grows computed captures.)
 
   block deref_addr_lvalue:
-    # The fold must also fire in LVALUE position — this is the inliner residue
+    # The fold must also fire in lvalue position — this is the inliner residue
     # of `inc(addr i)` after addr-argument substitution.
     var buf = e.parseInput(
       "(stmts (asgn (deref (addr i.0.M)) (add (i 64) (deref (addr i.0.M)) 1)))")
@@ -1003,7 +1103,7 @@ when isMainModule:
         wantInfo c, 4, 2
         skip c
 
-    # A SYNTHESIZED template token (the `x - x → 0` rule's `0`) is stamped with
+    # A synthesized template token (the `x - x → 0` rule's `0`) is stamped with
     # the matched node's info.
     var b2 = createTokenBuf(16, e.pool, e.tags)
     b2.openTag tg("sub");  b2.appendLineInfo li(f, 7, 3)
@@ -1046,7 +1146,7 @@ when isMainModule:
     doAssert sameTokens(a, exp), "canon globals:\n" & toString(a)
 
   block canon_distinct_after_rename:
-    # Differently-structured procs must NOT collapse: different proc names stay.
+    # Differently-structured procs must not collapse: different proc names stay.
     var a = e.parseInput("(proc :p.0.M (params (param :x.1.M (i 32))) (i 32) (stmts (ret x.1.M)))")
     var b = e.parseInput("(proc :q.0.M (params (param :x.1.M (i 32))) (i 32) (stmts (ret x.1.M)))")
     e.canon(a); e.canon(b)

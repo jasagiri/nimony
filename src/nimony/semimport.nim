@@ -47,6 +47,9 @@ proc semInclude*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   else:
     for f1 in items(files):
       let f2 = resolveFile(c.g.config.paths, getFile(info), c.g.config.expandMM(f1.path))
+      if f1.path == OsPlaceholder and not semos.fileExists(f2):
+        fatal "cannot find the OS module selected by `--os:" & c.g.config.osModule &
+              "`, expected it at: " & f2
       if f1.path == MmPlaceholder and not semos.fileExists(f2):
         # `include "$MM"` is system.nim's, but the file it names is the user's
         # `--mm` value, so this is a command line error and it stops the
@@ -55,6 +58,9 @@ proc semInclude*(c: var SemContext; dest: var TokenBuf; it: var Item) =
         # and `parseFile` would otherwise fail on a file no source mentions.
         fatal "cannot find the runtime selected by `--mm:" & c.g.config.mm &
               "`, expected it at: " & f2
+      if not semos.fileExists(f2):
+        c.buildErr dest, info, "cannot open file: " & f1.path
+        continue
       c.meta.includedFiles.add f2
       # check for recursive include files:
       var isRecursive = false
@@ -64,7 +70,7 @@ proc semInclude*(c: var SemContext; dest: var TokenBuf; it: var Item) =
           break
 
       if not isRecursive:
-        var buf = parseFile(f2, c.g.config.paths, c.g.config.nifcachePath)
+        var buf = parseFile(f2, c.g.config)
         c.includeStack.add f2
         #c.m.includes.add f2
         var n = cursorAt(buf, 0)
@@ -80,15 +86,33 @@ proc semInclude*(c: var SemContext; dest: var TokenBuf; it: var Item) =
 
   producesVoid c, dest, info, it.typ
 
+proc deferCyclicModule(c: var SemContext; suffix, path, name: string;
+                       info: NifLineInfo) =
+  ## Register `suffix` as a member of this cycle group and defer loading its
+  ## interface until phase1/phase2 of every member has run.
+  if c.processedModules.contains(suffix): return
+  let moduleSym = identToSym(c, pool.strings.getOrIncl(name), ModuleY)
+  c.meta.importedFiles.add path
+  c.processedModules[suffix] = moduleSym
+  if name != "":
+    let s = Sym(kind: ModuleY, name: moduleSym, pos: ImportedPos)
+    c.currentScope.addOverloadable(pool.strings.getOrIncl(name), s)
+  var moduleDecl = createTokenBuf(2)
+  moduleDecl.addParLe(ModuleY, info)
+  moduleDecl.addParRi()
+  publish moduleSym, moduleDecl, SemcheckBodies
+  discard c.importedModules.mgetOrPut(moduleSym, ImportedModule(path: path))
+  c.deferredCyclicImports.add (suffix, moduleSym)
+
 proc importSingleFile*(c: var SemContext; dest: var TokenBuf; f1: ImportedFilename; origin: string;
-                      mode: ImportFilter; exports: var seq[(string, ImportFilter)];
+                      mode: ImportFilter; exports: var seq[ExportEntry];
                       info: NifLineInfo): SymId =
   result = SymId(0)
   let f2 = resolveFile(c.g.config.paths, origin, f1.path)
   if not fileExists(f2):
-    c.buildErr dest, info, "file not found: " & f2
+    c.buildErr dest, info, "cannot open file: " & f1.path
     return
-  let suffix = moduleSuffix(f2, c.g.config.paths)
+  let suffix = moduleSuffix(f2, c.g.config)
   let effectiveName =
     if f1.name != "": f1.name
     else: moduleNameFromPath(f2)
@@ -96,7 +120,7 @@ proc importSingleFile*(c: var SemContext; dest: var TokenBuf; f1: ImportedFilena
   if not c.processedModules.contains(suffix):
     c.meta.importedFiles.add f2
     if f1.plugin.len == 0:
-      if (c.canSelfExec or c.inWhen > 0) and needsRecompile(f2, suffixToNif suffix):
+      if (CanSelfExec in c.flags or c.inWhen > 0) and needsRecompile(f2, suffixToNif suffix):
         selfExec c, f2, (if f1.isSystem: " --isSystem" else: "")
 
     result = identToSym(c, moduleName, ModuleY)
@@ -107,16 +131,21 @@ proc importSingleFile*(c: var SemContext; dest: var TokenBuf; f1: ImportedFilena
     publish result, moduleDecl, SemcheckBodies
   else:
     result = c.processedModules.getOrQuit(suffix)
-  let s = Sym(kind: ModuleY, name: result, pos: ImportedPos)
-  # An import that lands under THIS module's own name shadows the implicit
-  # self-module symbol, exactly like in Nim: after `import std/math as m`
-  # inside `m.nim`, `m.sin` is math's `sin` and `m` no longer qualifies this
-  # module. Without the removal both symbols sit in the same scope under the
-  # same name, so every qualified use resolves to a two-element sym choice and
-  # dies with "ambiguous identifier" (nim-lang/nimony#2308). A no-op whenever
-  # the names differ, which is the normal case.
-  c.currentScope.removeOverloadable(moduleName, c.selfModuleSym)
-  c.currentScope.addOverloadable(moduleName, s)
+  # A module reached only through a re-export of some of its symbols
+  # (`export m.foo`) gets no name in scope: `m` would qualify every export of
+  # `m`, past the re-export's filter, and clash with an import aliased to the
+  # same name. Re-exporting the whole module (`export m`) brings its name along.
+  if f1.name != "" or mode.kind != FromImport:
+    let s = Sym(kind: ModuleY, name: result, pos: ImportedPos)
+    # An import that lands under this module's own name shadows the implicit
+    # self-module symbol, exactly like in Nim: after `import std/math as m`
+    # inside `m.nim`, `m.sin` is math's `sin` and `m` no longer qualifies this
+    # module. Without the removal both symbols sit in the same scope under the
+    # same name, so every qualified use resolves to a two-element sym choice and
+    # dies with "ambiguous identifier" (nim-lang/nimony#2308). A no-op whenever
+    # the names differ, which is the normal case.
+    c.currentScope.removeOverloadable(moduleName, c.selfModuleSym)
+    c.currentScope.addOverloadable(moduleName, s)
   let module = addr c.importedModules.mgetOrPut(result, ImportedModule(path: f2, fromPlugin: f1.plugin))
   loadInterface suffix, module.iface, result, c.importTab, c.converters,
                 exports, mode
@@ -129,22 +158,41 @@ proc importSingleFile*(c: var SemContext; dest: var TokenBuf; f1: ImportedFilena
 proc importSingleFile*(c: var SemContext; dest: var TokenBuf; f1: ImportedFilename; origin: string;
                       filter: ImportFilter;
                       info: NifLineInfo) =
-  var exports: seq[(string, ImportFilter)] = @[] # ignored
+  var exports: seq[ExportEntry] = @[] # ignored
   discard importSingleFile(c, dest, f1, origin, filter, exports, info)
 
+proc importPluginImports*(c: var SemContext) =
+  ## The program imports of every plugin this module ran join the program,
+  ## without names in scope: see `semos.pluginProgramImports`. `deps.nim` has
+  ## already semchecked them before us.
+  var dest = createTokenBuf(4) # no errors: only existing files are imported
+  var sources = move c.pluginSources # `importSingleFile` mutates `c`
+  for src in sources:
+    for path in pluginProgramImports(src, c.g.config):
+      if moduleSuffix(path, c.g.config) != c.thisModuleSuffix:
+        importSingleFile c, dest, ImportedFilename(path: path), src,
+          ImportFilter(kind: FromImport, list: initHashSet[StrId]()), NoLineInfo
+  c.pluginSources = move sources
+
 proc importSingleFileConsiderExports(c: var SemContext; dest: var TokenBuf; f1: ImportedFilename; origin: string; filter: ImportFilter; info: NifLineInfo) =
-  var exports: seq[(string, ImportFilter)] = @[]
-  let source = importSingleFile(c, dest, f1, origin, filter, exports, info)
+  var exports: seq[ExportEntry] = @[]
+  discard importSingleFile(c, dest, f1, origin, filter, exports, info)
+  # cyclic modules can export each other; a filter only narrows along a chain,
+  # so the pairs run out:
+  var followed: seq[(string, ImportFilter)] = @[]
   while exports.len != 0:
-    var newExports: seq[(string, ImportFilter)] = @[]
+    var newExports: seq[ExportEntry] = @[]
     for ex in exports:
-      let file = ImportedFilename(path: ex[0], name: "")
-      let forward = importSingleFile(c, dest, file, origin, ex[1], newExports, info)
-      let modEntry = addr c.importedModules.getOrQuit(source)
-      if modEntry[].exports.hasKey(forward):
-        unionFilter(modEntry[].exports.getOrQuit(forward), ex[1])
-      else:
-        modEntry[].exports[forward] = ex[1]
+      let file = ImportedFilename(path: ex.path, name: "")
+      var found: seq[ExportEntry] = @[]
+      let forward = importSingleFile(c, dest, file, origin, ex.filter, found, info)
+      # qualified lookup (`outer.hello`) finds a forwarded module through the
+      # module that exports it, whatever the `import` filters:
+      c.importedModules.getOrQuit(ex.module).exports[forward] = ex.offered
+      let step = (ex.path, ex.filter)
+      if step notin followed:
+        followed.add step
+        for f in found: newExports.add f
     exports = newExports
 
 proc cyclicImport(c: var SemContext; dest: var TokenBuf; x: var Cursor) =
@@ -155,51 +203,26 @@ proc cyclicImport(c: var SemContext; dest: var TokenBuf; x: var Cursor) =
   ## scope, so `x` is positioned at children. We walk those.
   let info = x.info
   while x.hasMore:
-    var isCyclic = false
-    if x.isTagLit and x.exprKind == PragmaxX:
-      var y = x
-      inc y, SkipTag
-      skip y, AnyExpr  # filename expr
-      if y.substructureKind == PragmasU:
-        inc y, SkipTag
-        if y.isIdent and pool.strings[y.strId] == "cyclic":
-          isCyclic = true
-
-    if isCyclic:
-      # Manually parse the pragmax wrapper to extract the filename
+    if isCyclicImport(x):
       var files: seq[ImportedFilename] = @[]
       var hasError = false
-      x.into PragmaxX:
-        filenameVal(x, files, hasError, allowAs = false)
-        skip x, SkipPragmas # skip (pragmas cyclic)
-        while x.hasMore: skip x, SkipFull
-
+      importedFilename(x, files, hasError)
       if not hasError:
         let origin = getFile(info)
         for f1 in files:
           let f2 = resolveFile(c.g.config.paths, origin, f1.path)
           if not semos.fileExists(f2):
-            c.buildErr dest, info, "file not found: " & f2
+            c.buildErr dest, info, "cannot open file: " & f1.path
             continue
-          let suffix = moduleSuffix(f2, c.g.config.paths)
-          var moduleSym = SymId(0)
-          if not c.processedModules.contains(suffix):
-            c.meta.importedFiles.add f2
-            let moduleName = pool.strings.getOrIncl(f1.name)
-            moduleSym = identToSym(c, moduleName, ModuleY)
-            c.processedModules[suffix] = moduleSym
-            let s = Sym(kind: ModuleY, name: moduleSym, pos: ImportedPos)
-            if f1.name != "":
-              c.currentScope.addOverloadable(moduleName, s)
-            var moduleDecl = createTokenBuf(2)
-            moduleDecl.addParLe(ModuleY, info)
-            moduleDecl.addParRi()
-            publish moduleSym, moduleDecl, SemcheckBodies
+          let suffix = moduleSuffix(f2, c.g.config)
+          if suffix in c.cycleGroup:
+            # Defer the actual interface loading until after phase1/phase2.
+            deferCyclicModule(c, suffix, f2, f1.name, info)
           else:
-            moduleSym = c.processedModules.getOrQuit(suffix)
-          discard c.importedModules.mgetOrPut(moduleSym, ImportedModule(path: f2))
-          # Defer the actual interface loading until after phase1/phase2
-          c.deferredCyclicImports.add (suffix, moduleSym)
+            # `{.cyclic.}` on an edge that closes no cycle: the build gave the
+            # target a node of its own, so its interface exists already.
+            importSingleFileConsiderExports c, dest, f1, origin,
+              ImportFilter(kind: ImportAll), info
     else:
       # Non-cyclic import in same statement; skip it (should not happen in practice)
       skip x
@@ -212,15 +235,9 @@ proc doImports(c: var SemContext; dest: var TokenBuf; files: seq[ImportedFilenam
     onConceptImportsChanged(c)
 
 template maybeCyclic(c: var SemContext; dest: var TokenBuf; x: var Cursor) =
-  if x.isTagLit and x.exprKind == PragmaxX:
-    var y = x
-    inc y
-    skip y
-    if y.substructureKind == PragmasU:
-      inc y
-      if y.isIdent and pool.strings[y.strId] == "cyclic":
-        cyclicImport(c, dest, x)
-        return
+  if isCyclicImport(x):
+    cyclicImport(c, dest, x)
+    return
 
 proc takeImportedName(x: var Cursor; names: var HashSet[StrId];
                       hasError: var bool) =
@@ -326,7 +343,7 @@ proc semExportSymbol(c: var SemContext; dest: var TokenBuf; n: var Cursor) =
     let oldPhase = c.phase
     c.phase = SemcheckBodies
     # every overload of `module.name` is exported, so the choice is the answer
-    semExpr c, dest, it, {KeepChoices}
+    semExpr c, dest, it, {KeepChoices, KeepMagics}
     c.phase = oldPhase
     n = it.n
   else:
@@ -358,7 +375,6 @@ proc doExport(c: var SemContext; dest: var TokenBuf; sym: SymId; info: NifLineIn
     # overrides previous export mode if exists
     c.exports[sym] = ImportFilter(kind: ImportAll)
   else:
-    let name = pool.symString(sym)
     let suffix = pool.symModule(sym)
     if suffix == "":
       c.buildErr dest, info, "cannot export non-global symbol"
@@ -395,6 +411,11 @@ proc doExport(c: var SemContext; dest: var TokenBuf; sym: SymId; info: NifLineIn
 
 proc semExport*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let info = it.n.info
+  if c.phase != SemcheckBodies and c.deferredCyclicImports.len > 0:
+    # A cycle group member: the interfaces of `{.cyclic.}` imports are only
+    # loaded after phase1, so resolve the export in phase3.
+    takeTree dest, it.n
+    return
   var x = it.n
   skip it.n
   x.into:  # (export …)
@@ -425,29 +446,6 @@ proc semExport*(c: var SemContext; dest: var TokenBuf; it: var Item) =
 
   producesVoid c, dest, info, it.typ
 
-proc doExportExcept(c: var SemContext; dest: var TokenBuf; moduleSym, sym: SymId; info: NifLineInfo) =
-  let name = pool.symString(sym)
-  let suffix = pool.symModule(sym)
-  if not c.processedModules.hasKey(suffix) or
-      c.processedModules.getOrQuit(suffix) != moduleSym:
-    # doesn't belong to exported module, no need to consider
-    return
-  var basename = pool.symBasename(sym)
-  let strId = pool.strings.getOrIncl(basename)
-  if c.exports.hasKey(moduleSym):
-    let entry = addr c.exports.getOrQuit(moduleSym)
-    case entry[].kind
-    of ImportAll:
-      entry[] = ImportFilter(kind: ImportExcept, list: initHashSet[StrId]())
-      entry[].list.incl strId
-    of FromImport:
-      entry[].list.excl strId
-    of ImportExcept:
-      entry[].list.incl strId
-  else:
-    c.exports[moduleSym] = ImportFilter(kind: ImportExcept, list: initHashSet[StrId]())
-    c.exports.getOrQuit(moduleSym).list.incl strId
-
 proc semExportExcept*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let info = it.n.info
   var x = it.n
@@ -463,6 +461,8 @@ proc semExportExcept*(c: var SemContext; dest: var TokenBuf; it: var Item) =
       c.buildErr dest, info, "expected module for `export except`"
       return
 
+    # the list holds names, whatever module declares them:
+    var excluded = ImportFilter(kind: ImportExcept, list: initHashSet[StrId]())
     while x.hasMore:
       let info = x.info
       var symBuf = createTokenBuf(8)
@@ -470,9 +470,9 @@ proc semExportExcept*(c: var SemContext; dest: var TokenBuf; it: var Item) =
       var syms = beginRead(symBuf)
       case syms.kind
       of Ident:
-        c.buildErr dest, info, "undeclared identifier: " & pool.strings[syms.strId]
+        excluded.list.incl syms.strId
       of Symbol:
-        doExportExcept(c, dest, moduleSym, syms.symId, info)
+        excluded.list.incl pool.symNameId(syms.symId)
       of TagLit:
         case syms.exprKind
         of ErrX:
@@ -481,11 +481,15 @@ proc semExportExcept*(c: var SemContext; dest: var TokenBuf; it: var Item) =
           syms.into:
             while syms.hasMore:
               assert syms.isSymbol
-              doExportExcept(c, dest, moduleSym, syms.symId, info)
+              excluded.list.incl pool.symNameId(syms.symId)
               inc syms, AnyExpr
         else:
           c.buildErr dest, info, "not an identifier for `export`"
       else:
         c.buildErr dest, info, "not an identifier for `export`"
+    if c.exports.hasKey(moduleSym):
+      unionFilter(c.exports.getOrQuit(moduleSym), excluded)
+    else:
+      c.exports[moduleSym] = excluded
 
   producesVoid c, dest, info, it.typ

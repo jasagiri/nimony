@@ -2,7 +2,7 @@
 # that runs concurrently with the mutators and with other collecting threads.
 # Selected by `--mm:yrc` via `include "$MM"` in `system.nim`.
 #
-# The collector IS Nim's `lib/system/yrc.nim` (and its `cellseqs_v2.nim`),
+# The collector is Nim's `lib/system/yrc.nim` (and its `cellseqs_v2.nim`),
 # copied into `system/upstream/` by `hastur` at the commit
 # `system/upstream.commit` pins; its header has the full story and
 # the Lean/TLA+ proofs of the invariants live next to it in the Nim
@@ -33,6 +33,8 @@ template atomicFetchAdd(p: ptr int; val: int; mem: AtomMemModel): int =
   atomicAddFetch(p, val, mem) -% val
 template atomicFetchSub(p: ptr int; val: int; mem: AtomMemModel): int =
   atomicSubFetch(p, val, mem) +% val
+func atomicFetchOr(p: ptr int; val: int; mem: AtomMemModel): int {.sync,
+  intrinsic: "AtomicFetchOr".}
 proc atomicInc(memLoc: var int; x: int = 1): int {.inline.} =
   atomicAddFetch(addr memLoc, x, ATOMIC_SEQ_CST)
 proc atomicDec(memLoc: var int; x: int = 1): int {.inline.} =
@@ -51,7 +53,7 @@ proc increment(c: Cell) {.inline.} =
   discard atomicAddFetch(addr c.rc, rcIncrement, ATOMIC_ACQ_REL)
 
 # ---------------- the three primitives every strategy supplies ----------------
-# Only refs that CANNOT form a cycle use them for decrements.
+# Only refs that cannot form a cycle use them for decrements.
 
 func arcInc*(memLoc: var int) {.inline.} =
   ## Atomically increments the reference count.
@@ -90,8 +92,8 @@ type
   Cond = object
     seq: int ## bumped by every broadcast
 
-proc initLock(L: var Lock) {.inline.} = L.v = 0
-proc initCond(c: var Cond) {.inline.} = c.seq = 0
+func initLock(L: var Lock) {.inline.} = L.v = 0
+func initCond(c: var Cond) {.inline.} = c.seq = 0
 
 proc acquire(L: var Lock) {.inline.} =
   while atomicExchangeN(addr L.v, 1, ATOMIC_ACQUIRE) != 0:

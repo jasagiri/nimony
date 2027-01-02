@@ -23,7 +23,7 @@ when defined(nimony):
   {.feature: "lenientnils".}
 
 import std / [assertions, tables, syncio] # syncio: `quit`
-from std / os import fileExists           # NOT a whole `os` import: it exports a
+from std / os import fileExists           # not a whole `os` import: it exports a
                                           # `FileId` that collides with nifcore's
 import ".." / "lib" / nifcoreparse        # re-exports nifcore + parse
 import ".." / "lib" / nifcdecl              # stmtKind/symKind/pragmaKind, decls
@@ -61,7 +61,8 @@ type
     types*: seq[Cursor]                  ## points into MainModule.src
     filename*: string
     config*: ConfigRef
-    mem*: seq[TokenBuf]                  ## intermediate results (computed types)
+    facts*: seq[string]                  ## platform facts: an `ite` over
+                                         ## `(defined "a" ...)` keeps one arm
     builtinTypes*: Table[string, Cursor]
     current*: TypeScope
     defs: Table[SymId, Definition]
@@ -89,7 +90,7 @@ proc loadForeign(c: var MainModule; s: SymId): Cursor =
     raiseAssert "Symbol not found in NIF module: " & key
   result = getDecl(m, key, c.tags, c.pool)   # share the main module's pool (SymId-keyed)
 
-proc firstChild(c: Cursor): Cursor {.inline.} =
+func firstChild(c: Cursor): Cursor {.inline.} =
   result = c
   inc result
 
@@ -137,12 +138,12 @@ proc extractExtern(c: var MainModule; n: var Cursor; pragmasAt: int;
       skip n
   bareImport = sawImportC and not sawHeaderish
 
-proc registerTypeBody(c: var MainModule; declPos: Cursor) =
+func registerTypeBody(c: var MainModule; declPos: Cursor) =
   ## Map a `(type …)` decl's body position to the decl, so `tracebackTypeC` can
   ## recover the decl from a body cursor without walking the buffer backwards.
   c.typeBodyToDecl[asTypeDecl(declPos).body.toUniqueId()] = declPos
 
-proc tracebackTypeC*(c: var MainModule; n: Cursor): Cursor =
+func tracebackTypeC*(c: var MainModule; n: Cursor): Cursor =
   ## The nifcore replacement for the nifcursors backward walk: given a type
   ## *body* cursor, return its enclosing `(type …)` declaration. Returns
   ## `default(Cursor)` for an unregistered body (e.g. an anonymous inline type).
@@ -150,7 +151,7 @@ proc tracebackTypeC*(c: var MainModule; n: Cursor): Cursor =
 
 proc canLoadForeign*(c: var MainModule; s: SymId): bool =
   ## True when `getDeclOrNil` would find a declaration for `s` — i.e. the owning
-  ## module's file exists AND its embedded index names `s`. `getDeclOrNil`
+  ## module's file exists and its embedded index names `s`. `getDeclOrNil`
   ## *asserts* on either failure, which is right for a consumer that needs the
   ## declaration to proceed; a consumer that is merely ASKING (an optimizer
   ## looking for a function summary) needs "no" to be an answer. Warms the
@@ -204,10 +205,10 @@ proc getExtern*(c: var MainModule; s: SymId): StrId =
 proc registerLocal*(c: var MainModule; s: SymId; typ: Cursor) =
   c.current.locals[s] = typ
 
-proc openScope*(c: var MainModule) =
+func openScope*(c: var MainModule) =
   c.current = TypeScope(locals: initTable[SymId, Cursor](), parent: c.current)
 
-proc closeScope*(c: var MainModule) =
+func closeScope*(c: var MainModule) =
   c.current = c.current.parent
 
 # ---- module loading -------------------------------------------------------
@@ -221,6 +222,13 @@ proc processToplevelDecl(c: var MainModule; n: var Cursor; kind: LengSym;
   let extern = extractExtern(c, n, pragmasAt, isImport, bareImport)
   c.defs[s] = Definition(pos: decl, kind: kind, extern: extern,
                          isImport: isImport, bareImport: bareImport)
+
+proc registerProcDecl*(c: var MainModule; decl: Cursor) =
+  ## Make a `(proc …)` a pass synthesizes known before it is part of the
+  ## module, so `getDeclOrNil` finds it. `decl` must stay valid as long as `c`
+  ## is used.
+  var n = decl
+  processToplevelDecl(c, n, ProcY, 3)
 
 proc detectToplevelDecls(c: var MainModule) =
   var n = cursorAt(c.src, 0)
@@ -248,7 +256,7 @@ proc detectToplevelDecls(c: var MainModule) =
 type
   DensifyRemap = object
     ## Id translation for densifying a buffer whose pools differ from `dest`'s
-    ## (the `.bif` load path: bif mints fresh pools — its INVARIANT — while the
+    ## (the `.bif` load path: bif mints fresh pools — its invariant — while the
     ## backends need the canonical Leng tag pool for `stmtKind` & co to decode).
     ## Inactive (empty `tagMap`) when source and dest share pools: densify's
     ## string-based re-adds (`strVal`/`symName` resolve against the *cursor's*
@@ -323,7 +331,7 @@ proc load*(filename: string; pool: Pool = nil; tags: TagPool = nil): MainModule 
   ## filenames stay `.nif` throughout the pipeline, the content decides.
   ## Text is parsed with a canonical Leng tag pool so interned TagIds equal the
   ## master ordinals that `stmtKind`/`typeKind`/`symKind` decode against; a
-  ## `.bif` is loaded zero-copy with its own fresh pools (the bif INVARIANT)
+  ## `.bif` is loaded zero-copy with its own fresh pools (the bif invariant)
   ## and translated to the canonical pools during the densify copy below.
   ##
   ## `pool`/`tags`: intern into these instead of fresh ones, so the module's

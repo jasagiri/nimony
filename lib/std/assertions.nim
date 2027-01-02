@@ -2,30 +2,50 @@ import std/syncio
 
 const assertionsEnabled* = not defined(danger) and not defined(noAssertions)
   ## Whether `assert` expands to anything at all. Follows Nim's convention:
-  ## `-d:release` KEEPS assertions, `-d:danger` removes them, and
+  ## `-d:release` keeps assertions, `-d:danger` removes them, and
   ## `-d:noAssertions` removes them on its own — the last one so a build can drop
   ## the checks without also turning off bound checks and overflow checks, which
   ## is what you want when profiling: an `assert` costs a compare, a branch and a
   ## string literal at every call site, and those are not what is being measured.
 
-proc raiseAssert*(msg: string) {.noreturn.} =
-  echo "[Assertion Failure] ", msg
-  quit 1
+func raiseAssert*(msg: string) {.noreturn.} =
+  ## Terminates the program after printing an assertion failure. The process
+  ## does not return, so the output cannot be observed as a side effect of the
+  ## caller.
+  {.cast(noSideEffect).}:
+    echo "[Assertion Failure] ", msg
+    quit 1
+
+func failedAssertImpl*(msg: string) {.noinline, noreturn.} =
+  ## Raises an assertion failure, but is hidden from the effect system: the
+  ## process terminates, so a failed assertion cannot return a side effect to
+  ## its caller. Mirrors upstream Nim's `failedAssertImpl`, and keeps `assert`
+  ## usable inside `func` (and therefore inside read-only accessors).
+  raiseAssert(msg)
 
 template assert*(cond: bool; msg = "") =
   when assertionsEnabled:
-    # The failure path is a single `noreturn` CALL, never inlined code. Expanding
+    # The failure path is a single `noreturn` call, never inlined code. Expanding
     # `echo`+`quit` at every site added ~30 instructions of cold code to procs
     # whose hot body is two — which bloats the image, wrecks I-cache density and
     # (worse) pushes tiny accessors like `nifcore.kind` over the inliner's size
     # cap, so they stay real calls forever.
     if not cond:
-      raiseAssert(msg)
+      failedAssertImpl(msg)
   else:
     # Compiled out entirely. `assert` is a run-time debugging aid and nothing
     # more: a claim the contract prover may rely on is `{.assert: cond.}`, which
     # is judged at compile time and cannot be switched off.
     discard
+
+template doAssert*(cond: bool; msg = "") =
+  ## Like `assert`, but always checked: neither `-d:danger` nor
+  ## `-d:noAssertions` removes it.
+  runnableExamples:
+    doAssert 1 + 1 == 2, "math"
+
+  if not cond:
+    failedAssertImpl(msg)
 
 template rcOf[T](r: ref T): int =
   ## The zero-based count in the header word at offset 0. A runtime that keeps

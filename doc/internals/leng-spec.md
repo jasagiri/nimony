@@ -1,5 +1,9 @@
-Leng dialect
-============
+Leng dialect (Arkham IR)
+========================
+
+Leng is the **Arkham IR**: the IR that shoggoth produces and that arkham, lengc
+and the other back ends consume. Its control flow follows the
+[multi-join IR](multi_join_ir.md) model.
 
 Leng is a dialect of [NIF](https://github.com/nim-lang/nifspec/blob/master/doc/nif-spec.md) designed to be good midlevel IR where generics have been instantiated etc. Its benefits are:
 
@@ -89,6 +93,7 @@ IntBits ::= ('+' | '-') [0-9]+
 Lvalue ::= Symbol | (deref Expr (cppref)?) |
              (at Expr Expr) | # array indexing
              (dot Expr Symbol Number) | # field access
+             (baseobj Type Number Expr) | # the parent's part, `Number` levels up
              (pat Expr Expr) | # pointer indexing
              (errv) | (ovf)
 
@@ -106,6 +111,7 @@ Expr ::= Number | CharLiteral | StringLiteral |
          (par Expr) | # wraps the expression in parentheses
          (addr Lvalue (cppref)?) | # "address of" operation
          (nil) | (false) | (true) |
+         (defined StringLiteral+) | # a platform test, see "Platform facts"
          (inf) | (neginf) | (nan) |
          (and Expr Expr) | # "&&"
          (or Expr Expr) | # "||"
@@ -115,7 +121,7 @@ Expr ::= Number | CharLiteral | StringLiteral |
          (alignof Type) |
          (offsetof Type SYMBOL) |
          (oconstr Type (kv Symbol Expr)*) |  # (object constructor){...}
-         (aconstr Type Expr*) |              # array constructor
+         (aconstr Type Expr*) |              # array constructor; no Expr: all zero
          ArithExpr |
          (shr Type Expr Expr) |
          (shl Type Expr Expr) |
@@ -147,16 +153,16 @@ TryStmt ::= (try StmtList StmtList StmtList)
 RaiseStmt ::= (raise [Empty | Expr])
 AsgnStmt ::= (asgn Lvalue Expr)
 KeepOverflowStmt ::= (keepovf ArithExpr Lvalue)
-IfStmt ::= (if (elif Expr StmtList)+ (else StmtList)? )
-WhileStmt ::= (while Expr StmtList)
-LoopStmt ::= (loop StmtList Expr StmtList) # pre-condition stmts, condition, body
+IfStmt ::= (if (elif Expr StmtList)+ (else StmtList)? ) # legacy, see "Control flow"
+WhileStmt ::= (while Expr StmtList) # legacy, see "Control flow"
+LoopStmt ::= (loop (stmts Stmt* ContinueStmt))
+ContinueStmt ::= (continue [Empty | Expr]) # the back-edge; only as a loop's last statement
 CaseStmt ::= (case Expr (of BranchRanges StmtList)* (else StmtList)?)
 LabelStmt ::= (lab SymbolDef)
 JumpStmt ::= (jmp Symbol)
 ScopeStmt ::= (scope StmtList)
 DiscardStmt ::= (discard Expr)
 IteStmt ::= (ite Expr StmtList [Empty | StmtList]) # if-then-else
-ItecStmt ::= (itec Expr StmtList [Empty | StmtList]) # same as ite
 MflagDecl ::= (mflag SymbolDef) # materialized control flow flag (bool)
 VflagDecl ::= (vflag SymbolDef) # virtual control flow flag (bool)
 JtrueStmt ::= (jtrue Symbol+) # set flags to true; last flag becomes a goto target
@@ -172,7 +178,6 @@ Stmt ::= Call |
          KeepOverflowStmt |
          IfStmt |
          IteStmt |
-         ItecStmt |
          WhileStmt |
          LoopStmt |
          (break) |
@@ -383,7 +388,7 @@ be done with the `(keepovf)` construct:
 (var :a.0 . (i +32) +90)
 (var :b.0 . (i +32) +223231343)
 (keepovf (add (i +32) a.0 b.0) x.0)
-(if (elif (ovf) (stmts (asgn (ovf) (false)) (call printf.c "overflow")))
+(if (elif (ovf) (stmts (call printf.c "overflow")))
     (else (call printf.c "no overflow")))
 ```
 
@@ -392,13 +397,41 @@ As `keepovf` is a statement and not an expression, a code generator typically ha
 introduce temporaries for nested expressions. This is also required for
 GCC's `__builtin_saddll_overflow` construct and is the real reason for this strange design.
 
-The `(ovf)` flag is an lvalue and can be set to `(false)` to reset the flag:
+The flag is not sticky: every `keepovf` sets it to whether *its* operation
+overflowed, so `(ovf)` reports the most recent `keepovf` of the function and
+nothing earlier. A body that reads the flag therefore stays correct when it is
+inlined into a caller with checked arithmetic of its own. Read `(ovf)` right
+after its `keepovf`; a call in between may be inlined and bring a `keepovf` of
+its own. Native code generation relies on this: there the flag is the CPU's.
 
-```
-(asgn (ovf) (false))
-```
 
-This is not optional! It is required for reliable native code generation.
+Platform facts: defined
+-----------------------
+
+`(defined "linux" "bsd")` is a platform test that survives into Leng, so that
+one set of `.nif` files can be compiled for different targets. It is a `bool`
+that is true when one of its string literals is a **platform fact**; facts are
+plain strings and are not validated against any list.
+
+- `--os:x` and `--cpu:x` make `x` a fact; `--plat:x` adds the fact `x` and may
+  be repeated. The Nimony driver passes every platform name `defined()` holds
+  for on the target (`posix`, `bsd`, ...) as `--plat`.
+- Only the code generator evaluates it (lengc's C and LLVM generators,
+  arkham, jorogumo). There is no pre-pass: the generator's `ite` handler
+  collapses an `ite` whose condition **is** a `(defined ...)` to the arm the
+  facts pick, and every walk over a body that precedes code generation
+  (arkham's analyser and planner, its callee collection) visits only that arm.
+  The other arm may refer to things that do not exist on the target.
+  `and`/`or`/`not` over `defined` are not evaluated; the frontend never emits
+  them. A `(defined ...)` outside an `ite` condition is not produced either;
+  lengc gives it its value.
+- Every pass in between, `shoggoth opt` included, treats it as an opaque
+  constant `bool` without side effects: both arms of its `ite` stay live.
+
+Nimony emits it under `.feature: "totalWhens"`: `when defined(linux) or
+defined(bsd): A elif defined(windows): B else: C` becomes
+`(ite (defined "linux" "bsd") A (ite (defined "windows") B C))`. A missing
+`else` is no error: if no branch is taken, nothing is.
 
 
 NJ instructions
@@ -407,36 +440,30 @@ NJ instructions
 Leng has grown support for NJ ("No Jumps") instructions. These are lower-level control flow
 primitives that can be more efficient than structured `if`/`while` statements.
 
-### ite and itec
+### Control flow: ite, loop, continue
 
-`(ite Expr StmtList [Empty | StmtList])` is a simplified if-then-else. Unlike `(if)` which
-supports multiple `elif` branches, `ite` has exactly one condition, one then-branch and an
-optional else-branch.
+Leng's control flow is `ite`, `loop`, `case`, `lab` and `jmp` (nimony#2984). `if`,
+`while` and `break` are being phased out: `{.assembler.}` bodies still use them, and
+the producers and consumers are being migrated.
 
-`(itec)` has the same structure and semantics as `(ite)`.
+`(ite Expr StmtList [Empty | StmtList])` is if-then-else: exactly one condition, one
+then-branch and an optional else-branch. An `elif` chain is a nest of `ite`s.
 
-### loop
+`(loop (stmts Stmt* (continue [Empty | Expr])))` is a loop. Its body's last statement is
+the `continue`, the loop's sole back-edge:
 
-`(loop StmtList Expr StmtList)` is a loop with a pre-condition block. The first `StmtList`
-runs before the condition is tested. If the condition is false, the loop breaks. Then the
-body `StmtList` runs.
+- `(continue .)` always repeats. Such a loop is left only by a `(jmp L)` to a label
+  after it.
+- `(continue X)` repeats while `X` holds; otherwise control falls out of the loop to the
+  statement after it. `X` has no effect: no call, no write, no flag read (`ovf`). A load
+  is fine. `X` may read locals the body declared, since it is part of the body.
 
-### mflag and vflag
+Because the condition sits at the END of the body, it is evaluated in the loop like any
+other expression, and "a subexpression may be evaluated in a new statement in front of its
+statement" holds for it too. A `while c: b` is therefore expressed as a guarded
+bottom-tested loop, `(ite c (stmts (loop (stmts b (continue c)))) .)`, which evaluates
+`c` exactly as often as the `while` did.
 
-`(mflag SymbolDef)` declares a **materialized** control flow flag. It is a boolean variable
-initialized to `false`. Its value is observable at runtime and generates a real C variable
-of type `NB8`.
-
-`(vflag SymbolDef)` declares a **virtual** control flow flag. It is also a boolean initialized
-to `false`, but the code generator can optimize it away entirely. When `(ite (not vflagSym) ...)`
-is used with a vflag, the code generator knows the condition is always true and emits only the
-then-branch, eliminating the `if` statement.
-
-### jtrue
-
-`(jtrue Symbol+)` sets the listed flag symbols to `true`. The last symbol in the list is
-special: it becomes a `goto` target. This allows the code generator to turn a flag-set
-followed by a conditional check into a direct jump.
 
 ### The (lab) marker in ite
 

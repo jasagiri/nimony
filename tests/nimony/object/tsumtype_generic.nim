@@ -1,4 +1,4 @@
-import std/[syncio, assertions]
+import std/[syncio, assertions, result]
 import deps/msumtype_generic
 
 # Explicit type annotation with imported generic sum type:
@@ -96,5 +96,84 @@ assert sum(leaf) == 42
 assert sum(Leaf(val: 7)) == 7
 let inferredLeaf = Leaf(val: 5)
 assert sum(inferredLeaf) == 5
+
+# A sum type constructor takes the type its context expects, here a routine
+# body's last expression.
+type
+  Res[T, E] = object
+    case
+    of Ok: v: T
+    of Err: e: E
+
+# The return type is the expected type of a routine body's last expression,
+# as it already is for `result = ...` and `return ...`.
+proc ok[T, E](x: T): Res[T, E] = Ok(v: x)
+func okInt(x: int): Res[int, string] = Ok(v: x)
+func failed(msg: string): Res[int, string] = Err(e: msg)
+
+# Also when every branch of the last expression is a constructor.
+func pick(b: bool): Res[int, string] =
+  if b: Ok(v: 5) else: Err(e: "off")
+
+func grade(n: int): Res[int, string] =
+  case n
+  of 0: Err(e: "zero")
+  else: Ok(v: n)
+
+func show(r: Res[int, string]): string =
+  case r
+  of Ok(v): result = "ok " & $v
+  of Err(e): result = "err " & e
+
+let r: Res[int, string] = ok(1)
+assert show(r) == "ok 1"
+assert show(okInt(2)) == "ok 2"
+assert show(failed("no")) == "err no"
+assert show(pick(true)) == "ok 5"
+assert show(pick(false)) == "err off"
+assert show(grade(0)) == "err zero"
+assert show(grade(7)) == "ok 7"
+
+# `Result`'s fields are private to `std/result`; a pattern binds them in a
+# generic and in a template of another module too
+# (planetis-m/nimony-bugs-llms#87):
+proc okOr[T](r: Result[T, string]; d: T): T =
+  case r
+  of Ok(v): result = v
+  of Err(e): result = d
+
+template errLen(r: Result[int, string]): int =
+  var n = -1
+  case r
+  of Ok(v): n = v
+  of Err(e): n = e.len
+  n
+
+assert okOr(result.ok[int, string](5), 0) == 5
+assert okOr(err[int, string]("x"), 9) == 9
+assert errLen(err[int, string]("bad")) == 3
+
+# A pattern names a branch of the selector's own type, not the branch of
+# that name of another sum type in scope, `Res` here:
+func flipMsg(f: Flip): string =
+  case f
+  of Ok(n): result = $n
+  of {Err}(msg): result = msg
+
+assert flipMsg(flipErr("flip")) == "flip"
+
+# A constructor names a branch of the expected type, not the first branch
+# of that name in scope (`Res`'s):
+let flipped: Flip = Err(msg: "flop")
+assert flipMsg(flipped) == "flop"
+func flipOk(n: int): Flip = Ok(n: n)
+assert flipMsg(flipOk(3)) == "3"
+type LocalFlip = object # declared after `Res`
+  case
+  of Err: lmsg: string
+  of Ok: ln: int
+let localOk: LocalFlip = Ok(ln: 4)
+{.cast(uncheckedAccess).}:
+  assert localOk.ln == 4
 
 echo "tsumtype_generic: OK"

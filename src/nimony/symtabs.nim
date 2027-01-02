@@ -43,12 +43,25 @@ iterator stylesOfScope*(s: Scope; name: StrId; ignoreStyle: bool): StrId {.sideE
     for k in styleSiblings(name):
       if s.tab.hasKey(k): yield k
 
+proc suspendShadows*(s: Scope): seq[Table[StrId, int]] =
+  ## Declarations made until `resumeShadows` are not undone by a rollback of
+  ## a shadow scope that is open on `s` now. Used by `resolveDeferredLocal`
+  ## (semdecls.nim), which declares a toplevel local found on demand.
+  result = move s.undo
+
+proc resumeShadows*(s: Scope; undo: sink seq[Table[StrId, int]]) =
+  s.undo = undo
+
 proc openShadowScope*(s: Scope) =
   s.undo.add initTable[StrId, int]()
 
 proc commitShadowScope*(s: Scope) =
-  let newLen = s.undo.len - 1
-  s.undo.shrink newLen
+  let last = s.undo.len - 1
+  if last > 0:
+    # an enclosing shadow scope must still be able to undo what this one kept
+    for k, oldLen in uncheckedBorrow(s.undo[last]):
+      if not s.undo[last-1].hasKey(k): s.undo[last-1][k] = oldLen
+  s.undo.shrink last
 
 proc rollbackShadowScope*(s: Scope) =
   let last = s.undo.len - 1

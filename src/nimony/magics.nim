@@ -18,7 +18,7 @@ template res(t: ExprKind | StmtKind | TypeKind; bits = 0): (string, int) = ($t, 
 const
   TypedMagic* = -3
 
-proc magicToTag*(m: string; bits: int): (string, int) =
+func magicToTag*(m: string; bits: int): (string, int) =
   case m
   of "Defined": res DefinedX
   of "Declared": res DeclaredX
@@ -32,8 +32,12 @@ proc magicToTag*(m: string; bits: int): (string, int) =
   of "Pat": res PatX
   of "TupAt": res TupatX
   of "Asgn": res AsgnS
-  of "AddI", "AddU", "AddF64", "Succ": res AddX, TypedMagic
-  of "SubI", "SubU", "SubF64", "Pred": res SubX, TypedMagic
+  of "AddI", "AddU", "AddF64": res AddX, TypedMagic
+  of "SubI", "SubU", "SubF64": res SubX, TypedMagic
+  of "Succ": res SuccX, TypedMagic
+  of "Pred": res PredX, TypedMagic
+  of "Inc": res IncS, TypedMagic
+  of "Dec": res DecS, TypedMagic
   of "MulI", "MulU", "MulF64": res MulX, TypedMagic
   of "DivI", "DivU", "DivF64": res DivX, TypedMagic
   of "ModI", "ModU": res ModX, TypedMagic
@@ -53,6 +57,7 @@ proc magicToTag*(m: string; bits: int): (string, int) =
   of "Xor": res XorX
   of "SizeOf": res SizeofX
   of "CanFormCycles": res CanFormCyclesX
+  of "SupportsCopyMem": res SupportsCopyMemX
   of "Type", "TypeOf": res TypeofX
   of "Addr": res AddrX
   of "Deref": res DerefX
@@ -127,13 +132,18 @@ proc magicToTag*(m: string; bits: int): (string, int) =
   of "Fields": res FieldsX, TypedMagic
   of "FieldPairs": res FieldpairsX, TypedMagic
   of "Of": res InstanceofX
-  of "ProcCall": res ProccallX
+  of "ProcCall":
+    # the literal marks the magic's input `(proccall 1 (call F A*))`: without
+    # it, that is shaped like `semProccall`'s own output `(proccall F A*)`
+    res ProccallX, 1
   of "InternalTypeName": res InternalTypeNameX
   of "InternalFieldPairs": res InternalFieldPairsX, TypedMagic
   of "OrdinalEnum": res EnumT
   of "HoleyEnum": res HoleyEnumT
+  of "SumTypeEnum": res AnumT
   of "NaN": res NanX
   of "Inf": res InfX
+  of "NegInf": res NeginfX
   of "Is": res IsX
   of "BindSym": res BindSymX
   of "BindSymName": res BindSymNameX

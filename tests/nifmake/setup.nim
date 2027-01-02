@@ -41,7 +41,26 @@ proc runJob(job, dir: string) =
     when defined(posix):
       discard posix.kill(posix.getpid(), SIGTERM)
     quit "FAILURE: signal job survived"
-  of "first", "blocked": discard
+  of "groupA", "groupB":
+    # Writes `x` and `y`; notes whether the other build's node ran meanwhile.
+    let other = dir / (if job == "groupA": "groupB" else: "groupA") & ".started"
+    writeFile(dir / job & ".started", "")
+    let deadline = getMonoTime() + initDuration(seconds = 1)
+    while not fileExists(other) and getMonoTime() < deadline: sleep 10
+    if fileExists(other): writeFile(dir / "overlap", "")
+    writeFile(dir / "x", "")
+    writeFile(dir / "y", "")
+  of "gen":
+    # Like the compiler's tools: writes its output only when it changed.
+    let src = readFile(dir / "src")
+    if not fileExists(dir / "gen") or readFile(dir / "gen") != src:
+      writeFile(dir / "gen", src)
+    return
+  of "use":
+    if fileExists(dir / "kill"): quit 7
+    writeFile(dir / "use", readFile(dir / "gen"))
+    return
+  of "first", "blocked", "after": discard
   else: quit "FAILURE: unknown job " & job
   writeFile(dir / job, "done\n")
 
@@ -83,7 +102,7 @@ let root = currentSourcePath().parentDir.parentDir.parentDir
 let cache = root / "nimcache_static" / "nifmake-jobs"
 createDir(cache)
 
-for scenario in ["serial", "parallel", "failure", "signal"]:
+for scenario in ["serial", "parallel", "failure", "signal", "keepgoing"]:
   when not defined(posix):
     if scenario == "signal": continue
   let dir = cache / scenario
@@ -101,13 +120,20 @@ for scenario in ["serial", "parallel", "failure", "signal"]:
     graph.addJob(dir, "fast")
     graph.addJob(dir, "dependent", "fast")
   else:
+    # `after` becomes ready only once the failure was seen: `running` waits for
+    # the failing child to start.
+    let failing = if scenario == "keepgoing": "failure" else: scenario
     graph.addJob(dir, "running")
-    graph.addJob(dir, scenario)
-    graph.addJob(dir, "blocked", scenario)
+    graph.addJob(dir, failing)
+    graph.addJob(dir, "blocked", failing)
+    graph.addJob(dir, "after", "running")
   graph.add ")\n"
   let graphFile = dir / "build.nif"
   writeFile(graphFile, graph)
-  let parallel = if scenario == "serial": "" else: " --parallel:2"
+  let parallel = case scenario
+    of "serial": ""
+    of "keepgoing": " --parallel:2 --keepgoing"
+    else: " --parallel:2"
   let command = nifmake & parallel & " --profile --report run " & graphFile.quoteShell
   let (output, code) = execCmdEx(command)
   writeFile(dir / "result.log", output)
@@ -122,10 +148,72 @@ for scenario in ["serial", "parallel", "failure", "signal"]:
     require(cachedCode == 0 and cached.contains("total=0"),
             "up-to-date build launched commands:\n" & cached)
   else:
-    let expectedExit = if scenario == "failure": 7 else: 143
+    let expectedExit = if scenario == "signal": 143 else: 7
     require(code != 0 and output.contains("exit code " & $expectedExit),
             "wrong child failure status:\n" & output)
-    require(output.contains("total=2") and fileExists(dir / "running"),
+    require(fileExists(dir / "running"),
             "did not drain the other running child:\n" & output)
     require(not fileExists(dir / "blocked"), "launched dependent of failed child")
+    if scenario == "keepgoing":
+      require(output.contains("total=3") and fileExists(dir / "after"),
+              "--keepgoing stopped an independent job:\n" & output)
+    else:
+      require(output.contains("total=2") and not fileExists(dir / "after"),
+              "launched a job after a failure:\n" & output)
   echo "nifmake: ", scenario, " execution passed"
+
+block:
+  # `--lock`: two builds whose nodes write the same files but list them in
+  # other orders, as a `{.cyclic.}` group entered through different members
+  # does, build them once and never at the same time.
+  let dir = cache / "lock"
+  if dirExists(dir): removeDir(dir)
+  createDir(dir)
+  var builds: seq[Process] = @[]
+  for (job, first, second) in [("groupA", "x", "y"), ("groupB", "y", "x")]:
+    let graphFile = dir / job & ".nif"
+    writeFile(graphFile, "(.nif27)\n(stmts\n(cmd :" & job & " " &
+      nifString(getAppFilename()) & " " & nifString("--job:" & job) & " " &
+      nifString("--dir:" & dir) & ")\n(do " & job & " (input) (output " &
+      nifString(dir / first) & ") (output " & nifString(dir / second) & ")))\n")
+    builds.add startProcess(nifmake & " --lock:" & quoteShell(dir / "lock") &
+      " run " & graphFile.quoteShell,
+      options = {poEvalCommand, poStdErrToStdOut, poParentStreams})
+  for p in builds:
+    require(waitForExit(p) == 0, "a build sharing the lock failed")
+    close p
+  require(not fileExists(dir / "overlap"),
+          "two builds wrote the same outputs at the same time")
+  require(fileExists(dir / "groupA") xor fileExists(dir / "groupB"),
+          "the build that waited did not find the outputs current")
+  echo "nifmake: builds sharing outputs under --lock passed"
+
+for (scenario, dependency) in [("bump-input", "(input \"gen\")"),
+                               ("bump-phase", "(input) (inputsof gen)")]:
+  # `use` fails on a new `gen`. When `gen` then runs again and leaves its file
+  # as it was, `use` still has to run: it never read that content.
+  let dir = cache / scenario
+  if dirExists(dir): removeDir(dir)
+  createDir(dir)
+  var graph = "(.nif27)\n(stmts\n"
+  graph.addJob(dir, "gen", "src")
+  graph.addJob(dir, "use", "gen")
+  graph = graph.replace("(do use (input " & nifString(dir / "gen") & ")",
+    "(do use " & dependency.replace("\"gen\"", nifString(dir / "gen")))
+  graph.add ")\n"
+  writeFile(dir / "build.nif", graph)
+  proc build(src: string): (string, int) =
+    sleep 20 # a new mtime
+    writeFile(dir / "src", src)
+    execCmdEx(nifmake & " --report run " & quoteShell(dir / "build.nif"))
+  require(build("v1")[1] == 0, scenario & ": the first build failed")
+  writeFile(dir / "kill", "")
+  require(build("v2")[1] != 0, scenario & ": the failing job succeeded")
+  removeFile(dir / "kill")
+  let (output, code) = build("v2")
+  require(code == 0 and readFile(dir / "use") == "v2",
+          scenario & ": the failed job's old output passed for current:\n" & output)
+  let (healthy, _) = build("v2")
+  require(healthy.contains("total=1"),
+          scenario & ": a job ran again on content it had read:\n" & healthy)
+  echo "nifmake: ", scenario, " after a failure passed"

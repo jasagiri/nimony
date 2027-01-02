@@ -32,8 +32,8 @@ import llvmirmodel, llvmserializer
 
 # nifcore compatibility shims (see shoggoth/codegen.nim for rationale).
 proc litId(c: Cursor): StrId {.inline.} = strId(c)
-proc info(c: Cursor): NifLineInfo {.inline.} = rawLineInfo(c)
-proc firstSon(c: Cursor): Cursor {.inline.} =
+func info(c: Cursor): NifLineInfo {.inline.} = rawLineInfo(c)
+func firstSon(c: Cursor): Cursor {.inline.} =
   result = c
   inc result
 proc toString(c: Cursor; spaces: bool): string =
@@ -52,6 +52,7 @@ type
     dbgLoc*: string          # current debug location for next instruction
     needsTerminator*: bool
     breakStack*: seq[string] # loop-end labels for `break`
+    loopHeads*: seq[string]  # loop-header labels for a `(continue …)` back-edge
     vflags*: HashSet[SymId]
     retType*: LLType
     retTypeCursor*: Cursor
@@ -99,7 +100,7 @@ type
     strLitCounter*: int               # global counter for string literal names
     debug*: DebugInfo
 
-proc initPrimTypes*(): PrimTypes =
+func initPrimTypes*(): PrimTypes =
   result = default(PrimTypes)
   result.voidT = newLLVoidType()
   result.i1 = newLLIntType(1)
@@ -111,12 +112,12 @@ proc initPrimTypes*(): PrimTypes =
   result.f32 = newLLFloatType(32)
   result.f64 = newLLFloatType(64)
 
-proc initLLVMCode*(m: sink MainModule; flags: set[LLVMGenFlag];
+func initLLVMCode*(m: sink MainModule; flags: set[LLVMGenFlag];
     bits: int): LLVMCode =
   result = LLVMCode(m: m, flags: flags, bits: bits, inToplevel: true,
                     prim: initPrimTypes())
 
-proc llIntBits*(c: LLVMCode; n: int): LLType =
+func llIntBits*(c: LLVMCode; n: int): LLType =
   case n
   of 1: c.prim.i1
   of 8: c.prim.i8
@@ -178,7 +179,7 @@ proc absoluteDirOrQuit(dir: string): string =
 
 proc dbgLocation(c: var LLVMCode; info: NifLineInfo): string
 
-proc pushExpansionFrames(c: var LLVMCode; info: NifLineInfo): int =
+func pushExpansionFrames(c: var LLVMCode; info: NifLineInfo): int =
   ## Enter the template expansions named by `info`'s filename, if it is a
   ## forged one, and return how many levels were pushed so the caller can pop
   ## exactly that many. Zero for ordinary code, which is the common case.
@@ -197,7 +198,7 @@ proc pushExpansionFrames(c: var LLVMCode; info: NifLineInfo): int =
     c.currentProc.frameStack.add origin
     inc result
 
-proc popExpansionFrames(c: var LLVMCode; n: int) {.inline.} =
+func popExpansionFrames(c: var LLVMCode; n: int) {.inline.} =
   for i in 0 ..< n: discard c.currentProc.frameStack.pop()
 
 template withExpansionFrames(c: var LLVMCode; info: NifLineInfo; body: untyped) =
@@ -208,7 +209,7 @@ template withExpansionFrames(c: var LLVMCode; info: NifLineInfo; body: untyped) 
   body
   popExpansionFrames(c, pushed)
 
-proc funcByIndex(c: var LLVMCode; idx: int): var LLFunc {.inline.} =
+func funcByIndex(c: var LLVMCode; idx: int): var LLFunc {.inline.} =
   if idx == InitFuncIdx:
     result = c.module.initFunc
   else:
@@ -220,23 +221,23 @@ template currentFunc(c: var LLVMCode): var LLFunc =
 template currentBlock(c: var LLVMCode): var LLBlock =
   currentFunc(c).blocks[c.currentBlockIdx]
 
-proc nextTemp*(c: var LLVMCode): string {.inline.} =
+func nextTemp*(c: var LLVMCode): string {.inline.} =
   result = "t" & $c.nextTempCounter
   inc c.nextTempCounter
 
-proc nextLabel*(c: var LLVMCode): string {.inline.} =
+func nextLabel*(c: var LLVMCode): string {.inline.} =
   result = "L" & $c.nextLabelCounter
   inc c.nextLabelCounter
 
-proc newBlock*(c: var LLVMCode; label: string): int {.inline.} =
+func newBlock*(c: var LLVMCode; label: string): int {.inline.} =
   ## Append a new block to the current function, return its index.
   currentFunc(c).blocks.add LLBlock(label: label)
   result = currentFunc(c).blocks.high
 
-proc switchToBlock*(c: var LLVMCode; idx: int) {.inline.} =
+func switchToBlock*(c: var LLVMCode; idx: int) {.inline.} =
   c.currentBlockIdx = idx
 
-proc startBlock*(c: var LLVMCode; label: string): int {.inline.} =
+func startBlock*(c: var LLVMCode; label: string): int {.inline.} =
   ## Create a new block, switch to it, reset terminator state. Returns index.
   result = c.newBlock(label)
   c.currentBlockIdx = result
@@ -248,18 +249,18 @@ proc setLoc*(c: var LLVMCode; info: NifLineInfo) =
 const
   Terminators = {llBr, llCondBr, llSwitch, llRet, llUnreachable}
 
-proc emit*(c: var LLVMCode; instr: sink LLInstr) =
+func emit*(c: var LLVMCode; instr: sink LLInstr) =
   instr.dbgLoc = c.currentProc.dbgLoc
   currentBlock(c).instrs.add instr
   if instr.kind in Terminators:
     c.currentProc.needsTerminator = true
 
-proc emitRaw*(c: var LLVMCode; text: string) =
+func emitRaw*(c: var LLVMCode; text: string) =
   var instr = LLInstr(kind: llRaw, rawText: text)
   instr.dbgLoc = c.currentProc.dbgLoc
   currentBlock(c).instrs.add instr
 
-proc emitAlloca*(c: var LLVMCode; name: string; typ: LLType; align: int64 = 0) =
+func emitAlloca*(c: var LLVMCode; name: string; typ: LLType; align: int64 = 0) =
   var instr = LLInstr(kind: llAlloca, result: llReg(name, c.prim.ptrT),
                       allocaType: typ, allocaAlign: int align)
   currentFunc(c).entryAllocas.add instr
@@ -273,15 +274,15 @@ proc emitGEP*(c: var LLVMCode; baseType: LLType; base: LLValue;
   c.emit LLInstr(kind: llGep, result: result, gepBaseType: baseType,
                  gepBase: base, gepIndices: idxs, gepInbounds: inbounds)
 
-proc emitLoad*(c: var LLVMCode; ptrVal: LLValue; typ: LLType): LLValue =
+func emitLoad*(c: var LLVMCode; ptrVal: LLValue; typ: LLType): LLValue =
   let t = c.nextTemp()
   result = llReg(t, typ)
   c.emit LLInstr(kind: llLoad, result: result, loadPtr: ptrVal)
 
-proc emitStore*(c: var LLVMCode; value, ptrVal: LLValue) =
+func emitStore*(c: var LLVMCode; value, ptrVal: LLValue) =
   c.emit LLInstr(kind: llStore, storeValue: value, storePtr: ptrVal)
 
-proc llIntTextC*(text: string; typ: LLType): LLValue {.inline.} =
+func llIntTextC*(text: string; typ: LLType): LLValue {.inline.} =
   LLValue(kind: llvInt, intText: text, typ: typ)
 
 # ---- Type / value helpers ----
@@ -292,11 +293,11 @@ proc typeEq*(a, b: LLType): bool {.inline.} =
   if a == nil or b == nil: return false
   serialize(a) == serialize(b)
 
-proc withType*(v: LLValue; typ: LLType): LLValue {.inline.} =
+func withType*(v: LLValue; typ: LLType): LLValue {.inline.} =
   result = v
   result.typ = typ
 
-proc disp*(v: LLValue): string {.inline.} =
+func disp*(v: LLValue): string {.inline.} =
   ## Display text of a value (for building callee names / signatures).
   result = ""
   serializeUnqualified(v, result)
@@ -310,7 +311,7 @@ proc mangleSym(c: var LLVMCode; s: SymId): string =
   else:
     result = mangleToC(c.m.pool.symString(s))
 
-proc nifSymBaseName*(c: var LLVMCode; symId: SymId): string =
+func nifSymBaseName*(c: var LLVMCode; symId: SymId): string =
   ## Extract the original Nim identifier from a NIF symbol like
   ## ``myVar.0.module`` → ``myVar``.
   result = c.m.pool.symBasename(symId)
@@ -332,7 +333,7 @@ proc extractWasPragma(n: Cursor): string =
         return
       skip p
 
-proc extractAlignValue(pragmas: Cursor): int64 =
+func extractAlignValue(pragmas: Cursor): int64 =
   result = 0
   if pragmas.substructureKind == PragmasU:
     var p = pragmas
@@ -344,7 +345,7 @@ proc extractAlignValue(pragmas: Cursor): int64 =
         return
       skip p
 
-proc extractBitfieldBits(pragmas: Cursor): int64 =
+func extractBitfieldBits(pragmas: Cursor): int64 =
   result = 0
   if pragmas.substructureKind == PragmasU:
     var p = pragmas
@@ -356,7 +357,7 @@ proc extractBitfieldBits(pragmas: Cursor): int64 =
         return
       skip p
 
-proc baseTypeOfObject*(m: var MainModule; objBody: Cursor): Cursor =
+func baseTypeOfObject*(m: var MainModule; objBody: Cursor): Cursor =
   ## For an object type with inheritance, return the cursor to the base type symbol.
   result = default(Cursor)
   if objBody.typeKind == ObjectT:
@@ -380,12 +381,12 @@ proc genDITypeReadOnly(c: var LLVMCode; n: Cursor): int
 proc genGlobalConstr(c: var LLVMCode; n: var Cursor;
     declaredType: Cursor): LLValue
 proc coerceValueLLVM(c: var LLVMCode; val: LLValue; srcTypeCursor, destTypeCursor: Cursor;
-                     isCast: bool; result: var LLValue)
+                     result: var LLValue)
 proc genCallWithType(c: var LLVMCode; n: var Cursor; retType: LLType;
     result: var LLValue)
 proc genCallExprLLVM(c: var LLVMCode; n: var Cursor; result: var LLValue)
 
-proc llFloatHexText(f: float): string =
+func llFloatHexText(f: float): string =
   # LLVM float literal as hex: `0x` + IEEE-754 bits — exact, avoids the decimal-point rule.
   # Spelled out rather than via `strutils.toHex`, which Nimony does not have.
   const HexChars = "0123456789ABCDEF"
@@ -493,7 +494,7 @@ proc genGlobalVarDeclLLVM(c: var LLVMCode; n: var Cursor; vk: VarKindLLVM;
         else: discard
         skip p
 
-    let flags = genVarPragmasLLVM(c, d.pragmas)
+    discard genVarPragmasLLVM(c, d.pragmas)
     if isNodecl and isImport and externName != StrId(0):
       let extName = c.m.pool.strings[externName]
       var t = d.typ
@@ -507,8 +508,10 @@ proc genGlobalVarDeclLLVM(c: var LLVMCode; n: var Cursor; vk: VarKindLLVM;
           idx = i
           break
       if idx >= 0:
+        # In C these are predefined macros, so there is no symbol at all.
+        # But if we made it public, we would get duplicate symbols, so it's private.
         c.module.globals.add LLGlobal(name: extName, typ: typ,
-            initVal: llIntText($idx, typ), isConstant: true)
+            initVal: llIntText($idx, typ), isConstant: true, isPrivate: true)
       skip d.value
       return
 
@@ -583,7 +586,9 @@ proc genLocalVarDeclLLVM(c: var LLVMCode; n: var Cursor) =
         if onErrAction.kind != DotToken:
           genOnErrorLLVM(c, onErrAction)
       else:
+        let srcType = getType(c.m, d.value)
         var val = LLValue(); genExprLLVM(c, d.value, val)
+        coerceInPlace(c, val, srcType, d.typ)
         c.setLoc(varInfo)
         c.emit LLInstr(kind: llStore, storeValue: val,
                        storePtr: llReg(name, c.prim.ptrT))
@@ -627,11 +632,11 @@ proc parseProcPragmasLLVM(c: var LLVMCode; n: var Cursor): PragmaInfo =
         result.flags.incl NodeclP
         skip n
       of DynlibP:
-        # Static-import library annotation for the NATIVE backend (arkham);
+        # Static-import library annotation for the native backend (arkham);
         # meaningless for LLVM output — the linker resolves the symbol.
         skip n
       of ConstrefP:
-        # A PARAMETER pragma; never legal on a proc.
+        # A parameter pragma; never legal on a proc.
         error c.m, "invalid proc pragma: ", n
       of ImportjsP:
         # As in codegen.parseProcPragmas: the splice template is jorogumo's
@@ -744,14 +749,20 @@ proc genProcDeclLLVM(c: var LLVMCode; n: var Cursor; isExtern: bool) =
     # body names machine registers and promises a one-to-one instruction mapping,
     # which no IR-level backend can honour. Refuse it by name instead of emitting
     # a body that silently means something else.
-    errorAt c.m, "the LLVM backend cannot compile an `{.assembler.}` proc; it must " &
-      "be assembled by arkham and linked as an object (see doc/asm-c-interop.md)",
+    errorAt c.m, "the LLVM backend cannot compile an `{.assembler.}` proc; guard it " &
+      "with `when defined(nimNativeBackend)` and give the other backends a " &
+      "portable body (see doc/assembler.md)",
       prc.name
   if InterruptP in prag.flags:
     errorAt c.m, "the LLVM backend has no interrupt table to install an " &
       "`{.interrupt.}` handler in; use `{.exportc: \"...\".}` to bind one by name " &
       "against a startup file, or compile it with arkham",
       prc.name
+  if {ImportcP, ImportcppP} * prag.flags != {} and InlineP notin prag.flags and
+      prc.body.kind != DotToken:
+    # The back end emits only a declaration for an imported proc; a body here
+    # is a hexer bug, not something to drop silently.
+    errorAt c.m, "BUG: imported proc reached Leng with a body", prc.name
 
   let name = genSymDefLLVM(c, prc.name, prag)
 
@@ -838,7 +849,8 @@ proc genProcDeclLLVM(c: var LLVMCode; n: var Cursor; isExtern: bool) =
     # Generate body
     genStmtLLVM c, prc.body
 
-    finalizeSubprogram(c, spId, paramDITypes, c.currentProc.retainedNodes)
+    let retainedNodes = c.currentProc.retainedNodes
+    finalizeSubprogram(c, spId, paramDITypes, retainedNodes)
 
     if not c.currentProc.needsTerminator:
       if prc.returnType.kind == DotToken:
@@ -924,6 +936,7 @@ proc traverseCodeLLVM(c: var LLVMCode; n: var Cursor) =
 proc generateLLVMCode*(s: var State; inp, outp: string; flags: set[LLVMGenFlag]) =
   var m = load(inp)
   m.config = s.config
+  m.facts = s.facts
   var c = initLLVMCode(m, flags, s.bits)
   c.m.openScope()
 
@@ -965,7 +978,7 @@ proc generateLLVMCode*(s: var State; inp, outp: string; flags: set[LLVMGenFlag])
 
   let llText = serializeModule(c.module)
 
-  # Always written, as the C backend's `.c` (doc/internals/ic.md).
-  vfsWrite outp, llText
+  # Written only when it changed, as the C backend's `.c` (doc/internals/ic.md).
+  vfsWriteIfChanged outp, llText
 
   c.m.closeScope()

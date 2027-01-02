@@ -30,7 +30,7 @@
 ## * `Reader` and `Writer` are concrete, move-only values. A pair returned by
 ##   one constructor shares a `Core`, a `ref` to the descriptor and the TLS
 ##   engine if any, which closes the descriptor when the last end is gone.
-## * Each end has ONE adapter slot, `adapter` (compression, HTTP framing, …),
+## * Each end has a single adapter slot, `adapter` (compression, HTTP framing, …),
 ##   set with `setAdapter`. Encryption is not an adapter: a `TlsEngine` lives in
 ##   the core, because TLS is a property of the connection, not of a direction.
 ##   So the write path is caller -> adapter -> TLS -> descriptor and the read path
@@ -45,11 +45,16 @@
 ##   Connection constructors take `dl` for setup only; the returned streams
 ##   start with `never`, so setup does not become a connection lifetime limit.
 ##
-## Not here yet (see the issue): `openReadWrite`, `pipe`/channels, `startTls`,
-## `sendfile`/`splice`/kTLS fast paths in `copy`, and cross-thread close of a
-## descriptor another lane is parked on.
+## * `pipe` is an in-process `Reader`/`Writer` pair over a ring; waiting on
+##   it parks the task, it does not block a thread. `std/channels` builds
+##   typed channels on its record form, `recordPipe`.
+##
+## Not here yet (see the issue): `openReadWrite`, `startTls`, deadlines for
+## waits on a pipe, `sendfile`/`splice`/kTLS fast paths in `copy`, and
+## cross-thread close of a descriptor another lane is parked on.
 
-import std/[ioring, socket, dns, paths, commonio, strutils]
+import dns {.cyclic.}
+import std/[ioring, socket, paths, commonio, strutils, threadpool, ticketlocks]
 import std/compress/gzip
 
 export ioring.Deadline, ioring.never, ioring.afterMs
@@ -61,17 +66,34 @@ when defined(posix):
     header: "<sys/socket.h>", sideEffect.}
 
 const
-  ChunkSize = 16 * 1024       ## one read from below; one TLS record's worth
+  ChunkSize {.intdefine.} = 16 * 1024
+    ## The most one read from below takes; one TLS record's worth. A reader
+    ## reaches it only while its peer keeps filling what it is given — see
+    ## `MinRead`.
+  MinRead {.intdefine.} = 1024
+    ## The first read of a connection, and what it falls back to when a read
+    ## comes back short.
+    ##
+    ## This is the per-connection memory floor, and it is why it is small: a
+    ## read reserves its size in the reader's buffer, and the buffer keeps the
+    ## capacity. Reserving `ChunkSize` for every connection meant a chat server
+    ## with 8000 quiet clients held 8000 sixteen-kilobyte buffers — 36 KB of
+    ## chunk each once the allocator's size classes were done with it — for
+    ## messages of forty bytes. Now a quiet connection holds `MinRead` and a
+    ## busy one doubles up to `ChunkSize` within five reads, so a flooding peer
+    ## still gets its 16 KB reads.
   FlushAt = 64 * 1024         ## a writer pushes its buffer down past this
 
-proc addBytes(dest: var string; src: openArray[char]) {.inline.} =
+func addBytes(dest: var string; src: openArray[char]) {.inline.} =
   ## `dest.add` for a slice: one capacity check and one `copyMem`.
   if src.len > 0:
     let old = dest.len
-    copyMem(beginStore(dest, old + src.len, old), addr src[0], src.len)
-    endStore(dest)
+    let p = beginStore(dest, old + src.len, old)
+    if p != nil:                         # else out of memory: `dest` is the OOM marker
+      copyMem(p, addr src[0], src.len)
+      endStore(dest, old)
 
-proc copyBytes(dest: var openArray[char]; src: openArray[char]) {.inline.} =
+func copyBytes(dest: var openArray[char]; src: openArray[char]) {.inline.} =
   ## The first `src.len` bytes of `dest` := `src`.
   copyMem(addr dest[0], addr src[0], src.len)
 
@@ -141,6 +163,194 @@ method hasMore*(a: Adapter): bool {.base.} =
   ## not. The reader then returns `0`, and the bytes below stay where they are.
   result = true
 
+# --------------------------------------------------------------------- ring --
+#
+# `pipe` and `recordPipe` share one in-process ring. Waiting on it is parking: a
+# side that cannot go on leaves its continuation in the ring and suspends, and
+# the side that changes the state takes it out and submits it to the pool. So
+# there is no condition variable and a waiting task costs no thread. The spin
+# lock only guards indices and waiter lists, and it is never held across a
+# park or a `submit` (which may run the continuation inline).
+
+type
+  DropProc = proc (p: pointer) {.nimcall.}
+
+  RingObj = object
+    lock: TicketLock
+    data: ptr UncheckedArray[char]   ## `cap` bytes
+    cap, head, len: int    ## in bytes
+    recSize: int           ## 1 for a byte pipe, else see `recordPipe`
+    readerGone, writerGone: bool
+    recvWaiters, sendWaiters: seq[Continuation]
+    drop: nil DropProc     ## destroys a record left behind; nil for bytes
+
+  Ring = ref RingObj
+    ## A record ring's capacity is a multiple of `recSize` and every transfer is
+    ## a whole record, so a record never wraps around the end.
+
+# Deliberately a proc: destructor hooks release owned storage and are not
+# meant to be callable from a pure context.
+proc `=destroy`(g: RingObj) =
+  if g.data != nil: dealloc(g.data)
+  `=destroy`(g.recvWaiters)
+  `=destroy`(g.sendWaiters)
+
+func `=wasMoved`(g: var RingObj) {.nodestroy, inline.} =
+  g.data = nil
+  `=wasMoved`(g.recvWaiters)
+  `=wasMoved`(g.sendWaiters)
+
+proc `=copy`(dest: var RingObj; src: RingObj) {.error.}
+
+func newRing(capacity, recSize: int): Ring =
+  Ring(lock: TicketLock(), data: cast[ptr UncheckedArray[char]](alloc(capacity)),
+       cap: capacity, head: 0, len: 0, recSize: recSize,
+       readerGone: false, writerGone: false,
+       recvWaiters: @[], sendWaiters: @[], drop: nil)
+
+func takeWaiters(ws: var seq[Continuation]; n: int; dest: var seq[Continuation]) =
+  ## The `n` longest waiting, oldest first.
+  let k = min(n, ws.len)
+  if k > 0:
+    for i in 0 ..< k: dest.add ws[i]
+    var rest: seq[Continuation] = @[]
+    for i in k ..< ws.len: rest.add ws[i]
+    ws = rest
+
+proc resume(ks: seq[Continuation]) =
+  for k in ks: submit(k)
+
+proc enlist(g: Ring; k: Continuation; sending: bool) =
+  ## Parks `k` until the ring changes in its favour. Between the caller's check
+  ## and this lock the other side may already have acted; then `k` runs at once.
+  var ready = false
+  acquire g.lock
+  if sending:
+    ready = g.readerGone or g.cap - g.len >= g.recSize
+    if not ready: g.sendWaiters.add k
+  else:
+    ready = g.writerGone or g.len >= g.recSize
+    if not ready: g.recvWaiters.add k
+  release g.lock
+  if ready: submit(k)
+
+proc park(g: Ring; sending: bool) {.passive.} =
+  let k = delay()
+  enlist(g, k, sending)
+  suspend()
+
+proc ringWrite(g: Ring; data: openArray[char]; whole: bool): bool {.passive.} =
+  ## Copies `data` into the ring, waiting for room. `whole`: all of it at
+  ## once, as one record. False when the reader is gone; then the bytes that
+  ## did not fit yet are not sent.
+  result = true
+  var pos = 0
+  while result and pos < data.len:
+    var wake: seq[Continuation] = @[]
+    var n = 0
+    acquire g.lock
+    if g.readerGone:
+      result = false
+    else:
+      let cap = g.cap
+      let free = cap - g.len
+      let want = data.len - pos
+      n = if whole: (if free >= want: want else: 0) else: min(free, want)
+      if n > 0:
+        let tail = (g.head + g.len) mod cap
+        let first = min(n, cap - tail)
+        copyMem(addr g.data[tail], addr data[pos], first)
+        if n > first: copyMem(addr g.data[0], addr data[pos + first], n - first)
+        g.len += n
+        takeWaiters(g.recvWaiters, g.len div g.recSize, wake)
+    release g.lock
+    resume wake
+    if n > 0: pos += n
+    elif result: park(g, true)
+
+proc ringRead(g: Ring; p: pointer; maxLen: int; whole: bool): int {.passive.} =
+  ## Up to `maxLen` bytes into `p`, waiting for them; `whole`: exactly one
+  ## record. `0` once the writer is gone and the ring is empty.
+  let dest = cast[ptr UncheckedArray[char]](p)
+  result = -1
+  while result < 0:
+    var wake: seq[Continuation] = @[]
+    acquire g.lock
+    if g.len >= g.recSize:
+      let cap = g.cap
+      let n = if whole: g.recSize else: min(g.len, maxLen)
+      let first = min(n, cap - g.head)
+      copyMem(addr dest[0], addr g.data[g.head], first)
+      if n > first: copyMem(addr dest[first], addr g.data[0], n - first)
+      g.head = (g.head + n) mod cap
+      g.len -= n
+      takeWaiters(g.sendWaiters, (cap - g.len) div g.recSize, wake)
+      result = n
+    elif g.writerGone:
+      result = 0
+    release g.lock
+    resume wake
+    if result < 0: park(g, false)
+
+proc ringTryRead(g: Ring; p: pointer; maxLen: int): int =
+  ## One record into `p` if the ring has one; `-1` when it is empty. Never
+  ## parks, which is the whole point: the caller drains what is there, does
+  ## something with the batch, and only then waits for more.
+  let dest = cast[ptr UncheckedArray[char]](p)
+  var wake: seq[Continuation] = @[]
+  result = -1
+  acquire g.lock
+  if g.len >= g.recSize:
+    let cap = g.cap
+    let n = min(g.len, maxLen)
+    let first = min(n, cap - g.head)
+    copyMem(addr dest[0], addr g.data[g.head], first)
+    if n > first: copyMem(addr dest[first], addr g.data[0], n - first)
+    g.head = (g.head + n) mod cap
+    g.len -= n
+    takeWaiters(g.sendWaiters, (cap - g.len) div g.recSize, wake)
+    result = n
+  release g.lock
+  resume wake
+
+proc takeLeft(g: Ring): seq[char] =
+  ## What is still in the ring, with the lock held; whole records never wrap.
+  result = newSeq[char](g.len)
+  if g.len > 0: copyMem(addr result[0], addr g.data[g.head], g.len)
+  g.head = 0
+  g.len = 0
+
+proc dropLeft(g: Ring; left: var seq[char]) =
+  ## Destroys the whole records in `left`, which no lock protects any more.
+  if g.drop != nil:
+    var i = 0
+    while i + g.recSize <= left.len:
+      g.drop(addr left[i])
+      i += g.recSize
+
+proc ringReaderGone(g: Ring) =
+  ## Nobody can take what is in the ring, and nothing more gets in: senders
+  ## fail from now on, and what they sent before is destroyed here.
+  var wake: seq[Continuation] = @[]
+  var left: seq[char] = @[]
+  acquire g.lock
+  if not g.readerGone:
+    g.readerGone = true
+    takeWaiters(g.sendWaiters, g.sendWaiters.len, wake)
+    left = takeLeft(g)
+  release g.lock
+  resume wake
+  dropLeft(g, left)
+
+proc ringWriterGone(g: Ring) =
+  ## Readers drain what is left, then see the end.
+  var wake: seq[Continuation] = @[]
+  acquire g.lock
+  g.writerGone = true
+  takeWaiters(g.recvWaiters, g.recvWaiters.len, wake)
+  release g.lock
+  resume wake
+
 # --------------------------------------------------------------------- core --
 
 type
@@ -148,6 +358,7 @@ type
     ckFd,          ## a file or a socket
     ckString,      ## the bytes of a string (read only)
     ckMemory       ## an in-memory sink (write only), see `extract`
+    ckPipe         ## the in-process ring of `pipe` and `recordPipe`
 
   CoreObj = object
     kind: CoreKind
@@ -159,29 +370,45 @@ type
     peerDone: bool               ## below the reader: the source has ended
     shutDown: bool               ## our direction has been ended
     dl: Deadline
+    ring: nil Ring               ## ckPipe only
 
   Core = ref CoreObj
     ## Shared by the ends one constructor returns. They are move-only, so the
     ## (atomic) reference count changes only when an end is created or dies.
 
-proc `=destroy`(c: CoreObj) =
+proc `=destroy`(c: CoreObj) {.sideEffect.} =
   if c.kind == ckFd and c.fd >= 0:
     closeFd(c.fd)
+  let g = c.ring
+  if g != nil and g.len > 0:
+    # The reader never existed or never went away properly: last chance.
+    var left = takeLeft(g)
+    dropLeft(g, left)
   `=destroy`(c.tls)
   `=destroy`(c.data)
+  `=destroy`(c.ring)
 
-proc newCore(kind: CoreKind; fd: cint): Core =
+func `=wasMoved`(c: var CoreObj) {.nodestroy, inline.} =
+  ## `-1`, not the zeroing's `0`: a moved-from `ckFd` core must not close stdin.
+  c.fd = -1
+  c.tls = nil
+  `=wasMoved`(c.data)
+  c.ring = nil
+
+func newCore(kind: CoreKind; fd: cint): Core =
   Core(kind: kind, fd: fd, isSocket: false, tls: nil, data: "", dataPos: 0,
-       peerDone: false, shutDown: false, dl: never)
+       peerDone: false, shutDown: false, dl: never, ring: nil)
 
 proc endWriting(c: Core) =
   ## Our direction is over: the peer sees end of data and may still answer.
   if c.isSocket and not c.shutDown and c.fd >= 0:
     when defined(posix):
       discard posixShutdown(c.fd, cint(1))      # SHUT_WR
+  let g = c.ring
+  if g != nil and not c.shutDown: ringWriterGone(g)
   c.shutDown = true
 
-proc toErr(n: int): ErrorCode {.inline.} =
+func toErr(n: int): ErrorCode {.inline.} =
   if n == 0: EndOfStreamError
   elif n == IoTimedOut: TimeoutError
   else: IOError
@@ -189,7 +416,9 @@ proc toErr(n: int): ErrorCode {.inline.} =
 proc writeFd(c: Core; data: openArray[char]) {.passive, raises.} =
   var sent = 0
   while sent < data.len:
-    let n = writeAsync(c.fd, addr data[sent], data.len - sent, c.dl)
+    let p = addr data[sent]
+    let n = if c.isSocket: sendAsync(c.fd, p, data.len - sent, c.dl)
+            else: writeAsync(c.fd, p, data.len - sent, c.dl)
     if n <= 0: raise toErr(n)
     sent += n
 
@@ -205,6 +434,9 @@ proc coreSend(c: Core; data: openArray[char]) {.passive, raises.} =
     c.data.addBytes data
   of ckString:
     raise BadOperation
+  of ckPipe:
+    let g = c.ring
+    if g == nil or not ringWrite(g, data, false): raise BadDescriptor
   of ckFd:
     let e = c.tls
     if e != nil:
@@ -218,17 +450,24 @@ proc coreSend(c: Core; data: openArray[char]) {.passive, raises.} =
     else:
       writeFd(c, data)
 
-proc readFd(c: Core; dest: var string): int {.passive, raises.} =
+proc readFd(c: Core; dest: var string; step = ChunkSize): int {.passive, raises.} =
   ## Appends one read's worth; `0` at the end of the source. The kernel writes
   ## straight into `dest`'s spare room: no staging buffer, no zero-fill.
+  ##
+  ## `step` is how much room this read reserves, and it is the reader's
+  ## business (see `MinRead`), not this proc's: the reservation is what stays
+  ## allocated for the life of the buffer.
   let old = dest.len
-  let n = readAsync(c.fd, beginStore(dest, old + ChunkSize, old), ChunkSize, c.dl)
+  let p = beginStore(dest, old + step, old)
+  if p == nil: raise OutOfMemError
+  let n = readAsync(c.fd, p, step, c.dl)
   dest.setLen old + max(n, 0)            # a shrink: keeps the capacity, syncs the prefix
   if n < 0: raise toErr(n)
   result = n
 
-proc coreRecv(c: Core; dest: var string): int {.passive, raises.} =
+proc coreRecv(c: Core; dest: var string; step = ChunkSize): int {.passive, raises.} =
   ## Appends bytes from below the adapter; `0` once the source has ended.
+  ## `step` bounds one read, and only the descriptor path uses it.
   result = 0
   if c.peerDone: return
   case c.kind
@@ -240,10 +479,19 @@ proc coreRecv(c: Core; dest: var string): int {.passive, raises.} =
     if result == 0: c.peerDone = true
   of ckMemory:
     raise BadOperation
+  of ckPipe:
+    let g = c.ring
+    if g == nil: raise BadOperation
+    let old = dest.len
+    let p = beginStore(dest, old + ChunkSize, old)
+    if p == nil: raise OutOfMemError
+    result = ringRead(g, p, ChunkSize, false)
+    dest.setLen old + result
+    if result == 0: c.peerDone = true
   of ckFd:
     let e = c.tls
     if e == nil:
-      result = readFd(c, dest)
+      result = readFd(c, dest, step)
       if result == 0: c.peerDone = true
     else:
       while true:
@@ -284,6 +532,10 @@ type
     raw: string          ## bytes from below not yet taken by the adapter
     adapter: nil Adapter
     eof: bool            ## the source below has ended
+    step: int
+      ## How much room the next read reserves: `MinRead` for a quiet
+      ## connection, doubling up to `ChunkSize` while the peer keeps filling
+      ## it. See `MinRead` for why this is not just `ChunkSize`.
 
   Writer* = object
     ## Move-only, like `Reader`.
@@ -292,13 +544,29 @@ type
     adapter: nil Adapter
     finished: bool
 
+proc `=destroy`*(r: Reader) {.sideEffect.} =
+  let c = r.core
+  if c != nil:
+    let g = c.ring
+    if g != nil: ringReaderGone(g)
+  `=destroy`(r.core)
+  `=destroy`(r.buf)
+  `=destroy`(r.raw)
+  `=destroy`(r.adapter)
+
+func `=wasMoved`*(r: var Reader) {.nodestroy, inline.} =
+  r.core = nil
+  `=wasMoved`(r.buf)
+  `=wasMoved`(r.raw)
+  r.adapter = nil
+
 proc `=dup`*(x: Reader): Reader {.error.}
 
 proc `=copy`*(dest: var Reader; src: Reader) {.error.}
 
 proc finishImpl(w: var Writer; clean: bool) {.passive, raises.}
 
-proc `=destroy`*(w: Writer) =
+proc `=destroy`*(w: Writer) {.sideEffect.} =
   if w.core != nil:
     let wp = cast[ptr Writer](unsafeAddr w)
     if not w.finished:
@@ -312,19 +580,25 @@ proc `=destroy`*(w: Writer) =
   `=destroy`(w.buf)
   `=destroy`(w.adapter)
 
+func `=wasMoved`*(w: var Writer) {.nodestroy, inline.} =
+  w.core = nil
+  `=wasMoved`(w.buf)
+  w.adapter = nil
+
 proc `=dup`*(x: Writer): Writer {.error.}
 
 proc `=copy`*(dest: var Writer; src: Writer) {.error.}
 
-proc initReader(c: Core): Reader =
-  Reader(core: c, buf: "", pos: 0, raw: "", adapter: nil, eof: false)
+func initReader(c: Core): Reader =
+  Reader(core: c, buf: "", pos: 0, raw: "", adapter: nil, eof: false,
+         step: MinRead)
 
-proc initWriter(c: Core): Writer =
+func initWriter(c: Core): Writer =
   Writer(core: c, buf: "", adapter: nil, finished: false)
 
 # ----------------------------------------------------------------- deadlines --
 
-proc deadline*(r: Reader): Deadline {.raises.} =
+func deadline*(r: Reader): Deadline {.raises.} =
   ## The standing deadline for I/O on the underlying descriptor. Bytes already
   ## buffered and in-memory streams do not wait on it. Raises `BadOperation`
   ## for a closed or default-constructed reader.
@@ -332,7 +606,7 @@ proc deadline*(r: Reader): Deadline {.raises.} =
   if c == nil: raise BadOperation
   result = c.dl
 
-proc deadline*(w: Writer): Deadline {.raises.} =
+func deadline*(w: Writer): Deadline {.raises.} =
   ## The writer's standing I/O deadline, shared with its paired reader.
   ## Raises `BadOperation` for a closed or default-constructed writer.
   let c = w.core
@@ -356,16 +630,16 @@ proc renew*(w: var Writer; deadline: Deadline) {.raises.} =
 
 # ------------------------------------------------------------------ reading --
 
-proc buffered*(r: Reader): int {.inline.} =
+func buffered*(r: Reader): int {.inline.} =
   ## Decoded bytes not yet consumed.
   r.buf.len - r.pos
 
-proc peek*(r: Reader): openArray[char] =
+func peek*(r: Reader): openArray[char] =
   ## A view of the decoded bytes not yet consumed. No I/O or copying.
   ## Reader mutations invalidate the view.
   toOpenArray(r.buf, r.pos, r.buf.len - 1)
 
-proc consume*(r: var Reader; n: int) {.inline,
+func consume*(r: var Reader; n: int) {.inline,
     requires: n >= 0 and n <= r.buffered.} =
   ## Drop the first `n` bytes of `peek`, without I/O.
   r.pos += n
@@ -400,7 +674,15 @@ proc refill(r: var Reader): bool {.passive, raises.} =
         return true
       if r.eof: return false
     if r.eof: return false
-    if coreRecv(c, r.raw) == 0: r.eof = true
+    let n = coreRecv(c, r.raw, r.step)
+    if n == 0: r.eof = true
+    # Grow the step only while the peer fills it, and fall back when a read
+    # comes back short: the reservation is what the connection keeps, so a
+    # quiet connection must not hold a flooding one's buffer.
+    if n >= r.step:
+      if r.step < ChunkSize: r.step = min(r.step * 2, ChunkSize)
+    elif n > 0 and r.step > MinRead:
+      r.step = MinRead
 
 proc fill*(r: var Reader): int {.passive, raises.} =
   ## Append more decoded bytes, preserving the unread tail and compacting
@@ -455,7 +737,10 @@ proc readAll*(r: var Reader): string {.passive, raises.} =
 
 proc close*(r: var Reader) {.raises.} =
   ## Optional: the destructor does the same.
-  if r.core == nil: raise BadOperation
+  let c = r.core
+  if c == nil: raise BadOperation
+  let g = c.ring
+  if g != nil: ringReaderGone(g)
   r.core = nil
 
 # ------------------------------------------------------------------ writing --
@@ -474,14 +759,27 @@ proc push(w: var Writer; final: bool) {.passive, raises.} =
     elif final and w.buf.len > 0: raise ProtocolError   # an adapter must take all at the end
     if outb.len > 0: coreSend(c, outb)
   elif w.buf.len > 0:
-    let data = move w.buf
-    w.buf = ""
-    coreSend(c, data)
+    # Send from the buffer and then just drop its length: the capacity has to
+    # survive the flush, or every write allocates a new buffer.
+    coreSend(c, w.buf)
+    w.buf.setLen(0)
 
 proc write*(w: var Writer; data: openArray[char]) {.passive, raises.} =
-  if w.core == nil or w.finished: raise BadOperation
-  w.buf.addBytes data
-  if w.buf.len >= FlushAt: push(w, false)
+  let c = w.core
+  if c == nil or w.finished: raise BadOperation
+  if c.kind == ckPipe and w.adapter == nil and w.buf.len == 0:
+    # A pipe's writer has no buffer: what is written is readable at once.
+    coreSend(c, data)
+  elif w.adapter == nil and w.buf.len + data.len >= FlushAt:
+    # Too big to be worth buffering: what is buffered goes first, then `data`
+    # straight from the caller's memory. Copying it would cost a copy, and the
+    # buffer, which keeps its capacity, would stay as large as the largest
+    # write for the rest of the stream's life.
+    push(w, false)
+    coreSend(c, data)
+  else:
+    w.buf.addBytes data
+    if w.buf.len >= FlushAt: push(w, false)
 
 proc write*(w: var Writer; data: string) {.passive, raises.} =
   write(w, toOpenArray(data, 0, data.len - 1))
@@ -490,6 +788,32 @@ proc flush*(w: var Writer) {.passive, raises.} =
   ## Everything written so far goes down (and, for a connection, out).
   if w.core == nil or w.finished: raise BadOperation
   push(w, false)
+
+func scratch*(w: var Writer; n: int): var string {.raises.} =
+  ## The writer's own buffer, resized to `n` bytes for a caller that
+  ## serializes a head or a frame in place before `flush`. Nothing is copied,
+  ## and nothing is allocated once the buffer has grown to `n`.
+  ##
+  ## Only for a writer with nothing buffered: the scratch *is* the buffer, so
+  ## bytes the caller had written and not flushed would be replaced. Raises
+  ## `BadOperation` when it is closed, finished or has pending bytes. The
+  ## caller has to fill all `n` bytes.
+  if w.core == nil or w.finished or w.buf.len > 0: raise BadOperation
+  w.buf.setLen n
+  result = w.buf
+
+func grow*(w: var Writer; n: int): var string {.raises.} =
+  ## The writer's buffer, `n` bytes longer, for a caller that serializes a
+  ## head or a frame in place into its last `n` bytes. Nothing is copied, and
+  ## nothing is allocated once the buffer has grown; the caller has to fill
+  ## all `n` bytes.
+  ##
+  ## `scratch` for a writer that already has bytes buffered: a run of small
+  ## frames is spelled one after the other into the same buffer and reaches the
+  ## kernel with one `flush`.
+  if w.core == nil or w.finished: raise BadOperation
+  w.buf.setLen w.buf.len + n
+  result = w.buf
 
 proc finishImpl(w: var Writer; clean: bool) {.passive, raises.} =
   w.finished = true
@@ -512,7 +836,7 @@ proc close*(w: var Writer) {.passive, raises.} =
   w.core = nil
 
 proc abort*(w: var Writer) =
-  ## Ends the writer WITHOUT a clean finish: no adapter trailer, no
+  ## Ends the writer without a clean finish: no adapter trailer, no
   ## `close_notify`. For error paths, where a clean finish would hand the peer
   ## a complete-looking, truncated stream.
   if w.core != nil:
@@ -569,7 +893,7 @@ type
     dec: Decoder
     done: bool
 
-proc gzipAdapter*(fmt = fmtGzip; level = 6): GzipAdapter =
+func gzipAdapter*(fmt = fmtGzip; level = 6): GzipAdapter =
   ## `fmtDetect` (gzip or zlib, recognised by header) is for reading only.
   GzipAdapter(fmt: fmt, reading: false, enc: initEncoder(fmt, level),
               dec: initDecoder(fmt), done: false)
@@ -629,7 +953,7 @@ proc openWriter*(sizeHint = 1024): Writer =
   c.data = newStringOfCap(sizeHint)
   result = initWriter(c)
 
-proc splitAddress(address: string; host: var string; port: var uint16) {.raises.} =
+func splitAddress(address: string; host: var string; port: var uint16) {.raises.} =
   let colon = address.rfind(':')
   if colon <= 0 or colon == address.len - 1: raise BadOperation
   host = address.substr(0, colon - 1)
@@ -641,7 +965,7 @@ proc splitAddress(address: string; host: var string; port: var uint16) {.raises.
     if p > 65535: raise BadOperation
   port = uint16(p)
 
-proc isIpLiteral(host: string): bool =
+func isIpLiteral(host: string): bool =
   result = host.len > 0
   for ch in host:
     if ch notin {'0'..'9', '.'}: return false
@@ -663,6 +987,16 @@ proc connectCore(address: string; tls: nil TlsEngine; dl: Deadline): Core {.
     tlsHandshake(c, tls, host)     # on failure the core closes the socket
   result = c
 
+proc openStreams*(fd: cint; dl = never): (Reader, Writer) =
+  ## The streams over an already connected, non-blocking socket, without TLS:
+  ## the server-side counterpart of `connect`, for a caller with a listener of
+  ## its own (`std/httpserver`). No I/O, so it can be called outside a passive
+  ## chain; `dl` is the standing deadline. The core owns `fd` from here on.
+  let c = newCore(ckFd, fd)
+  c.isSocket = true
+  c.dl = dl
+  result = (initReader(c), initWriter(c))
+
 proc connect*(address: string; tls: nil TlsEngine = nil;
               dl = never): (Reader, Writer) {.
     passive, raises.} =
@@ -678,7 +1012,7 @@ proc connect*(address: string; request: string; tls: nil TlsEngine = nil;
               dl = never): (Reader, Writer) {.
     passive, raises.} =
   ## For a protocol where we speak first (HTTP, Redis): `request` is written
-  ## and FLUSHED before this returns, so the next step is reading the reply —
+  ## and flushed before this returns, so the next step is reading the reply —
   ## the forgotten flush that hangs both sides cannot be written.
   ## One `dl` covers DNS, TCP, TLS and that flush; the returned streams start
   ## with `never`. A failed request write aborts rather than cleanly finishing.
@@ -711,12 +1045,14 @@ proc connectWriter*(address: string; tls: nil TlsEngine = nil;
   result = initWriter(c)
 
 proc detachWriter*(w: var Writer) =
-  ## Drops a writer WITHOUT ending its direction: no adapter trailer, no
+  ## Drops a writer without ending its direction: no adapter trailer, no
   ## `close_notify`, no `shutdown`. For a protocol layer that has written
   ## its request and keeps only the reader (`std/httpclient`), where ending
   ## the direction would make many servers drop the connection.
-  if w.core != nil:
+  let c = w.core
+  if c != nil:
     w.finished = true
+    if c.ring != nil: endWriting(c)     # a pipe has no peer to confuse
     w.core = nil
 
 # --------------------------------------------------------------------- copy --
@@ -732,3 +1068,91 @@ proc copy*(dest: var Writer; src: var Reader): int64 {.passive, raises.} =
       result += int64(src.buf.len - src.pos)
       src.pos = src.buf.len
     if not refill(src): return
+
+# --------------------------------------------------------------------- pipe --
+
+proc pipe*(capacity = 64 * 1024): (Reader, Writer) =
+  ## An in-process byte pipe of `capacity` bytes, e.g. a body produced by
+  ## another task. The writer has no buffer: what is written is readable at
+  ## once. `read` parks while the pipe is empty and returns `0` once the writer
+  ## is gone; `write` parks while it is full and raises `BadDescriptor` once
+  ## the reader is gone.
+  let c = newCore(ckPipe, -1)
+  c.ring = newRing(max(capacity, 1), 1)
+  result = (initReader(c), initWriter(c))
+
+# ----------------------------------------------------------------- records --
+#
+# Fixed-size records moved through a pipe's ring in one piece each, the
+# building blocks of `std/channels`.
+
+proc recordPipe*(capacity, recSize: int;
+                 drop: nil proc (p: pointer) {.nimcall.}): (Reader, Writer) =
+  ## A `pipe` for `capacity` records of `recSize` bytes each. `drop` destroys
+  ## a record that is never read; nil for plain bytes.
+  let c = newCore(ckPipe, -1)
+  let g = newRing(max(capacity, 1) * recSize, recSize)
+  g.drop = drop
+  c.ring = g
+  result = (initReader(c), initWriter(c))
+
+func hasRecordRing*(w: Writer; recSize: int): bool =
+  ## `w` is a `recordPipe` writer for `recSize` with nothing buffered and no
+  ## adapter, so `writeRecord` may bypass it.
+  result = false
+  let c = w.core
+  if c != nil:
+    let g = c.ring
+    result = g != nil and g.recSize == recSize and w.adapter == nil and
+      w.buf.len == 0
+
+func hasRecordRing*(r: Reader; recSize: int): bool =
+  ## Like the writer's: `readRecord` may bypass `r`.
+  result = false
+  let c = r.core
+  if c != nil:
+    let g = c.ring
+    result = g != nil and g.recSize == recSize and r.adapter == nil and
+      r.buffered == 0 and r.raw.len == 0
+
+func recordRing(c: nil Core): Ring {.raises.} =
+  if c == nil: raise BadOperation
+  let g = c.ring
+  if g == nil: raise BadOperation
+  result = g
+
+proc writeRecord*(w: Writer; p: pointer): bool {.passive, raises.} =
+  ## One record from `p` straight into the ring, waiting for room; only after
+  ## `hasRecordRing`. False when the reader is gone. Safe from several threads
+  ## at once.
+  let g = recordRing(w.core)
+  result = ringWrite(g, toOpenArray(cast[ptr UncheckedArray[char]](p), 0, g.recSize - 1), true)
+
+proc readRecord*(r: Reader; p: pointer): bool {.passive, raises.} =
+  ## One record from the ring into `p`, waiting for it; only after
+  ## `hasRecordRing`. False once the writer is gone and the ring is empty.
+  ## Safe from several threads at once.
+  let g = recordRing(r.core)
+  result = ringRead(g, p, g.recSize, true) == g.recSize
+
+proc tryReadRecord*(r: Reader; p: pointer): bool {.raises.} =
+  ## One record from the ring into `p` if one is already buffered; `false` when
+  ## there is none, or the writer is gone. Never waits, so a task can drain what
+  ## is there and then do something else with it — put a batch of frames on a
+  ## socket with one flush, for one. Only after `hasRecordRing`, and safe from
+  ## several threads at once.
+  let g = recordRing(r.core)
+  result = ringTryRead(g, p, g.recSize) == g.recSize
+
+func isOpen*(r: Reader): bool =
+  ## Neither closed nor default-constructed.
+  result = r.core != nil
+
+func isOpen*(w: Writer): bool =
+  ## Neither closed, finished nor default-constructed.
+  result = w.core != nil and not w.finished
+
+func isPipe*(w: Writer): bool =
+  ## `w` writes into a `pipe` or a `recordPipe`.
+  let c = w.core
+  result = c != nil and c.kind == ckPipe

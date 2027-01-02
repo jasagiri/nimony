@@ -9,12 +9,13 @@
 
 # included from nifcgen.nim
 
-## Transforms string `case` statements to decision trees.
+## Transforms string `case` statements to decision trees, and float `case`
+## statements to one `eq` test per label.
 
 const
   EqStringsOp* = "equalStrings.0." & SystemModuleSuffix
   StrAtLeOp* = "nimStrAtLe.0." & SystemModuleSuffix
-  BorrowCStringUnsafeOp* = "borrowCStringUnsafe.1." & SystemModuleSuffix
+  FromCStringOp* = "fromCString.1." & SystemModuleSuffix
 
 proc decodeSolution(c: var EContext; dest: var TokenBuf; s: seq[SearchNode]; i: int;
                     selector: SymId; info: NifLineInfo) =
@@ -24,7 +25,7 @@ proc decodeSolution(c: var EContext; dest: var TokenBuf; s: seq[SearchNode]; i: 
 
     # Hoist the `nimStrAtLe` probe into a `(var :tmp (bool) (call …))` instead
     # of nesting it in the `elif` condition. `nimStrAtLe` is `.inline`, but the
-    # inliner (shoggoth's `intermodinliner`) only splices calls at statement /
+    # inliner (`inliner`) only splices calls at statement /
     # var-init position — a call buried in the `elif` condition is opaque to it
     # (the same pipeline-ordering issue the array bound checks had). The bound
     # form below is exactly what the inliner's `trySpliceVarInit` recognises.
@@ -40,26 +41,28 @@ proc decodeSolution(c: var EContext; dest: var TokenBuf; s: seq[SearchNode]; i: 
         dest.addIntLit(f.best[1], info)
         dest.addCharLit(f.best[0], info)
 
-    dest.copyIntoUnchecked "if", info:
-      dest.copyIntoUnchecked "elif", info:
-        dest.addSymUse(condTmp, info)
-        dest.copyIntoUnchecked "stmts", info:
-          decodeSolution c, dest, s, f.thenA, selector, info
-      dest.copyIntoUnchecked "else", info:
-        dest.copyIntoUnchecked "stmts", info:
-          decodeSolution c, dest, s, f.elseA, selector, info
+    dest.copyIntoUnchecked "ite", info:
+      dest.addSymUse(condTmp, info)
+      dest.copyIntoUnchecked "stmts", info:
+        decodeSolution c, dest, s, f.thenA, selector, info
+      dest.copyIntoUnchecked "stmts", info:
+        decodeSolution c, dest, s, f.elseA, selector, info
 
   of LinearSearch:
-    dest.copyIntoUnchecked "if", info:
-      for x in s[i].choices:
-        dest.copyIntoUnchecked "elif", info:
-          dest.copyIntoUnchecked "call", info:
-            dest.addSymUse(pool.symId(EqStringsOp), info)
-            dest.addSymUse(selector, info)
-            genStringLit c, dest, x[0], info
-          dest.copyIntoUnchecked "stmts", info:
-            dest.copyIntoUnchecked "jmp", info:
-              dest.addSymUse(pool.symId(x[1]), info)
+    # One `ite` per choice, each nested in the previous one's else-branch.
+    for x in s[i].choices:
+      dest.addParLe("ite", info)
+      dest.copyIntoUnchecked "call", info:
+        dest.addSymUse(pool.symId(EqStringsOp), info)
+        dest.addSymUse(selector, info)
+        genStringLit c, dest, x[0], info
+      dest.copyIntoUnchecked "stmts", info:
+        dest.copyIntoUnchecked "jmp", info:
+          dest.addSymUse(pool.symId(x[1]), info)
+      dest.addParLe("stmts", info)
+    for x in s[i].choices:
+      dest.addParRi()                    # the innermost else's `stmts`
+      dest.addParRi()                    # its `ite`
 
 proc getSimpleStringLit(c: var EContext; n: var Cursor): StrId =
   if n.isStringLit:
@@ -99,15 +102,15 @@ proc transformStringCase*(c: var EContext; dest: var TokenBuf; n: var Cursor) =
   let selector: SymId
 
   let selectorType = getType(c.typeCache, selectorNode)
+  let isFloat = selectorType.typeKind == FloatT
   if selectorType.typeKind == CstringT:
-    # the other overload of `borrowCStringUnsafe`
     selector = pool.symId("`tc." & $c.getTmpId)
     dest.copyIntoUnchecked "var", sinfo:
       dest.addSymDef(selector, sinfo)
       dest.addDotToken() # pragmas
       dest.addSymUse(pool.symId(StringName), sinfo)
       dest.copyIntoUnchecked "call", sinfo:
-        dest.addSymUse(pool.symId(BorrowCStringUnsafeOp), sinfo)
+        dest.addSymUse(pool.symId(FromCStringOp), sinfo)
         trExpr(c, dest, selectorNode)
   elif selectorNode.isSymbol:
     selector = selectorNode.symId
@@ -116,7 +119,11 @@ proc transformStringCase*(c: var EContext; dest: var TokenBuf; n: var Cursor) =
     dest.copyIntoUnchecked "var", sinfo:
       dest.addSymDef(selector, sinfo)
       dest.addDotToken() # pragmas
-      dest.addSymUse(pool.symId(StringName), sinfo)
+      if isFloat:
+        var t = selectorType
+        trType(c, dest, t)
+      else:
+        dest.addSymUse(pool.symId(StringName), sinfo)
       trExpr(c, dest, selectorNode)
   skip nb # selector
 
@@ -127,14 +134,27 @@ proc transformStringCase*(c: var EContext; dest: var TokenBuf; n: var Cursor) =
         assert nb.substructureKind == RangesU
         nb.into:                              # (ranges ...)
           while nb.hasMore:
-            let strId = getSimpleStringLit(c, nb)
-            pairs.add (pool.strings[strId], labl)
+            if isFloat:
+              let info = nb.info
+              dest.copyIntoUnchecked "ite", info:
+                dest.copyIntoUnchecked "eq", info:
+                  dest.addSymUse(selector, info)
+                  trExpr(c, dest, nb)
+                dest.copyIntoUnchecked "stmts", info:
+                  dest.copyIntoUnchecked "jmp", info:
+                    dest.addSymUse(pool.symId(labl), info)
+                dest.addDotToken() # no else
+              pairs.add ("", labl)
+            else:
+              let strId = getSimpleStringLit(c, nb)
+              pairs.add (pool.strings[strId], labl)
         skip nb # skip action for now
     else:
       skip nb
 
-  let solution = createSearchTree(pairs)
-  decodeSolution(c, dest, solution, 0, selector, selectorNode.info)
+  if not isFloat:
+    let solution = createSearchTree(pairs)
+    decodeSolution(c, dest, solution, 0, selector, selectorNode.info)
   var i = 0
   nb = n
   let caseStart = nb

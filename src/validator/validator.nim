@@ -37,6 +37,7 @@ import ".." / lib / nifcoreparse
 import ".." / models / [tags, nimony_tags]
 import tags_grammar
 import semvalidator
+from ".." / nimony / programs import prog
 
 proc includerOf(nimFile, cacheDir: string): string =
   ## An `include`d file is semchecked as part of whoever includes it and has no
@@ -62,7 +63,7 @@ proc includerOf(nimFile, cacheDir: string): string =
         if c.hasMore and (c.kind == Ident or c.kind == StrLit) and c.strVal == want:
           found = true
     if found:
-      let suffix = x.path.substr(0, x.path.len - ".p.deps.nif".len - 1)
+      let suffix = x.path.split('.')[0] # `semos.parsedPath`
       let structured = cacheDir / suffix & ".sem.nif"
       if fileExists(structured): return structured
       let candidate = cacheDir / suffix & ".s.nif"
@@ -100,11 +101,31 @@ proc semNifForSource(nimFile, cacheDir: string): string =
             absolutePath(input).replace('\\', '/') == want:
           # These checks read the unlowered `.sem.nif` (`--keepsemtree`), not
           # the published `.s.nif`, which is Final IR.
-          let base = cacheDir / extractFilename(output).changeFileExt("")
-          result = base.changeFileExt(".sem.nif")
+          let base = cacheDir / extractFilename(output).split('.')[0] # `semos.parsedPath`
+          result = base & ".sem.nif"
           if not fileExists(result):
-            result = base.changeFileExt(".s.nif")
+            result = base & ".s.nif"
           return
+
+proc stdcacheOf(cacheDir: string): string =
+  ## The stdlib cache the build in `cacheDir` read its stdlib modules from:
+  ## what its `.build.nif` passes nimsem as `--stdcachedir:`. The imports of the
+  ## module are looked up there first (`programs.suffixToNif`).
+  result = ""
+  const prefix = "--stdcachedir:"
+  for x in walkDir(cacheDir, relative = true):
+    if x.kind != pcFile or not x.path.endsWith(".build.nif"): continue
+    var buf = nifcoreparse.parseFromFile(cacheDir / x.path, sharedPool = pool,
+                                         sharedTags = globalTags)
+    var n = beginRead(buf)
+    if not n.isTagLit: continue
+    n.linearScan:
+      if globalTags.tags[n.cursorTagId] == "cmd":
+        var c = childCursor(n)
+        while c.hasMore:
+          if c.kind == StrLit and c.strVal.startsWith(prefix):
+            return c.strVal.substr(prefix.len)
+          skip c
 
 proc main() =
   if paramCount() < 1:
@@ -154,9 +175,15 @@ proc main() =
     if cacheDir.len == 0:
       quit "--nimcache:DIR is required to validate " & source &
            " (it names the cache `nimony check` wrote the module into)"
-    semNif = semNifForSource(source, cacheDir)
-    if semNif.len > 0 and not fileExists(semNif):
-      semNif = includerOf(source, cacheDir)
+    prog.stdDir = stdcacheOf(cacheDir)
+    # A module of the toolchain was semchecked into the stdlib cache the
+    # build read (`deps.FilePair.std`), any other one into `cacheDir`.
+    for dir in [cacheDir, prog.stdDir]:
+      if dir.len == 0: continue
+      semNif = semNifForSource(source, dir)
+      if semNif.len > 0 and not fileExists(semNif):
+        semNif = includerOf(source, dir)
+      if semNif.len > 0: break
     if semNif.len == 0:
       quit "no semchecked NIF for " & source & " in " & cacheDir &
            " (was it built with `nimony check --nimcache:" & cacheDir & "`?)"

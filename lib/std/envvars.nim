@@ -47,26 +47,28 @@ else:
     # TODO: {.importc: "char**", nodecl.}
     cstringArray = ptr UncheckedArray[cstring]
 
-  proc delete[T](x: var seq[T], i: Natural) {.noSideEffect.} =
+  func delete[T: HasDefault](x: var seq[T], i: Natural) =
     let xl = x.len
     for j in i.int..xl-2:
       x[j] = move x[j+1]
-    shrink(x, xl-1)
+    if x.len > 0: shrink(x, x.len-1)
 
   const useWinEnv = defined(windows) and not defined(nimscript)
     ## Read and write the environment through kernel32 alone. No libc is
     ## involved on that path, so it works unchanged on the freestanding
-    ## (`-d:nimNativeIo`) target, whose process has no C runtime at all.
+    ## (`nimony n`) target, whose process has no C runtime at all.
 
   when useWinEnv:
     import widestrs
     import windows/winlean
 
-  when not useWinEnv:
-    # Real libc exports; bare importc, no <stdlib.h>. On the truly
-    # freestanding (arkham) target these have no implementation, but that
-    # target never mutates the process environment either.
-    proc c_getenv(env: cstring): cstring {.importc: "getenv".}
+  const useLibcEnv = not useWinEnv and not defined(nimNoLibc)
+    ## Write through to libc's own copy, for C code in the process to see. The
+    ## libc-free (`nimony n`) target has none: `environment` below is the whole
+    ## environment there, and `osproc` builds a child's from it (`envPairs`).
+
+  when useLibcEnv:
+    # Real libc exports; bare importc, no <stdlib.h>.
     proc c_setenv(envname: cstring, envval: cstring, overwrite: cint): cint {.importc: "setenv".}
     proc c_unsetenv(env: cstring): cint {.importc: "unsetenv".}
 
@@ -130,7 +132,7 @@ else:
   proc findEnvVar(key: string): int =
     getEnvVarsC()
     var temp = key & "="
-    for i in 0..high(environment):
+    for i in 0 ..< environment.len:
       when defined(windows):
         if skipIgnoreCase(environment[i], temp) == len(temp): return i
       else:
@@ -158,21 +160,11 @@ else:
     if i >= 0 and i < environment.len:
       result = substr(environment[i], find(environment[i], '=')+1)
     else:
-      when useWinEnv or defined(nimNativeIo):
-        # No libc `getenv`: on Windows because the environment is kernel32's
-        # alone, on the freestanding target because there is no libc at all.
-        # The `environment` scan above is the complete view either way, so a
-        # miss means "not set".
-        result = default
-      else:
-        var key = key
-        let kc = key.toCString()
-        if kc.isNil:
-          result = default
-        else:
-          var env = c_getenv(kc)
-          if env == nil: result = default
-          else: result = $env
+      # No libc `getenv`: on Windows the environment is kernel32's alone, and
+      # elsewhere the freestanding target has no libc at all. The
+      # `environment` scan above is the complete view either way, so a miss
+      # means "not set".
+      result = default
 
   proc existsEnv*(key: string): bool {.tags: [ReadEnvEffect].} =
     ## Checks whether the environment variable named `key` exists.
@@ -186,20 +178,9 @@ else:
     runnableExamples:
       assert not existsEnv("unknownEnv")
 
-    when useWinEnv or defined(nimNativeIo):
-      # No libc `getenv` here (see `getEnv`) — and this has to be an `else`, not
-      # an early return, or the reference below still reaches the linker. The
-      # `environment` scan is the complete view, so it answers alone.
-      result = findEnvVar(key) >= 0
-    else:
-      var key = key
-      let kc = key.toCString()
-      if kc.isNil:
-        result = false
-      elif c_getenv(kc) != nil:
-        result = true
-      else:
-        result = findEnvVar(key) >= 0
+    # No libc `getenv` here (see `getEnv`): the `environment` scan is the
+    # complete view, so it answers alone.
+    result = findEnvVar(key) >= 0
 
   proc putEnv*(key, val: string) {.tags: [WriteEnvEffect], raises.} =
     ## Sets the value of the `environment variable`:idx: named `key` to `val`.
@@ -223,15 +204,17 @@ else:
       add environment, (key & '=' & val)
       indx = high(environment)
 
-    var key = key
-    var val = val
     when useWinEnv:
+      var key = key
+      var val = val
       var k = newWideCString(key)
       var v = newWideCString(val)
       if isFail setEnvironmentVariableW(k.toWideCString(), v.toWideCString()):
         raiseOSError(osLastError())
 
-    else:
+    elif useLibcEnv:
+      var key = key
+      var val = val
       let kc = key.toCString()
       let vc = val.toCString()
       if kc.isNil:
@@ -257,7 +240,7 @@ else:
         var k = newWideCString(key)
         if isFail setEnvironmentVariableW(k.toWideCString(), nil):
           raiseOSError(osLastError())
-      else:
+      elif useLibcEnv:
         var key = key
         let kc = key.toCString()
         if kc.isNil:
@@ -280,7 +263,9 @@ else:
     ## * `putEnv proc <#putEnv,string,string>`_
     ## * `delEnv proc <#delEnv,string>`_
     getEnvVarsC()
-    for i in 0..high(environment):
+    var i = 0
+    while i < environment.len:
       var p = find(environment[i], '=')
       yield (substr(environment[i], 0, p-1),
              substr(environment[i], p+1))
+      inc i

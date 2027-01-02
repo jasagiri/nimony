@@ -58,12 +58,32 @@ With the `--compat` switch Nimony completely supports Nim's `nim.cfg` and NimScr
 
 There are different files that manage different aspects of the configuration:
 
-1. `nimony.args` is a text file that contains command line arguments that are processed as if they were passed on the command line.
+1. `nimony.args` contains command line options that are processed as if they were passed on the command line.
 2. `nimony.paths` is a text file where every line is an entry to the search `--path`. This is so important for tooling that it became a separate file.
-3. `$cc.args` is a text file that contains command line arguments that are passed to the used C compiler. `$cc` here stands for a general C compiler key. This key is extracted from the `--cc` command line option.
-4. `$linker.args` is a text file that contains command line arguments that are passed to the used linker. `$linker` here stands for a general linker key. This key is extracted from the `--linker` command line option. If `--linker` is not used the C compiler command is used for linking.
+3. `$cc.args` contains command line arguments that are passed to the used C compiler. `$cc` here stands for a general C compiler key. This key is extracted from the `--cc` command line option.
+4. `$linker.linker.args` (for example `clang.linker.args`) contains command line arguments that are passed to the used linker. `$linker` here stands for a general linker key. This key is extracted from the `--linker` command line option. If `--linker` is not used the C compiler command is used for linking.
 
-`.args` files are processed before the real command line arguments are processed so that they can be overridden. An `.args` file can contain newlines as whitespace. Lines starting with `#` are comments. The POSIX command line parsing rules are used: Whitespace enclosed within single or double quotes is kept as is and the quotes are removed.
+`.args` files are processed before the real command line arguments are processed so that they can be overridden.
+
+The `.args` files use the line-based syntax of [NIF](https://github.com/nim-lang/nifspec). In `nimony.args` a line is the name of an option followed by its value if it has one:
+
+```
+# comments have a line of their own
+define danger
+define my.key 7
+define title "two words"
+mm orc
+```
+
+`define` takes a key and an optional value: `define my.key 7` is what `-d:my.key=7` is on the command line. The `key=value` syntax is not supported here.
+
+The arguments for a C compiler or linker are in the syntax of that tool, so `$cc.args` and `$linker.linker.args` have a single kind of line, `args` followed by any number of arguments:
+
+```
+args "-Wall" "-mavx2"
+```
+
+A value has to be put in double quotes if it starts with `-` or `.`, or if it contains whitespace, a backslash or one of `()[]{}~#'"@`. Within the quotes a backslash is written as `\|` and a double quote as `\^`.
 
 These files are searched for in the directory of the `<program>.nim` file and if not found in its parent directories. Only the first file found is used. The idea here is that nobody (neither humans nor tools) needs to perform a "merge" operation of different configuration files.
 
@@ -88,20 +108,23 @@ By default Nimony's standard library does not depend on libc: memory comes from
 Nimony's own allocator (a region allocator over `mmap`) and I/O goes straight to
 the operating system. With the C backend libc is still linked, and the standard
 library falls back to it where a libc-free implementation is impossible or only
-approximate. Three defines opt back into libc:
+approximate. libc's stdio is never used: the standard library's own buffered
+I/O layer over `read`/`write`/`open` is the only one. Two defines opt back
+into libc:
 
 | Define | C backend (`nimony c`) | Native backend (`nimony n`) |
 |---|---|---|
-| `-d:useLibc` | mimalloc as the allocator, libc for I/O | Linux: link libc (see below); elsewhere ignored |
+| `-d:useLibc` | mimalloc as the allocator | Linux: link libc (see below); elsewhere ignored |
 | `-d:useMimalloc` | mimalloc as the allocator | ignored |
-| `-d:useLibcIo` | libc for I/O | ignored |
 
 The native backend normally links no libc at all. On Linux it writes a static,
 freestanding executable, which cannot bind a foreign symbol. On Linux,
 `nimony n -d:useLibc` builds a program **linked with libc** instead:
 
 - nifasm writes a relocatable object and the system linker finishes the program
-  (`--linker` picks it; the default is `clang`), so foreign objects from
+  (`--linker` picks it; the default is `clang`; a cross build such as
+  `--cpu:arm64` on an x86-64 host needs one that targets that machine and its
+  libc), so foreign objects from
   `{.compile.}` and `{.link.}` can be linked in. A program that uses either
   pragma requires `-d:useLibc` on Linux, and says so when it is missing.
 - Every `importc` proc calls libc, where the freestanding build turns a known

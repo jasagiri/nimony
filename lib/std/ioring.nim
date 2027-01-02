@@ -7,7 +7,7 @@
 #
 # Usage:
 #   initIoRing()
-#   let listenFd = listenTcp(8080)
+#   let listenFd = listenTcp(8080)   # raises the OS error, e.g. port in use
 #   discard submitAccept(listenFd)
 #   var comps: array[16, IoCompletion]
 #   let n = waitCompletions(comps)
@@ -36,6 +36,14 @@
 ##   or reports `WSAEWOULDBLOCK`, which the WSAPoll backend already treats as
 ##   "still pending".
 
+when defined(gcArc) or defined(gcOrc):
+  # Pool threads share refs here: a parked `.passive` proc resumes on whichever
+  # worker gets its completion, with its frame's refs, and channels, pipes and
+  # the dns resolver are used by several pool tasks. `arc`/`orc` counts are not
+  # atomic and `orc`'s cycle roots are per thread, so both corrupt memory
+  # (nimony-bugs-llms#344).
+  {.error: "std/ioring shares refs between pool threads, which --mm:arc and --mm:orc do not support; use --mm:atomicArc (the default) or --mm:yrc".}
+
 import std / [atomics, threadpool, assertions, ticketlocks]
 import ./ioring/core/[types, slots, backend]
 import ./commonio   # FileMode, FilePermission — `submitOpen`'s arguments
@@ -45,11 +53,12 @@ export types.IoCompletion, types.IoOp, types.SeqNum, types.OpContext
 export types.IoEvent, types.IoEvents, types.evRead, types.evWrite
 export types.readyEvents, types.toIoEvents, types.toEventMask, types.ECancelled
 export types.Deadline, types.never, types.earlier, types.monoNow
-export types.after, types.afterMs, types.millisUntil, types.`<`, types.`<=`
+export types.after, types.afterMs, types.millisUntil, types.expired, types.`<`, types.`<=`
 export types.`==`
 export backend.IoTimedOut
 export backend.BackendRelays, backend.CqSize
 import ./ioring/platform
+import std/oserrors   # raiseOSError — `listenTcp`'s failures
 when defined(windows):
   when not defined(nimIoringWsaPoll):
     import ./ioring/backends/iocp   # iocpOwnerLane / iocpWake — lane routing
@@ -60,7 +69,9 @@ when defined(posix):
                               SOL_SOCKET, SO_REUSEADDR, INADDR_ANY
   export F_GETFL, F_SETFL, O_NONBLOCK, SOL_SOCKET, SO_REUSEADDR, INADDR_ANY
   from std/posix/posix import Sockaddr_storage, Sockaddr_in, SockLen, FileHandle,
-                              SockAddr, InAddr, TSa_Family
+                              SockAddr, InAddr, TSa_Family, pcall
+  when defined(osx):
+    from ./ioring/backends/poll import noSigPipe
   # `submitAccept`'s `peer` names these, so a caller has to be able to name
   # them too. The Windows arm exports the same three from its own declarations
   # further down; this keeps the ring's public surface identical on both.
@@ -92,7 +103,7 @@ proc setupRing() =
   # The release half of `threadpool.reactorReady`: the workers have been running
   # since `initPool` above, so everything the reactor reaches — the op queues,
   # the slot arenas, the timer heaps, the backend's own arenas — has to be
-  # visible to them BEFORE the reactor itself is.
+  # visible to them before the reactor itself is.
   atomicStore(gReactorState, 1, moRelease)
 
 proc initIoRing*() =
@@ -126,6 +137,16 @@ proc shutdown*() =
 proc nextSeqNum(): SeqNum =
   SeqNum(atomicFetchAdd(gNextSeq, 1'u32, moRelaxed))
 
+proc submitLane(op: OpContext): int {.inline.} =
+  ## The lane to put `op` on: this thread's own, which it polls. A thread that is
+  ## not a worker polls only as long as it waits for something itself, though, so
+  ## a task it has taken over from the pool must not wait on its lane: nobody
+  ## would wake it up any more. A worker's lane is always polled.
+  if op.cont.fn != nil and runsPoolTask() and not isPoolWorker():
+    result = int(op.seqnum) mod workerCount
+  else:
+    result = ioLane()
+
 proc enqueueOp(op: OpContext) =
   ## Non-lossy backpressure mirroring the task queue's "caller-runs"
   ## (threadpool.nim:69-95). When this thread's stripe is full, help drain it
@@ -142,13 +163,13 @@ proc enqueueOp(op: OpContext) =
     # lock-protected, so a foreign lane can enqueue; it then wakes the owner
     # out of its completion wait. The first op for a socket claims it for the
     # submitting lane.
-    var lane = ioLane()
+    var lane = submitLane(op)
     if op.fd >= 0 and not op.positioned:
       let owner = iocpOwnerLane(op.fd)
       if owner >= 0: lane = owner
     let foreign = lane != ioLane()
     while not gOpQueues[lane].tryEnqueue(op, MaxOpQueue):
-      # Draining OUR lane cannot make room in someone else's, so the wake goes
+      # Draining our own lane cannot make room in someone else's, so the wake goes
       # inside the retry and not only after a successful enqueue: only the owner
       # empties that stripe, and it is asleep in its completion wait. Without
       # this the producer spins until the owner surfaces on its own idle budget.
@@ -157,7 +178,8 @@ proc enqueueOp(op: OpContext) =
     if foreign:
       iocpWake(lane)
   else:
-    while not gOpQueues[ioLane()].tryEnqueue(op, MaxOpQueue):
+    let lane = submitLane(op)
+    while not gOpQueues[lane].tryEnqueue(op, MaxOpQueue):
       discard backendRelays.poll(0)
 
 proc submitNop*(deadline: Deadline; cont = Continuation(fn: nil, env: nil);
@@ -180,6 +202,19 @@ proc submitTimeout*(deadline: Deadline;
   var op = OpContext(kind: opTimeout, fd: -1, seqnum: result,
     cont: cont, res: cast[int](resPtr), deadline: deadline)
   enqueueOp(op)
+
+proc sleepAsync*(dl: Deadline) {.passive.} =
+  ## Park the calling `.passive` proc until `dl`. The argument is a deadline,
+  ## not milliseconds: `sleepAsync(afterMs(200))` sleeps for 200 ms. The worker
+  ## runs other tasks meanwhile, where `os.sleep` would block it.
+  ##
+  ## A deadline that has already passed returns on the next poll; `never` does
+  ## not return. When there is no memory left for the timer's slot
+  ## (`IoNoMemory`), the sleep ends early.
+  var res = 0
+  let c = delay()
+  discard submitTimeout(dl, c, addr res)
+  suspend()
 
 proc submitRead*(fd: cint; buf: pointer; len: int; deadline: Deadline;
                  cont = Continuation(fn: nil, env: nil);
@@ -259,6 +294,33 @@ proc submitSetSockOpt*(fd: cint; level, optName: cint; optVal: pointer;
     optLevel: level, optName: optName, optVal: optVal, optLen: optLen,
     cont: cont, res: cast[int](resPtr), deadline: deadline)
   enqueueOp(op)
+
+const TcpNoDelay = cint(1)
+  ## `TCP_NODELAY`. The same value on Linux, macOS, the BSDs, illumos and
+  ## Winsock — the option's number is not one of the places they disagree.
+
+proc setNoDelay*(fd: cint; on = true) {.passive.} =
+  ## Nagle's algorithm off (or on) for a TCP socket: whether the kernel may
+  ## hold a small write back until the previous one has been acknowledged.
+  ##
+  ## Off is what a server that answers in small messages wants. With it on, a
+  ## reply of a few hundred bytes waits a whole round trip for the peer's ACK,
+  ## and the cost is invisible in CPU: an echo server writing ~20 small frames
+  ## per burst measured **676k messages/s with Nagle and 1.05M without it**,
+  ## idle in both cases, because every reply was held one ACK. Node, nginx and
+  ## Bun all turn it off on accept; a server moving bulk data does not care
+  ## either way.
+  ##
+  ## One ring op (`IORING_OP_URING_CMD` + `SOCKET_URING_OP_SETSOCKOPT`, kernel
+  ## 6.7+) or one `setsockopt` on the readiness backends. Best effort: an error
+  ## — including a kernel with no ring form for it — leaves the socket's
+  ## default in place rather than failing the accept.
+  var val: cint = (if on: 1 else: 0)
+  var res = 0
+  var c = delay()
+  discard submitSetSockOpt(fd, cint(IPPROTO_TCP), TcpNoDelay, addr val,
+                           SockLen(sizeof(val)), never, c, addr res)
+  suspend()
 
 proc submitBind*(fd: cint; sa: Sockaddr_storage; saLen: SockLen;
                  deadline: Deadline;
@@ -393,7 +455,10 @@ proc submitSendTo*(fd: cint; buf: pointer; len: int; sa: Sockaddr_storage;
   ## Send `buf` as one datagram to `sa`. Completes with the number of bytes
   ## sent, or a negative result. On the readiness backends `fd` must be
   ## `O_NONBLOCK`. The address is copied into the op, so it does
-  ## not need to outlive the call the way `submitConnect`'s does.
+  ## not need to outlive the call the way `submitConnect`'s does. A `saLen`
+  ## of `0` sends to the connected peer, as `send` does. A send to a peer
+  ## that has gone completes with `-EPIPE` and raises no SIGPIPE on Linux
+  ## and FreeBSD.
   result = nextSeqNum()
   var op = OpContext(kind: opSendTo, fd: fd, seqnum: result,
     sendto: SendToArgs(buf: buf, len: len, sockAddr: sa, sockAddrLen: saLen),
@@ -453,7 +518,7 @@ proc waitCompletions*(comps: var openArray[IoCompletion]): int =
 proc cancelPendingOps(fd: cint): int =
   ## The platform-neutral half of `closeFd`: cancel any ops still in flight on
   ## `fd` so their continuations are resumed (with a cancellation result)
-  ## instead of leaking, and deregister the fd from the backend — all BEFORE
+  ## instead of leaking, and deregister the fd from the backend — all before
   ## the actual close. Previously `closeFd` only called close(2): the backend
   ## never found out (so epoll/kqueue kept a registration for a possibly-reused
   ## fd number) and any pending slot for this fd stayed in use forever — a
@@ -499,7 +564,7 @@ proc submitPollRemove*(fd: cint): int {.discardable.} =
   ##
   ## Named for `IORING_OP_POLL_REMOVE`, but it is not a `submit*` in behaviour:
   ## those enqueue an op and return a `SeqNum` to wait on. Cancelling is not
-  ## something you wait for, so this acts on THIS lane and answers at once.
+  ## something you wait for, so this acts on this lane and answers at once.
   ##
   ## ⚠ **This lane only**, exactly like `closeFd` — see `cancelPendingOps`.
   ##
@@ -521,7 +586,7 @@ proc submitPollRemove*(fd: cint): int {.discardable.} =
     discard backendRelays.poll(0)
     result = cancelPendingOps(fd)
 
-proc htons(x: uint16): uint16 {.inline.} =
+func htons(x: uint16): uint16 {.inline.} =
   ## Header macro/libc shim; a byte swap on the little-endian targets.
   when defined(bigEndian):
     result = x
@@ -540,10 +605,10 @@ when defined(posix):
       variadicFcntl(fd, cmd, arg)
   else:
     proc fcntl(fd: cint; cmd: cint; arg: cint = 0): cint {.importc: "fcntl", sideEffect.}
-      ## FIXED arity with a defaulted third argument, not `varargs` — the same
+      ## Fixed arity with a defaulted third argument, not `varargs` — the same
       ## shape and the same reason as `posix.open`: sem monomorphizes a `varargs`
       ## importc into one variant per arity, all of them `importc "fcntl"`, and
-      ## `nimony n` lowers an importc syscall to ONE register-signature stub keyed
+      ## `nimony n` lowers an importc syscall to a single register-signature stub keyed
       ## by the C name. Two arities would collapse into that single stub and the
       ## two-argument call would leave a declared argument unbound.
       ##
@@ -580,9 +645,11 @@ when defined(posix):
     ## blocking one would finish the connect inside the syscall and there
     ## would be nothing for the ring to wait on.
     result = socket(cint(AF_INET), cint(SOCK_STREAM), cint(IPPROTO_TCP))
-    if result >= 0: setNonBlocking(result)
+    if result >= 0:
+      setNonBlocking(result)
+      when defined(osx): noSigPipe(result)
 
-  proc loopbackAddr*(sa: var Sockaddr_storage; saLen: var SockLen;
+  func loopbackAddr*(sa: var Sockaddr_storage; saLen: var SockLen;
                      port: uint16) =
     ## Fill `sa` with `127.0.0.1:port`, ready for `submitConnect`.
     const Loopback =
@@ -612,9 +679,18 @@ when defined(posix):
     # needed: sin_port sits at offset 2 in both sockaddr_in and sockaddr_in6.
     result = (uint16(raw[2]) shl 8) or uint16(raw[3])
 
-  proc listenTcp*(port: uint16; backlog = 128): cint =
-    let fd = socket(cint(AF_INET), cint(SOCK_STREAM), cint(IPPROTO_TCP))
-    assert fd >= 0, "socket() failed"
+  proc listenFailed(fd: cint; err: clong) {.noreturn, raises.} =
+    if fd >= 0: closeFdRaw(fd)
+    raiseOSError(OSErrorCode(int32(-err)))
+
+  proc listenTcp*(port: uint16; backlog = 1024): cint {.raises.} =
+    ## A non-blocking IPv4 wildcard listener on `port` (`0`: the kernel picks
+    ## one, see `boundPort`). Raises the OS error when socket(), bind() or
+    ## listen() fails, e.g. for a port already in use, as Nim 2's
+    ## `bindAddr`/`listen` do.
+    let fd = cint(pcall(socket(cint(AF_INET), cint(SOCK_STREAM), cint(IPPROTO_TCP))))
+    if fd < 0: listenFailed(-1, fd)
+    when defined(osx): noSigPipe(fd)   # accepted sockets inherit it
     var yes: cint = 1
     discard setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, addr yes, SockLen(sizeof(yes)))
     var addr4 = default(Sockaddr_in)
@@ -623,9 +699,10 @@ when defined(posix):
       addr4.sin_len = uint8(sizeof(addr4))  # the BSDs check it (FreeBSD: EINVAL)
     addr4.sin_port = htons(port)
     addr4.sin_addr.s_addr = INADDR_ANY
-    assert bindAddr(fd, cast[ptr SockAddr](addr addr4),
-                    SockLen(sizeof(addr4))) == 0, "bind failed"
-    assert listen(fd, backlog.cint) == 0, "listen failed"
+    let b = pcall(bindAddr(fd, cast[ptr SockAddr](addr addr4), SockLen(sizeof(addr4))))
+    if b != 0: listenFailed(fd, b)
+    let l = pcall(listen(fd, backlog.cint))
+    if l != 0: listenFailed(fd, l)
     setNonBlocking(fd)
     result = fd
 
@@ -678,6 +755,12 @@ when defined(windows):
     stdcall, importc: "closesocket", dynlib: "ws2_32.dll".}
   proc wsGetsockname(s: SocketHandle; name: pointer; namelen: ptr cint): cint {.
     stdcall, importc: "getsockname", dynlib: "ws2_32.dll".}
+  proc wsaGetLastError(): cint {.stdcall, importc: "WSAGetLastError", dynlib: "ws2_32.dll".}
+
+  proc listenFailed(s: SocketHandle) {.noreturn, raises.} =
+    let err = wsaGetLastError()
+    if s != InvalidSocket: discard wsClosesocket(s)
+    raiseOSError(OSErrorCode(err))
 
   proc socketOf(fd: cint): SocketHandle {.inline.} =
     SocketHandle(cast[uint32](fd))
@@ -711,19 +794,20 @@ when defined(windows):
       discard cancelPendingOps(fd)
     discard wsClosesocket(socketOf(fd))
 
-  proc listenTcp*(port: uint16; backlog = 128): cint =
+  proc listenTcp*(port: uint16; backlog = 1024): cint {.raises.} =
     ## IPv4 wildcard listener. No SO_REUSEADDR: on Winsock that option allows a
     ## second bind to hijack a live listener, so the POSIX "restart without
-    ## TIME_WAIT" semantics are not what it means here.
+    ## TIME_WAIT" semantics are not what it means here. Raises the OS error
+    ## when socket(), bind() or listen() fails, as Nim 2's `bindAddr`/`listen` do.
     let s = wsSocket(cint(AF_INET), cint(SOCK_STREAM), cint(IPPROTO_TCP))
-    assert s != InvalidSocket, "socket() failed"
+    if s == InvalidSocket: listenFailed(s)
     assert s <= SocketHandle(high(cint)), "SOCKET handle exceeds the ring's cint fd space"
     var addr4 = default(Sockaddr_in)
     addr4.sin_family = cushort(AF_INET)
     addr4.sin_port = htons(port)
     addr4.sin_addr.s_addr = INADDR_ANY
-    assert wsBind(s, addr addr4, cint(sizeof(addr4))) == 0, "bind failed"
-    assert wsListen(s, backlog.cint) == 0, "listen failed"
+    if wsBind(s, addr addr4, cint(sizeof(addr4))) != 0: listenFailed(s)
+    if wsListen(s, backlog.cint) != 0: listenFailed(s)
     result = cint(cast[uint32](s))
     setNonBlocking(result)
 

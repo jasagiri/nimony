@@ -19,3 +19,35 @@ assert wide == 3
 # equal bounds still match
 var same: range[0..10] = wide
 assert same == 3
+
+# a range of an enum or distinct type converts to an int type
+# (nimony-bugs-llms#123)
+type
+  RangeE = enum reA, reB, reC, reD
+  RangeD = distinct int
+var re: range[reB..reC] = reC
+var rd: range[RangeD(0)..RangeD(7)] = RangeD(3)
+assert ord(re) == 2
+assert int(re) == 2
+assert int8(re) == 2'i8
+assert int(rd) == 3
+
+# subrange match: a range of an enum, distinct or bool type is passed to a
+# parameter of its base type (nimony-bugs-llms#183)
+func byValE(x: RangeE): int = ord(x)
+assert byValE(re) == 2
+func byValD(x: RangeD): int = int(x)
+assert byValD(rd) == 3
+func byValB(x: bool): bool = x
+var rb: range[false..true] = true
+assert byValB(rb)
+# a subrange match ranks below an exact and a generic match
+func ovE(x: range[reB..reC]): string = "range"
+func ovE(x: RangeE): string = "E"
+assert ovE(re) == "range"
+proc ovG[T](x: T): string = "generic"
+func ovG(x: RangeE): string = "E"
+assert ovG(re) == "generic"
+proc ovB[T](x: T): string = "generic"
+func ovB(x: bool): string = "bool"
+assert ovB(rb) == "generic"

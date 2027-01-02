@@ -38,15 +38,21 @@ include ".." / lib / compat2
 import ".." / lib / [nifindexes, symparser, treemangler]
 import lifter, mover, hexer_context, passes, closuretypes, defaultvalues
 import ".." / finalir / finalir_model
-import ".." / nimony / [nimony_model, programs, decls, typenav, renderer, reporters, builtintypes, typekeys]
+import ".." / nimony / [nimony_model, programs, decls, typenav, renderer, reporters, builtintypes, typekeys, aliasing]
 include ".." / nimony / nif_annotations
 
 type
   ContextFlag = enum
     ReportLastUse, CanRaise
 
+  LoopInfo = object
+    start: int ## where the loop begins in `c.dest`
+    droppedHook: bool ## its body called a trivial hook
+
   Context = object
     dest: TokenBuf
+    loops: seq[LoopInfo] ## the loops being translated, see `trLoop`
+    routine: Cursor ## the routine being translated, or the module
     lifter: ref LiftingCtx
     flags: set[ContextFlag]
     typeCache: TypeCache
@@ -136,7 +142,7 @@ proc isLastRead(c: var Context; n: Cursor): bool =
 const
   ConstructingExprs = CallKinds + {OconstrX, NewobjX, AconstrX, TupconstrX, TupX, NewrefX}
 
-proc constructsValue*(n: Cursor; derefConstructs = true): bool =
+func constructsValue*(n: Cursor; derefConstructs = true): bool =
   var n = n
   while true:
     case n.exprKind
@@ -156,8 +162,8 @@ proc constructsValue*(n: Cursor; derefConstructs = true): bool =
       while not isLastSon(n): skip n
     of ErrX, SufX, AtX, DotX, PatX, ParX, AddrX, NilX, InfX,
         NeginfX, NanX, FalseX, TrueX, AndX, OrX, XorX, NotX, NegX,
-        SizeofX, CanFormCyclesX, AlignofX, OffsetofX, OconstrX, AconstrX, BracketX,
-        CurlyX, CurlyatX, OvfX, AddX, SubX, MulX, DivX, ModX,
+        SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX, OconstrX, AconstrX, BracketX,
+        CurlyX, CurlyatX, OvfX, AddX, SubX, SuccX, PredX, MulX, DivX, ModX,
         ShrX, ShlX, BitandX, BitorX, BitxorX, BitnotX, EqX, NeqX,
         LeX, LtX, CallX, CmdX, CchoiceX, OchoiceX, PragmaxX,
         QuotedX, DdotX, HaddrX, NewrefX, NewobjX, TupX, TupconstrX,
@@ -171,7 +177,7 @@ proc constructsValue*(n: Cursor; derefConstructs = true): bool =
         DestroyX, DupX, CopyX, WasmovedX, SinkhX, TraceX,
         InternalTypeNameX, InternalFieldPairsX, FailedX, IsX, EnvpX,
         KvX, ToClosureX, PluginCallX, NoExpr: break
-  result = n.exprKind in ConstructingExprs or n.isIntLit or n.isFloatLit or
+  result = n.exprKind in ConstructingExprs+{DupX} or n.isIntLit or n.isFloatLit or
            n.isStringLit or n.isCharLit
 
 proc lvalueRoot(n: Cursor; hdrefs: var bool): SymId =
@@ -183,9 +189,9 @@ proc lvalueRoot(n: Cursor; hdrefs: var bool): SymId =
       hdrefs = true
       inc n
     of ErrX, SufX, DerefX, PatX, ParX, AddrX, NilX, InfX, NeginfX,
-        NanX, FalseX, TrueX, AndX, OrX, XorX, NotX, NegX, SizeofX, CanFormCyclesX,
+        NanX, FalseX, TrueX, AndX, OrX, XorX, NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX,
         AlignofX, OffsetofX, OconstrX, AconstrX, BracketX, CurlyX,
-        CurlyatX, OvfX, AddX, SubX, MulX, DivX, ModX, ShrX, ShlX,
+        CurlyatX, OvfX, AddX, SubX, SuccX, PredX, MulX, DivX, ModX, ShrX, ShlX,
         BitandX, BitorX, BitxorX, BitnotX, EqX, NeqX, LeX, LtX,
         CastX, ConvX, CallX, CmdX, CchoiceX, OchoiceX, PragmaxX,
         QuotedX, DdotX, HaddrX, NewrefX, NewobjX, TupX, TupconstrX,
@@ -262,13 +268,29 @@ proc readTwice(n: Cursor; d: SymId): bool =
   countSym(n, d, count)
   result = count > 1
 
-proc potentialAliasing(le, ri: Cursor): bool =
+proc containsBarrierCall(c: var Context; n: Cursor): bool =
+  ## Does `n` call something that may access a global?
+  result = false
+  if n.isTagLit:
+    result = n.exprKind in CallKinds and isBarrierCallee(c.typeCache, n.childCursor)
+    var it = sub(n)   # peek only, never left
+    while it.hasMore and not result:
+      result = containsBarrierCall(c, it)
+      skip it
+
+proc potentialAliasing(c: var Context; le, ri: Cursor): bool =
+  ## May evaluating `ri` read what `le` holds?
   var destHdrefs = false
   let d = lvalueRoot(le, destHdrefs)
   if d == NoSymId:
     result = true # too bad, cannot analyse
+  elif containsSym(ri, d):
+    result = true
+  elif c.typeCache.fetchSymKind(d) in {GvarY, TvarY, GletY, TletY}:
+    # `g = f()`: `f` can read `g` without `ri` mentioning it.
+    result = containsBarrierCall(c, ri)
   else:
-    result = containsSym(ri, d)
+    result = false
 
 # -----------------------------------------------------------
 
@@ -298,7 +320,8 @@ proc expandCallTemps(c: var Context; dest: var TokenBuf; n: Cursor) =
   ## predicates: they judge a place by its root, and a temp's root is its own.
   var n = n
   if n.kind == Symbol and n.symId in c.callTemps:
-    expandCallTemps c, dest, c.callTemps.getOrQuit(n.symId)
+    let call = c.callTemps.getOrQuit(n.symId)
+    expandCallTemps c, dest, call
   elif n.isTagLit:
     dest.addParLe(n.cursorTagId, n.info)
     n = sub(n)   # peek only, never left
@@ -387,19 +410,13 @@ proc isDefaultValue(c: Context; n: Cursor): bool =
   else:
     result = false
 
-proc isFirstAsgn(c: Context; n: Cursor): bool =
-  ## Whether the `(asgn x v)` at `n` is the first store into the local `x`.
+proc isFirstAsgn(c: Context; le, ri: Cursor): bool =
+  ## Whether `le = ri` is the first store into the local `le`.
   ## `x = f(x)` is not: it reads the old value.
-  var n = n
-  inc n # AsgnS
-  if n.kind == Symbol and n.symId in c.unassigned:
-    let x = n.symId
-    skip n
-    result = not containsSym(n, x)
-  else:
-    result = false
+  result = le.kind == Symbol and le.symId in c.unassigned and
+    not containsSym(ri, le.symId)
 
-proc isSimpleExpression(n: var Cursor): bool =
+func isSimpleExpression(n: var Cursor): bool =
   ## expressions that can be returned safely
   case n.kind
   of Symbol, UIntLit, StrLit, IntLit, FloatLit, CharLit, DotToken, Ident:
@@ -427,8 +444,8 @@ proc isSimpleExpression(n: var Cursor): bool =
       else:
         result = false
     of ErrX, AtX, DerefX, DotX, PatX, ParX, AddrX, AndX, OrX, XorX,
-        NotX, NegX, SizeofX, CanFormCyclesX, AlignofX, OffsetofX, OconstrX, AconstrX,
-        BracketX, CurlyX, CurlyatX, OvfX, AddX, SubX, MulX, DivX,
+        NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX, OconstrX, AconstrX,
+        BracketX, CurlyX, CurlyatX, OvfX, AddX, SubX, SuccX, PredX, MulX, DivX,
         ModX, ShrX, ShlX, BitandX, BitorX, BitxorX, BitnotX, EqX,
         NeqX, LeX, LtX, CallX, CmdX, CchoiceX, OchoiceX, PragmaxX,
         QuotedX, HderefX, DdotX, HaddrX, NewrefX, NewobjX, TupX,
@@ -448,27 +465,8 @@ proc isSimpleExpression(n: var Cursor): bool =
     result = false
     inc n
 
-proc trReturn(c: var Context; n: var Cursor) =
-  let retVal = n.childCursor
-  var exp = retVal
-  if isResultUsage(c, retVal):
-    takeTree c.dest, n
-  elif isSimpleExpression(exp) or c.resultSym == NoSymId:
-    # simple enough:
-    copyInto(c.dest, n):
-      tr c, n, WantOwner
-  else:
-    let info = n.info
-    n.into:
-      c.dest.addParLe StmtsS, info
-      c.dest.addParLe AsgnS, info
-      c.dest.addSymUse(c.resultSym, info)
-      tr c, n, WantOwner
-      c.dest.addParRi() # end of AsgnS
-      c.dest.addParLe(RetS, info)
-      c.dest.addSymUse(c.resultSym, info)
-      c.dest.addParRi() # end of RetS
-      c.dest.addParRi() # end of StmtsS
+proc trAsgn(c: var Context; le: Cursor; n: var Cursor; info: NifLineInfo;
+            isFirstAsgn: bool)
 
 proc hoistTail(c: var Context; pos: int) =
   ## Move `c.dest[pos ..< ^0]` — a sequence of complete statements — to the
@@ -482,21 +480,34 @@ proc hoistTail(c: var Context; pos: int) =
 
 proc tempType(c: var Context; typ: Cursor): Cursor =
   ## The type a temp this pass invents is declared with: the type of the value,
-  ## except where that is a FOREIGN decl's `.closure` proctype -- or a
+  ## except where that is a foreign decl's `.closure` proctype -- or a
   ## structural type holding one, a `tuple` of callbacks say. Such a type was
   ## never rewritten by lambdalifting (see `closuretypes`), so declaring the
   ## temp with it has lengcgen lay the temp out as a bare function pointer
   ## while the value it receives is the (fn, env) pair: the env is dropped and
   ## the hooks disagree about what they are copying.
-  c.typeCache.closureValueType(typ)
+  closureValueType(typ)
+
+proc derefsBoxedRef(c: var Context; ptrOperand: Cursor): bool =
+  ## The pointer inside a `(deref ptrOperand)` has boxed `ref` type, so a field
+  ## read through the deref has to hop through the object payload (`d`) rather
+  ## than name the field on the ref cell itself.
+  var typ = getType(c.typeCache, ptrOperand, {SkipAliases})
+  if typ.isTagLit and typ.typeKind == SinkT:
+    inc typ
+  typ = skipTypeAliases(skipOwned(typ))
+  result = not cursorIsNil(typ) and typ.typeKind == RefT
 
 proc evalLeftHandSide(c: var Context; le: var Cursor): TokenBuf =
   result = createTokenBuf(10)
-  if le.kind == Symbol or (le.exprKind in {DerefX, HderefX} and le.childCursor.kind == Symbol):
-    # simple enough:
+  if le.kind == Symbol or (le.exprKind in {DerefX, HderefX} and le.childCursor.kind == Symbol and
+      not derefsBoxedRef(c, le.childCursor)):
+    # simple enough. A deref of a boxed `ref` is not: copied verbatim it would
+    # miss the payload hop (`d`) that `trDeref` adds, so it takes the
+    # address-temp path below which translates it (#3478).
     takeTree result, le
   else:
-    # the temp holds the ADDRESS of the target; `tempType` makes that a `ptr`
+    # the temp holds the address of the target; `tempType` makes that a `ptr`
     # to the (fn, env) tuple when the target is a foreign `.closure` field
     let typ = c.tempType(getType(c.typeCache, le))
     let info = le.info
@@ -656,7 +667,7 @@ proc writesThroughCursorField(c: var Context; le: Cursor): bool =
   ## (see lambdalifting) would get `=dup`'d into its env field, re-forming the
   ## exact ref cycle the cursor was written to break.
   ##
-  ## The field is resolved through the OBJECT's type (typenav's
+  ## The field is resolved through the object's type (typenav's
   ## `lookupFieldDecl`), never via `tryLoadSym` — a field symbol is owned by
   ## its type declaration, not the global symbol table.
   if le.exprKind != DotX: return false
@@ -670,7 +681,9 @@ proc writesThroughCursorField(c: var Context; le: Cursor): bool =
   let decl = lookupFieldDecl(c.typeCache, objTyp, f.symId)
   result = not cursorIsNil(decl.typ) and hasPragma(decl.pragmas, CursorP)
 
-proc trAsgn(c: var Context; n: var Cursor; isFirstAsgn = false) =
+proc trAsgn(c: var Context; le: Cursor; n: var Cursor; info: NifLineInfo;
+            isFirstAsgn: bool) =
+  ## `le = n`, emitted as `(asgn ...)` plus its hooks; `n` is consumed.
   #[
   `x = f()` is turned into `let tmp = f(); =destroy(x); x =bitcopy tmp` #`f()` can read `x`
   `x = lastUse y` is turned into either
@@ -691,15 +704,11 @@ proc trAsgn(c: var Context; n: var Cursor; isFirstAsgn = false) =
 
   But we should really prefer to call `=copy(x, y)` here for some of these cases.
   ]#
-  var n2 = n
-  inc n2 # AsgnS
-  let le = n2
-  skip n2
-  let ri = n2
+  let ri = n
   let leType = getType(c.typeCache, le)
   assert leType.typeKind != AutoT, "could not compute type of: " & toString(le, false)
 
-  let destructor = getDestructor(c.lifter[], leType, n.info)
+  let destructor = getDestructor(c.lifter[], leType, info)
   # A `{.cursor.}` variable is non-owning: trLocal already skipped the `=dup`
   # at its declaration, so per-asgn `=destroy(old) … =dup(rhs)` would
   # over-decrement the rc on a value the cursor never claimed ownership of
@@ -710,7 +719,11 @@ proc trAsgn(c: var Context; n: var Cursor; isFirstAsgn = false) =
                     writesThroughCursorField(c, le)
   if destructor == NoSymId or lhsIsCursor:
     # the type has no destructor, there is nothing interesting to do:
-    trSons c, n, DontCare
+    c.dest.addParLe AsgnS, info
+    var le = le
+    tr c, le, DontCare
+    tr c, n, DontCare
+    c.dest.addParRi()
 
   else:
     let isNotFirstAsgn = not isFirstAsgn
@@ -727,66 +740,66 @@ proc trAsgn(c: var Context; n: var Cursor; isFirstAsgn = false) =
       aliasRi = aliasLe
       skip aliasRi
     if constructsValue(ri, derefConstructs = false):
-      if not potentialAliasing(aliasLe, aliasRi):
+      if not potentialAliasing(c, aliasLe, aliasRi):
         # `x = f()` is turned into `=destroy(x); x =bitcopy f()`.
         if isNotFirstAsgn:
           callDestroy(c, destructor, lhs, leType)
-        copyInto c.dest, n:
+        copyIntoKind c.dest, AsgnS, info:
           copyTree c.dest, lhs
-          skip n # over `le`; advance `n` itself so the scope's rem
-                 # bookkeeping stays intact under -d:virtualParRi
           tr c, n, WillBeOwned
       else:
         # `x = f()` is turned into `let tmp = f(); =destroy(x); x =bitcopy tmp`.
         let tmp = tempOfTrArg(c, ri, leType)
         if isNotFirstAsgn:
           callDestroy(c, destructor, lhs, leType)
-        copyInto c.dest, n:
+        copyIntoKind c.dest, AsgnS, info:
           copyTree c.dest, lhs
           copyIntoSymUse c.dest, tmp, ri.info
-          skip n # le
           skip n # ri
     elif isLastRead(c, ri):
       if isNotFirstAsgn and (potentialSelfAsgn(aliasLe, aliasRi) or
-                             potentialAliasing(aliasLe, aliasRi)):
+                             potentialAliasing(c, aliasLe, aliasRi)):
         # `let tmp = y; =wasMoved(y); =destroy(x); x =bitcopy tmp`
         let tmp = tempOfTrArg(c, ri, leType)
         callWasMoved c, ri, leType
         callDestroy(c, destructor, lhs, leType)
-        copyInto c.dest, n:
+        copyIntoKind c.dest, AsgnS, info:
           var lhsAsCursor = cursorAt(lhs, 0)
           tr c, lhsAsCursor, DontCare
           copyIntoSymUse c.dest, tmp, ri.info
-          skip n # le
           skip n # ri
       else:
         if isNotFirstAsgn:
           callDestroy(c, destructor, lhs, leType)
-        copyInto c.dest, n:
+        copyIntoKind c.dest, AsgnS, info:
           copyTree c.dest, lhs
-          skip n # over `le`
           tr c, n, WillBeOwned
         callWasMoved c, ri, leType
     else:
       # XXX We should really prefer to simply call `=copy(x, y)` here.
       if isNotFirstAsgn and (potentialSelfAsgn(aliasLe, aliasRi) or
-                             potentialAliasing(aliasLe, aliasRi)):
+                             potentialAliasing(c, aliasLe, aliasRi)):
         # `let tmp = x; x =bitcopy =dup(y); =destroy(tmp)`
         let tmp = tempOfTrArg(c, le, leType)
-        copyInto c.dest, n:
+        copyIntoKind c.dest, AsgnS, info:
           var lhsAsCursor = cursorAt(lhs, 0)
           tr c, lhsAsCursor, DontCare
-          skip n # over `le`
           callDup c, n, leType
         callDestroy(c, destructor, tmp, le.info, leType)
       else:
         if isNotFirstAsgn:
           callDestroy(c, destructor, lhs, leType)
-        copyInto c.dest, n:
+        copyIntoKind c.dest, AsgnS, info:
           var lhsAsCursor = cursorAt(lhs, 0)
           tr c, lhsAsCursor, DontCare
-          skip n # over `le`
           callDup c, n, leType
+
+proc trAsgn(c: var Context; n: var Cursor; mayBeFirst = false) =
+  let info = n.info
+  n.into:
+    let le = n
+    skip n
+    trAsgn c, le, n, info, mayBeFirst and isFirstAsgn(c, le, n)
 
 proc getHookType(c: var Context; n: Cursor): Cursor =
   var n = n
@@ -797,12 +810,16 @@ proc getHookType(c: var Context; n: Cursor): Cursor =
     inc n
   result = skipModifier(getType(c.typeCache, n))
 
+proc dropHook(c: var Context) =
+  if c.loops.len > 0: c.loops[^1].droppedHook = true
+
 proc trExplicitDestroy(c: var Context; n: var Cursor) =
   let typ = getHookType(c, n)
   let info = n.info
   let destructor = getDestructor(c.lifter[], typ, info)
   n.into:
     if destructor == NoSymId:
+      dropHook c
       c.dest.addEmpty info
       skip n, SkipFull
     else:
@@ -838,15 +855,21 @@ proc trExplicitCopy(c: var Context; n: var Cursor; op: AttachedOp) =
       # here — a double close; the balanced form is what was always intended)
       copyIntoKind c.dest, CallS, info:
         copyIntoSymUse c.dest, hookProc, info
+        tr c, n, DontCare
+        # `=copy`'s source is a non-sink `T`: a value built there
+        # (`W(s: f().s)`) is a temp that (nested-function-call) destroys.
+        let e2 = if op == attachedCopy: WantNonOwner else: DontCare
         while n.hasMore:
-          tr c, n, DontCare
+          tr c, n, e2
     else:
       c.dest.addParLe AsgnS, info
       if n.exprKind == HaddrX:
         n.into:
           tr c, n, DontCare
       else:
-        tr c, n, DontCare
+        # `dest: var T`: a hook-less copy is a bitwise copy into the location
+        copyIntoKind c.dest, HderefX, info:
+          tr c, n, DontCare
       tr c, n, DontCare
       c.dest.addParRi(n.endInfo)
 
@@ -860,6 +883,7 @@ proc trExplicitWasMoved(c: var Context; n: var Cursor) =
         copyIntoSymUse c.dest, hookProc, info
         tr c, n, DontCare
     else:
+      dropHook c
       skip n, SkipFull
 
 proc trExplicitTrace(c: var Context; n: var Cursor) =
@@ -873,27 +897,86 @@ proc trExplicitTrace(c: var Context; n: var Cursor) =
         tr c, n, DontCare
         tr c, n, DontCare
     else:
+      dropHook c
       skip n, SkipFull
       skip n, SkipFull
 
 when not defined(nimony):
   proc trProcDecl(c: var Context; n: var Cursor; parentNodestroy = false)
+  proc trOnlyEssentials(c: var Context; n: var Cursor)
+  proc trStmts(c: var Context; n: var Cursor; nodestroy = false)
+  proc trNewobj(c: var Context; n: var Cursor; e: Expects; kind: ExprKind; nodestroy = false)
 
-proc derefsBoxedRef(c: var Context; ptrOperand: Cursor): bool =
-  ## The pointer inside a `(deref ptrOperand)` has boxed `ref` type, so a field
-  ## read through the deref has to hop through the object payload (`d`) rather
-  ## than name the field on the ref cell itself.
-  var typ = getType(c.typeCache, ptrOperand, {SkipAliases})
-  if typ.isTagLit and typ.typeKind == SinkT:
-    inc typ
-  typ = skipTypeAliases(skipOwned(typ))
-  result = not cursorIsNil(typ) and typ.typeKind == RefT
+proc mentions(n: Cursor; s: SymId): int =
+  result = 0
+  if n.kind == Symbol:
+    if n.symId == s: result = 1
+  elif n.kind == TagLit:
+    var n = n
+    n.loopInto:
+      result += mentions(n, s)
+      skip n
+
+proc onlyCounts(c: var Context; n, loop: Cursor; exit: SymId): bool =
+  ## Nothing in `n` has an effect that is visible outside of `loop`: it only
+  ## assigns to locals that are used nowhere else and jumps only to `exit`.
+  result = true
+  if n.kind == TagLit:
+    if n.stmtKind == AsgnS:
+      let x = n.childCursor
+      result = x.kind == Symbol and c.typeCache.getLocalInfo(x.symId).kind == VarY and
+        mentions(c.routine, x.symId) == mentions(loop, x.symId)
+    elif n.stmtKind == JmpS:
+      result = n.childCursor.symId == exit
+    else:
+      result = n.stmtKind in {ScopeS, StmtsS, ContinueS, VarS, LetS, LabS} or
+        n.finalIrKind in {IteV, LoopV} or
+        n.exprKind in {LeX, LtX, EqX, NeqX, NotX, AddX, SubX, MulX, ParX, SufX,
+                       ConvX, HconvX, DotX, DerefX, HderefX, TrueX, FalseX} or
+        n.typeKind in {IT, UT, CT, FT, BoolT}
+    var n = n
+    n.loopInto:
+      if result: result = onlyCounts(c, n, loop, exit)
+      skip n
+
+proc trLoop(c: var Context; n: var Cursor; nodestroy: bool) =
+  ## `while i < s.len: =destroy(s[i]); inc i` exists to run the hook: if that is
+  ## trivial and only the counting is left, the loop is deleted. No later pass
+  ## could do it, it would have to prove that the loop terminates.
+  let loop = n
+  c.loops.add LoopInfo(start: c.dest.len, droppedHook: false)
+  copyInto c.dest, n:
+    while n.hasMore:
+      if nodestroy: trOnlyEssentials c, n
+      else: tr c, n, WantNonOwner
+  let info = c.loops.pop()
+  if info.droppedHook and n.hasMore and n.stmtKind == LabS:
+    var body = cursorAt(c.dest, info.start)
+    let dead = onlyCounts(c, body, loop, n.childCursor.symId)
+    endRead body
+    if dead:
+      c.dest.shrink info.start
+      c.dest.addEmpty loop.info
+      dropHook c # for the enclosing loop
 
 proc addDataFieldHop(c: var Context; info: NifLineInfo) =
   ## Emit the `d 0` that follows an already-emitted `(deref refptr)` to reach the
   ## object payload of a boxed `ref` cell.
   c.dest.addSymUse(pool.symId(DataField), info)
   c.dest.addIntLit(0, info) # inheritance
+
+proc namesCellField(obj: Cursor): bool =
+  ## `obj` is the object operand of a `dot` that selects a field of the ref
+  ## cell itself, not one of the payload.
+  var field = obj
+  skip field
+  result = field.kind == Symbol and
+    (field.symId == pool.symId(DataField) or field.symId == pool.symId(RcField))
+
+proc trCellDeref(c: var Context; n: var Cursor) =
+  ## `(deref p)` as it is; for a boxed `ref` that is its cell.
+  copyInto c.dest, n:
+    while n.hasMore: trOnlyEssentials c, n
 
 proc trOnlyEssentials(c: var Context; n: var Cursor)
     {.ensuresNif: addedAny(c.dest).} =
@@ -914,82 +997,75 @@ proc trOnlyEssentials(c: var Context; n: var Cursor)
       trExplicitWasMoved c, n
     of TraceX:
       trExplicitTrace c, n
+    of EmoveX:
+      # `ensureMove` implies no runtime operation, and in `.nodestroy` an
+      # assignment is a bitwise copy: drop the annotation.
+      n.into:
+        trOnlyEssentials c, n
     of NoExpr:
       case n.stmtKind
       of LocalDecls:
         let kind = n.symKind
+        if n.stmtKind == ResultS:
+          c.resultSym = n.childCursor.symId # for `genOutOfMemCheck`
         copyInto c.dest, n:
           c.typeCache.takeLocalHeader(c.dest, n, kind)
           while n.hasMore:
             trOnlyEssentials c, n
       of ProcS, FuncS, ConverterS, MethodS:
         trProcDecl c, n, parentNodestroy = true
-      of MacroS:
-        # Macro bodies live in the out-of-process plugin binary; pass
-        # the whole decl through opaquely.
+      of MacroS, TemplateS:
+        # Macros/templates are not lowered as regular bodies here; pass the
+        # whole decl through verbatim.
         takeTree c.dest, n
       of ScopeS:
         c.typeCache.openScope()
-        copyInto c.dest, n:
-          while n.hasMore:
-            trOnlyEssentials c, n
+        trStmts c, n, nodestroy = true
         c.typeCache.closeScope()
-      of CallS, CmdS, IteratorS, TemplateS, TypeS, BlockS,
+      of StmtsS:
+        trStmts c, n, nodestroy = true
+      of CallS, CmdS, IteratorS, TypeS, BlockS,
           EmitS, AsgnS, IfS, WhenS, BreakS, ContinueS, ForS,
-          WhileS, CoroforS, CaseS, RetS, YldS, StmtsS, AlwaysS, PragmasS,
-          PragmaxS, InclS, ExclS, IncludeS, ImportS, ImportasS,
+          WhileS, CoroforS, CaseS, RetS, YldS, AlwaysS, PragmasS,
+          PragmaxS, InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS,
           FromimportS, ImportexceptS, ExportS, ExportexceptS,
           CommentS, DiscardS, TryS, RaiseS, UnpackdeclS, AssumeS,
-          AssertS, CallstrlitS, InfixS, PrefixS, HcallS,
+          AssertS, InvariantS, CallstrlitS, InfixS, PrefixS, HcallS,
           StaticstmtS, BindS, MixinS, UsingS, AsmS, DeferS,
           LabS, JmpS, NoStmt:
-        # generic statement: copy the head and recurse into the children
-        copyInto c.dest, n:
-          while n.hasMore: trOnlyEssentials c, n
-    of DotX:
-      # Reading a *user* field through a boxed `ref` must reach the object
-      # payload, i.e. `(dot (deref p) field)` has to become
-      # `(dot (dot (deref p) d) field)`, exactly as `trDeref` does on the full
-      # path (both share `derefsBoxedRef`/`addDataFieldHop`). Copying it verbatim
-      # — as this branch used to — left the payload hop off, so field reads in
-      # `.nodestroy` bodies dereferenced the ref cell itself and produced C
-      # accessing a non-existent member. Lifter-emitted hooks already spell out
-      # the cell's own `d`/`r` fields, so those (and non-ref derefs) are left
-      # untouched.
-      var probe = n
-      inc probe # -> object operand
-      var doHop = false
-      if probe.exprKind in {DerefX, HderefX}:
-        var operand = probe
-        inc operand # -> deref'd pointer
-        if derefsBoxedRef(c, operand):
-          var field = probe
-          skip field # object operand -> field name
-          if field.kind == Symbol and
-             field.symId != pool.symId(DataField) and
-             field.symId != pool.symId(RcField):
-            doHop = true
-      if doHop:
+        if n.finalIrKind == LoopV:
+          trLoop c, n, nodestroy = true
+        else:
+          # generic statement: copy the head and recurse into the children
+          copyInto c.dest, n:
+            while n.hasMore: trOnlyEssentials c, n
+    of NewobjX, NewrefX:
+      trNewobj c, n, DontCare, n.exprKind, nodestroy = true
+    of DerefX, HderefX:
+      # A boxed `ref` is reached through its cell: `p[]` is the cell's payload,
+      # exactly as in `trDeref`.
+      if derefsBoxedRef(c, n.childCursor):
         let info = n.info
-        c.dest.addParLe DotX, info # outer dot: (… .field)
-        c.dest.addParLe DotX, info # inner dot: ((deref p) .d)
-        n.into: # the input DotX, at the (deref …) operand
-          trOnlyEssentials c, n # copies the whole `(deref p)`, closing ParRi incl.
-          addDataFieldHop c, info
-          c.dest.addParRi() # close inner dot
-          while n.hasMore: trOnlyEssentials c, n # field, inheritance, access marker
-          c.dest.addParRi(n.endInfo) # close outer dot
+        c.dest.addParLe DotX, info
+        trCellDeref c, n
+        addDataFieldHop c, info
+        c.dest.addParRi()
       else:
-        copyInto c.dest, n:
-          while n.hasMore: trOnlyEssentials c, n
-    of ErrX, SufX, AtX, DerefX, HderefX, PatX, ParX, AddrX, NilX,
+        trCellDeref c, n
+    of DotX:
+      copyInto c.dest, n:
+        # Lifter-emitted hooks spell out the cell's own `d`/`r` fields:
+        if n.exprKind in {DerefX, HderefX} and namesCellField(n):
+          trCellDeref c, n
+        while n.hasMore: trOnlyEssentials c, n
+    of ErrX, SufX, AtX, PatX, ParX, AddrX, NilX,
         InfX, NeginfX, NanX, FalseX, TrueX, AndX, OrX, XorX,
-        NotX, NegX, SizeofX, CanFormCyclesX, AlignofX, OffsetofX, OconstrX,
-        AconstrX, BracketX, CurlyX, CurlyatX, OvfX, AddX, SubX,
+        NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX, OconstrX,
+        AconstrX, BracketX, CurlyX, CurlyatX, OvfX, AddX, SubX, SuccX, PredX,
         MulX, DivX, ModX, ShrX, ShlX, BitandX, BitorX, BitxorX,
         BitnotX, EqX, NeqX, LeX, LtX, CastX, ConvX, CallX, CmdX,
         CchoiceX, OchoiceX, PragmaxX, QuotedX, DdotX,
-        HaddrX, NewrefX, NewobjX, TupX, TupconstrX, SetconstrX,
+        HaddrX, TupX, TupconstrX, SetconstrX,
         TabconstrX, AshrX, BaseobjX, HconvX, DconvX, CallstrlitX,
         InfixX, PrefixX, HcallX, CompilesX, StaticX, DeclaredX, DefinedX,
         AstToStrX, BindSymX, BindSymNameX, InstanceofX, ProccallX, HighX, LowX, TypeofX,
@@ -997,7 +1073,7 @@ proc trOnlyEssentials(c: var Context; n: var Cursor)
         DefaultobjX, DefaulttupX, DefaultdistinctX, DelayX,
         Delay0X, SuspendX, ExprX, DoX, ArratX, TupatX, PlussetX,
         MinussetX, MulsetX, XorsetX, EqsetX, LesetX, LtsetX,
-        InsetX, CardX, EmoveX, InternalTypeNameX,
+        InsetX, CardX, InternalTypeNameX,
         InternalFieldPairsX, FailedX, IsX, EnvpX, KvX, ToClosureX, PluginCallX:
       # all other expression kinds: copy the head and recurse into the children
       copyInto c.dest, n:
@@ -1010,9 +1086,13 @@ proc trProcDecl(c: var Context; n: var Cursor; parentNodestroy = false) =
   let oldResultSym = c.resultSym
   let oldFlags = c.flags
   let oldRetType = c.retType
+  let oldRoutine = c.routine
+  c.routine = n
   c.resultSym = NoSymId
   c.flags = {}
   var oldUnassigned = move c.unassigned
+  # Local names are unique only within one routine (`ii.3` recurs in each).
+  var oldCallTemps = move c.callTemps
   let decl = n
   var r = takeRoutine(n, SkipFinalParRi)
   let symId = r.name.symId
@@ -1046,13 +1126,15 @@ proc trProcDecl(c: var Context; n: var Cursor; parentNodestroy = false) =
   c.resultSym = oldResultSym
   c.flags = oldFlags
   c.retType = oldRetType
+  c.routine = oldRoutine
   c.unassigned = move oldUnassigned
+  c.callTemps = move oldCallTemps
 
 proc hasDestructor(c: Context; typ: Cursor): bool {.inline.} =
   # `isTrivial(c.lifter[], typ)` consults `c.lifter[].op`, which floats
   # with each `getHook(...)` call (e.g. a sibling sink-arg's `=dup`
   # lookup mid-trCall): a follow-up call asks "does `T` have an op?" and
-  # gets answered against the OTHER op, misclassifying types that define
+  # gets answered against the other op, misclassifying types that define
   # `=destroy` but no `=dup` (e.g. TokenBuf) as trivial. `hasDestroyHook`
   # pins the query to `attachedDestroy` regardless of context.
   hasDestroyHook(c.lifter[], typ)
@@ -1071,7 +1153,7 @@ template owningTempDefault(): OwningTemp =
 
 proc bindToTemp(c: var Context; typ: Cursor; info: NifLineInfo; kind = VarS): OwningTemp =
   ## Open a temporary that the value about to be emitted binds to. The decl is
-  ## written at the END of `c.dest` and `finishOwningTemp` relocates it (plus
+  ## written at the end of `c.dest` and `finishOwningTemp` relocates it (plus
   ## any further statements the caller emitted for it, e.g. `trNewobj`'s OOM
   ## check and payload assignment) into `c.hoisted`, replacing it in the
   ## expression by a bare use of the temp. No `(expr (stmts ...) tmp)` is ever
@@ -1092,6 +1174,38 @@ proc finishOwningTemp(c: var Context; ow: OwningTemp) =
     c.dest.addParRi() # finish the VarS
     hoistTail c, ow.pos
     c.dest.copyIntoSymUse ow.s, ow.info
+
+proc trReturn(c: var Context; n: var Cursor) =
+  let retVal = n.childCursor
+  var exp = retVal
+  if isResultUsage(c, retVal) or retVal.kind == DotToken:
+    takeTree c.dest, n
+  elif c.resultSym == NoSymId and not isSimpleExpression(exp):
+    # A captured `result` is a field of the environment, which the destroyer
+    # frees in front of the `return`: read the value before that.
+    let info = n.info
+    copyInto(c.dest, n):
+      let ow = bindToTemp(c, getType(c.typeCache, n), info, CursorS)
+      tr c, n, WantOwner
+      finishOwningTemp c, ow
+  elif c.resultSym == NoSymId or
+      (c.resultSym in c.unassigned and isSimpleExpression(exp)):
+    # no old `result` to destroy:
+    copyInto(c.dest, n):
+      tr c, n, WantOwner
+  else:
+    # `return expr` is `result = expr; return result` (language.md):
+    let info = n.info
+    var res = createTokenBuf(1)
+    res.addSymUse(c.resultSym, info)
+    let le = beginRead(res)
+    n.into:
+      c.dest.addParLe StmtsS, info
+      trAsgn c, le, n, info, isFirstAsgn(c, le, n)
+      c.dest.addParLe(RetS, info)
+      c.dest.addSymUse(c.resultSym, info)
+      c.dest.addParRi() # end of RetS
+      c.dest.addParRi() # end of StmtsS
 
 proc trCall(c: var Context; n: var Cursor; e: Expects)
     {.ensuresNif: addedAny(c.dest).} =
@@ -1192,10 +1306,17 @@ proc trConvExprImpl(c: var Context; n: var Cursor; e: Expects) =
       takeTree c.dest, n # type
       trLocation c, n, WantOwner, unowned = true
     return
+  # A conversion to a type without a destructor (`cast[pointer](x)` of a `ref`) does not take ownership of
+  # its operand: asking the operand for `WantOwner` moved or copied the `ref` into a value nothing destroys.
+  let convType = getType(c.typeCache, n)
+  let operand = if e in {WantOwner, WillBeOwned} and not cursorIsNil(convType) and not hasDestructor(c, convType):
+                  WantNonOwner
+                else:
+                  e
   copyInto c.dest, n:
     takeTree c.dest, n # type
     while n.hasMore:
-      tr c, n, e
+      tr c, n, operand
 
 proc isCursorField(c: var Context; objType, fieldKey: Cursor): bool =
   ## Whether the field `fieldKey` of a constructor for `objType` is
@@ -1206,7 +1327,7 @@ proc isCursorField(c: var Context; objType, fieldKey: Cursor): bool =
   let decl = lookupFieldDecl(c.typeCache, objType, fieldKey.symId)
   result = not cursorIsNil(decl.typ) and hasPragma(decl.pragmas, CursorP)
 
-proc hasStaticPayload(n: Cursor): bool =
+func hasStaticPayload(n: Cursor): bool =
   ## True when a field of the object constructor `n` points at static
   ## storage, i.e. carries the `(addr (aconstr (uarray T) …))` payload
   ## `exprexec` emits for an evaluated const. Only the direct fields are
@@ -1267,7 +1388,7 @@ proc trObjConstr(c: var Context; n: var Cursor; e: Expects) =
           takeTree c.dest, n
   finishOwningTemp c, ow
 
-proc trNewobjFields(c: var Context; n: var Cursor; objType: Cursor) =
+proc trNewobjFields(c: var Context; n: var Cursor; objType: Cursor; nodestroy: bool) =
   # drains the constructor fields; the enclosing scope's close is consumed
   # by `trNewobj`
   while n.hasMore:
@@ -1276,7 +1397,8 @@ proc trNewobjFields(c: var Context; n: var Cursor; objType: Cursor) =
         let fieldKey = n
         takeTree c.dest, n # keep field name
         let kind = if isCursorField(c, objType, fieldKey): WantNonOwner else: WantOwner
-        tr(c, n, kind)
+        if nodestroy: trOnlyEssentials c, n
+        else: tr(c, n, kind)
         if n.hasMore:
           # optional inheritance
           takeTree c.dest, n
@@ -1318,7 +1440,7 @@ proc genOutOfMemPanic(c: var Context; ow: OwningTemp; info: NifLineInfo) =
         c.dest.addSymUse(pool.symId("panicOutOfMem.0." & SystemModuleSuffix), info)
     c.dest.addDotToken() # no else
 
-proc asksForNil(typ: Cursor): bool =
+func asksForNil(typ: Cursor): bool =
   ## Whether the allocation's own type spells `nil T` or `unchecked T`: the first
   ## is the destination asking to be handed the `nil` (sem stamps it there, see
   ## `sem.nilableAllocResult`), the second is what `lenientnils` stamps. Both mean
@@ -1333,7 +1455,7 @@ proc asksForNil(typ: Cursor): bool =
   skip marker # the element type
   result = marker.hasMore and marker.substructureKind in {NilU, UncheckedU}
 
-proc trNewobj(c: var Context; n: var Cursor; e: Expects; kind: ExprKind)
+proc trNewobj(c: var Context; n: var Cursor; e: Expects; kind: ExprKind; nodestroy = false)
     {.ensuresNif: addedAny(c.dest).} =
   let info = n.info
   let objStart = n
@@ -1368,7 +1490,7 @@ proc trNewobj(c: var Context; n: var Cursor; e: Expects; kind: ExprKind)
   elif not guardStores:
     genOutOfMemPanic(c, ow, info)
   else:
-    # The caller gets the `nil` and deals with it. What is NOT theirs to deal with
+    # The caller gets the `nil` and deals with it. What is not theirs to deal with
     # is the initialization this pass emits -- a construction that faulted before
     # returning would leave them nothing to check -- so guard exactly those
     # stores. `nil T` and `lenientnils`' `unchecked T` emit the same code and
@@ -1403,18 +1525,20 @@ proc trNewobj(c: var Context; n: var Cursor; e: Expects; kind: ExprKind)
           if n.hasMore:
             copyIntoKind c.dest, OconstrX, info:
               c.dest.addSubtree baseType
-              trNewobjFields(c, n, baseType)
+              trNewobjFields(c, n, baseType, nodestroy)
           else:
             # A `newobj` that a hexer pass synthesized for a type it invented (a
             # closure environment, a coroutine frame) names no fields. The payload
-            # is fresh, uninitialized memory, and an `oconstr` is TOTAL
+            # is fresh, uninitialized memory, and an `oconstr` is total
             # (`doc/tags.md`): the native back end stores exactly what is listed,
             # so an empty one left the frame's fields holding whatever the stack
             # temp it is built in held.
             addDefaultValue(c.dest, baseType, info, c.lifter.bits div 8)
         else:
           skip n, SkipType
-          tr c, n, WantOwner # process default(T) call
+          # process default(T) call
+          if nodestroy: trOnlyEssentials c, n
+          else: tr c, n, WantOwner
   if guardStores:
     c.dest.addParRi()      # close the `stmts` of the guard
     c.dest.addDotToken()   # no else
@@ -1440,7 +1564,7 @@ proc genLastRead(c: var Context; n: var Cursor; typ: Cursor)
   let hookProc = getHook(c.lifter[], attachedWasMoved, typ, info)
   if hookProc != NoSymId:
     # These statements do not stay here: `xelim` hoists them in front of the
-    # WHOLE enclosing expression. That is fine for the bitcopy above (a pure
+    # whole enclosing expression. That is fine for the bitcopy above (a pure
     # read), but not for the `=wasMoved` when a sibling operand reads the same
     # location — it would read the emptied one (`tmoved_seq_sibling_field`).
     # Hand the move to `trConstructing`, which schedules it *after* the
@@ -1646,11 +1770,10 @@ proc trDeref(c: var Context; n: var Cursor; e: Expects)
   if wrapDup:
     c.dest.addParRi()
 
-proc trCoroFor(c: var Context; n: var Cursor)
 proc trTry(c: var Context; n: var Cursor)
 proc trBranches(c: var Context; n: var Cursor)
 
-proc trStmts(c: var Context; n: var Cursor) {.ensuresNif: addedAny(c.dest).} =
+proc trStmts(c: var Context; n: var Cursor; nodestroy = false) {.ensuresNif: addedAny(c.dest).} =
   ## Statement position is where a deferred move goes when the expression it
   ## came out of had no value to bind it to — see `trConstructing`.
   ##
@@ -1661,14 +1784,20 @@ proc trStmts(c: var Context; n: var Cursor) {.ensuresNif: addedAny(c.dest).} =
   ## `(if cond (stmts ...))` accumulates the condition's temps *before* the
   ## body is walked, and those belong in front of the `if`, not in front of
   ## the body's first statement).
+  ##
+  ## `nodestroy`: the statements belong to a `.nodestroy` routine. It gets no
+  ## hooks, but its allocations and the operands of its explicit hook calls are
+  ## hoisted like any other.
   var outerHoisted = createTokenBuf(16)
   swap(outerHoisted, c.hoisted)
   takeInto c.dest, n:
     while n.hasMore:
       let stmtStart = c.dest.len
       let stmt = n
-      if n.stmtKind == AsgnS:
-        trAsgn c, n, isFirstAsgn(c, n)
+      if nodestroy:
+        trOnlyEssentials c, n
+      elif n.stmtKind == AsgnS:
+        trAsgn c, n, mayBeFirst = true
       else:
         tr c, n, WantNonOwner
       forgetMentions c, stmt
@@ -1732,9 +1861,18 @@ proc trConstructing(c: var Context; n: var Cursor; e: Expects; k: ExprKind)
       # Ask for the type only now: `getType` hands out a cursor into the type
       # cache, and the translation above grows that cache — a type read before
       # the dispatch dangles by the time we would copy it.
+      # Signatures are nimsem's (`T` plus `.raises`), but the eraiser ran
+      # already: a raising call's value is the success tuple.
+      let raising = k == CallX and procHasPragma(
+        getType(c.typeCache, constrNode.childCursor, {SkipAliases}), RaisesP)
       let typ = getType(c.typeCache, constrNode)
       if not cursorIsNil(typ) and typ.typeKind != VoidT:
-        bindPendingMoves c, start, typ, constrNode.info
+        if raising:
+          var tup = createTokenBuf(6)
+          addSuccessTupleType(tup, typ, constrNode.info)
+          bindPendingMoves c, start, cursorAt(tup, 0), constrNode.info
+        else:
+          bindPendingMoves c, start, typ, constrNode.info
       # else: a void call has no value to bind to. It only ever appears as a
       # statement (or as the initializer of the `canRaise` temp the eraiser puts
       # in front of one), so `trStmts` runs the moves after that statement.
@@ -1779,9 +1917,9 @@ proc tr(c: var Context; n: var Cursor; e: Expects) =
       trEnsureMove c, n, e
     of AconstrX, TupconstrX:
       trConstructing c, n, e, n.exprKind
-    of NilX, FalseX, TrueX, AndX, OrX, NotX, NegX, SizeofX, CanFormCyclesX, SetconstrX,
+    of NilX, FalseX, TrueX, AndX, OrX, NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, SetconstrX,
        OchoiceX, CchoiceX, XorX,
-       AddX, SubX, MulX, DivX, ModX, ShrX, ShlX, AshrX, BitandX, BitorX, BitxorX, BitnotX,
+       AddX, SubX, SuccX, PredX, MulX, DivX, ModX, ShrX, ShlX, AshrX, BitandX, BitorX, BitxorX, BitnotX,
        PlussetX, MinussetX, MulsetX, XorsetX, EqsetX, LesetX, LtsetX, InsetX, CardX,
        EqX, NeqX, LeX, LtX, InfX, NeginfX, NanX, CompilesX, StaticX, DeclaredX,
        DefinedX, AstToStrX, BindSymX, BindSymNameX, HighX, LowX, TypeofX, UnpackX, FieldsX, FieldpairsX, EnumtostrX, IsmainmoduleX, InstantiationinfoX, QuotedX,
@@ -1839,29 +1977,20 @@ proc tr(c: var Context; n: var Cursor; e: Expects) =
         else:
           takeTree c.dest, n
       of CoroforS:
-        trCoroFor c, n
+        takeTree c.dest, n # cps's to lower: no `=dup` of an argument
       of TryS:
         trTry c, n
       of CaseS:
         trBranches c, n
       else:
         case n.finalIrKind
-        of IteV, ItecV:
+        of IteV:
           trBranches c, n
         of LoopV:
           forgetMentions c, n # the back-edge
-          trSons c, n, WantNonOwner
+          trLoop c, n, nodestroy = false
         else:
           trSons c, n, WantNonOwner
-
-proc trCoroFor(c: var Context; n: var Cursor) =
-  ## The iter call is consumed by cps.nim's trCoroFor (rewritten to the
-  ## init wrapper call). Don't =dup/extract it here. Just descend into the
-  ## body.
-  forgetMentions c, n # the body runs once per iteration
-  takeInto c.dest, n: # corofor tag
-    takeTree c.dest, n # iter call verbatim
-    tr c, n, WantNonOwner # body
 
 proc trBranches(c: var Context; n: var Cursor) =
   ## `(ite cond then else)` and `(case sel (of ...)* (else ...)?)`: no arm
@@ -1902,43 +2031,100 @@ proc readableHookname(fn: SymId): string =
       inc i
     setLen result, i
 
-proc checkForErrorRoutine(r: var Reporter; fn: SymId; info: NifLineInfo): int =
-  let res = tryLoadSym(fn)
+type
+  ErrorScan = object
+    r: Reporter
+    inferred: seq[(SymId, Cursor)] ## generic instances and derived hooks
+    errors: HashSet[SymId] ## the `inferred` routines that became `.error`
+
+proc isErrorRoutine(s: ErrorScan; fn: SymId): bool =
+  if fn in s.errors:
+    result = true
+  else:
+    let res = tryLoadSym(fn)
+    result = res.status == LacksNothing and res.decl.symKind.isRoutine and
+      hasPragma(asRoutine(res.decl).pragmas, ErrorP)
+
+proc callsErrorRoutine(s: ErrorScan; n: var Cursor): bool =
+  ## Scans the tree at `n`, advancing past it.
+  result = false
+  if n.kind == TagLit:
+    if n.exprKind in CallKinds:
+      let fn = n.childCursor
+      if fn.isSymbol and isErrorRoutine(s, fn.symId):
+        result = true
+    n.loopInto:
+      if callsErrorRoutine(s, n): result = true
+  else:
+    inc n
+
+proc isInferred(r: Routine): bool =
+  ## A generic instance exists for every instantiation of the generic, used or
+  ## not -- seq's `=dup` for a `T` that cannot be copied -- and a derived hook
+  ## for every type that needs one: an `.error` call in either does not report
+  ## but makes the routine itself `.error`, reported where it is called.
+  ## A coroutine iterator reports itself: a `for` loop names its `init` wrapper
+  ## (`cps`), and only the loop that uses an instance makes one.
+  result = (r.typevars.typeKind == InvokeT and r.kind != IteratorY) or
+           hasPragma(r.pragmas, LiftedP)
+
+proc collectInferred(s: var ErrorScan; n: Cursor) =
+  var n = n
+  n.loopInto:
+    if isRoutine(symKind n):
+      let routine = asRoutine(n, SkipInclBody)
+      if routine.name.isSymbolDef and routine.body.isTagLit and isInferred(routine):
+        s.inferred.add (routine.name.symId, routine.body)
+    skip n
+
+proc inferErrors(s: var ErrorScan) =
+  var changed = true
+  while changed:
+    changed = false
+    for i in 0 ..< s.inferred.len:
+      let fn = s.inferred[i][0]
+      if fn notin s.errors:
+        var body = s.inferred[i][1]
+        if callsErrorRoutine(s, body):
+          s.errors.incl fn
+          changed = true
+
+proc checkForErrorRoutine(s: var ErrorScan; fn: SymId; info: NifLineInfo): int =
   result = 0
-  if res.status == LacksNothing:
-    let routine = asRoutine(res.decl)
-    if routine.kind.isRoutine and hasPragma(routine.pragmas, ErrorP):
-      let fnName = readableHookname(fn)
-      var m = "'" & fnName & "' is not available"
-      var arg = routine.params
+  if isErrorRoutine(s, fn):
+    let res = tryLoadSym(fn)
+    let fnName = readableHookname(fn)
+    var m = "'" & fnName & "' is not available"
+    if res.status == LacksNothing:
+      # `{.error: "message".}` says itself why the routine is not available
+      # (an overload that catches the calls the others reject: its first
+      # parameter is what the call got wrong)
+      let msg = extractPragma(asRoutine(res.decl).pragmas, ErrorP)
+      let custom = not cursorIsNil(msg) and msg.kind == StrLit
+      if custom:
+        m = pool.strings[msg.strId]
+      var arg = asRoutine(res.decl).params
       if arg.substructureKind == ParamsU:
         arg = sub(arg)  # throwaway copy; bounds the peek under vpr
         if arg.hasMore:
           let param = asLocal(arg)
-          m.add " for type <" & typeToString(param.typ) & ">"
-      try:
-        r.error infoToStr(info), m
-      except:
-        quit 1
-      inc result
+          m.add((if custom: " (got <" else: " for type <") & typeToString(param.typ) &
+                (if custom: ">)" else: ">"))
+    try:
+      s.r.error infoToStr(info), m
+    except:
+      quit 1
+    inc result
 
-proc checkForMoveTypesImpl(n: var Cursor; r: var Reporter): int =
+proc checkForMoveTypesImpl(n: var Cursor; s: var ErrorScan): int =
   ## Scans the single tree/token at `n` for `.error` hook calls, advancing
   ## past it.
   result = 0
   case n.kind
   of TagLit:
-    let sk = symKind n
-    if isRoutine(sk):
+    if isRoutine(symKind n):
       var probe = n
-      let routine = asRoutine(probe)
-      if hasPragma(routine.pragmas, NodestroyP):
-        # We skip the bodies of `(nodestroy)` routines: those are auto-derived
-        # hooks or library hook implementations (e.g. `seq.=dup`), whose bodies
-        # may reference a `.error` sub-hook for dead-code reasons. The lifter
-        # has already propagated `.error` to the enclosing hook itself via
-        # `siblingHookIsError` + `c.calledErrorHook`, so a user-visible call to
-        # the *enclosing* hook is what we want to surface, not the inner call.
+      if isInferred(asRoutine(probe)):
         skip n
         return
     let ek = n.exprKind
@@ -1949,27 +2135,35 @@ proc checkForMoveTypesImpl(n: var Cursor; r: var Reporter): int =
         while n.isDotToken: inc n
         if n.isStringLit:
           try:
-            r.error infoToStr(info), pool.strings[n.strId]
+            s.r.error infoToStr(info), pool.strings[n.strId]
           except:
             quit 1
           inc result
           inc n
         while n.hasMore:
-          result += checkForMoveTypesImpl(n, r)
+          result += checkForMoveTypesImpl(n, s)
     else:
       if ek in CallKinds:
         let fn = n.childCursor
         if fn.isSymbol:
-          result += checkForErrorRoutine(r, fn.symId, n.info)
+          result += checkForErrorRoutine(s, fn.symId, n.info)
       n.loopInto:
-        result += checkForMoveTypesImpl(n, r)
+        result += checkForMoveTypesImpl(n, s)
   else:
     inc n
 
 proc checkForMoveTypes(c: var Context; n: Cursor): int =
-  var r = Reporter(verbosity: 2, noColors: not useColors())
+  var s = ErrorScan(r: Reporter(verbosity: 2, noColors: not useColors()))
+  collectInferred(s, n)
+  # the hooks lifted in this pass are a sequence of routines, not one tree:
+  var hooks = createTokenBuf(c.lifter.dest.len + 2)
+  hooks.addParLe StmtsS, NoLineInfo
+  for i in 0 ..< c.lifter.dest.len: hooks.add c.lifter.dest[i]
+  hooks.addParRi()
+  collectInferred(s, beginRead(hooks))
+  inferErrors(s)
   var n = n
-  result = checkForMoveTypesImpl(n, r)
+  result = checkForMoveTypesImpl(n, s)
 
 proc injectDups*(pass: var Pass; lifter: ref LiftingCtx) =
   var n = pass.n  # Extract cursor locally
@@ -1977,6 +2171,7 @@ proc injectDups*(pass: var Pass; lifter: ref LiftingCtx) =
     dest: move(pass.dest), source: addr pass.buf, moduleSuffix: pass.moduleSuffix,
     hoisted: createTokenBuf(16), mover: MoverContext(),
     callTemps: initTable[SymId, Cursor]())
+  c.routine = n
   c.typeCache.openScope()
   tr(c, n, WantNonOwner)
   genMissingHooks lifter[]

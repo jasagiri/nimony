@@ -25,13 +25,13 @@ include compat2
 
 from nifcoreparse import parse
 
-proc entryKind(tag: TagId): NifIndexKind =
+func entryKind(tag: TagId): NifIndexKind =
   if rawTagIsNifIndexKind(cast[TagEnum](tag)):
     result = cast[NifIndexKind](tag)
   else:
     result = NoIndexTag
 
-proc isImportant(s: string): bool =
+func isImportant(s: string): bool =
   var c = 0
   for ch in s:
     if ch == '.': inc c
@@ -87,7 +87,7 @@ proc processDeclForChecksum(dest: var Sha1State; n: var Cursor) =
         else:
           skip n
         while n.hasMore: skip n
-    of NoIndexTag, InlineIdx, KvIdx, VvIdx, BuildIdx, BundleIdx, IndexIdx, DependencyIdx, LinkIdx,
+    of NoIndexTag, InlineIdx, KvIdx, VvIdx, BuildIdx, BundleIdx, IndexIdx, DependencyIdx, LinkIdx, OptionkeyIdx,
        ExportIdx, FromexportIdx, ExportexceptIdx:
       n.loopInto:
         processDeclForChecksum(dest, n)
@@ -103,9 +103,25 @@ type
     typ*, hook*: SymId
     isGeneric*: bool
 
+  InitProcInfo* = enum
+    InitUnknown   ## no entry: an index from before the entry existed, or one
+                  ## `indexgen` wrote. The module has an init proc that calls
+                  ## every module it imports, the old shape.
+    InitOwnProc   ## `(initcalls S*)`: the module has an init proc, and it
+                  ## calls the init procs of the modules `S*` in this order.
+    InitForwards  ## `(initforwards S*)`: the module has nothing to run at
+                  ## startup and no init proc. Whoever would call it calls
+                  ## the init procs of `S*` instead, in this order.
+
   IndexSections* = object
     converters*: seq[(SymId, SymId)] # string is for compat with `methods`
     exportBuf*: TokenBuf
+    importedChecksums*: seq[string] ## the checksums of the modules this
+      ## one imports: an importer reads their declarations through this
+      ## module's re-exports, generics and inline bodies, so they are part
+      ## of its interface
+    initInfo*: InitProcInfo
+    initCalls*: seq[string] ## module suffixes, see `InitProcInfo`
 
 proc getSymbolSection(tag: TagId; values: seq[(SymId, SymId)]): TokenBuf =
   result = createTokenBuf(30)
@@ -141,6 +157,16 @@ proc createIndex*(infile: string; root: NifLineInfo; buildChecksum: bool; sectio
     content.add toString(sections.exportBuf)
     content.add "\n"
 
+  if sections.initInfo != InitUnknown:
+    var initBuf = createTokenBuf(sections.initCalls.len + 2)
+    initBuf.addParLe(globalTags.registerTag(
+      if sections.initInfo == InitOwnProc: "initcalls" else: "initforwards"), NoLineInfo)
+    for suffix in sections.initCalls:
+      initBuf.addIdent(pool.strings.getOrIncl(suffix), NoLineInfo)
+    initBuf.addParRi()
+    content.add toString(initBuf)
+    content.add "\n"
+
   if buildChecksum:
     var r = nifreader.open(infile)
     var buf = createTokenBuf()
@@ -151,6 +177,8 @@ proc createIndex*(infile: string; root: NifLineInfo; buildChecksum: bool; sectio
     nifreader.close(r)
     var checksum = newSha1State()
     processForChecksum(checksum, buf)
+    for cs in sections.importedChecksums:
+      checksum.update cs
     let final = SecureHash checksum.finalize()
     content.add "(checksum \"" & $final & "\")"
   content.add "\n)\n"
@@ -168,10 +196,6 @@ proc createIndex*(infile: string; root: NifLineInfo; buildChecksum: bool; sectio
 proc createIndex*(infile: string; buildChecksum: bool; root: NifLineInfo) {.canRaise.} =
   createIndex(infile, root, buildChecksum, IndexSections())
 
-proc writeFileAndIndex*(outfile: string; content: TokenBuf) {.canRaise.} =
-  vfsWrite(outfile, toString(content, true))
-  var c = cursorAt(cast[ptr TokenBuf](unsafeAddr content)[], 0)
-  createIndex(outfile, true, c.info)
 type
   IndexVisibility* = enum
     Hidden, Exported
@@ -187,6 +211,9 @@ type
   NifIndex* = object
     converters*: seq[(string, string)] # map of dest types to converter symbols
     exports*: seq[(string, NifIndexKind, seq[StrId])] # module, export kind, filtered names
+    checksum*: string ## the interface checksum, "" when the index has none
+    initInfo*: InitProcInfo
+    initCalls*: seq[string] ## module suffixes, see `InitProcInfo`
 
 proc symOrIdentOrDot(n: var Cursor): string =
   if n.isSymbol: result = pool.symString(n.symId)
@@ -235,6 +262,17 @@ proc readIndex*(indexName: string): NifIndex =
               if n.isIdent: names.add n.strId
               skip n
             result.exports.add (path, kind, names)
+        elif globalTags.tags[t] in ["initcalls", "initforwards"]:
+          result.initInfo =
+            if globalTags.tags[t] == "initcalls": InitOwnProc else: InitForwards
+          n.into:
+            while n.hasMore:
+              if n.isIdent: result.initCalls.add pool.strings[n.strId]
+              skip n
+        elif globalTags.tags[t] == "checksum":
+          n.into:
+            if n.isStringLit: result.checksum = pool.strings[n.strId]
+            while n.hasMore: skip n
         else:
           skip n
       else:
@@ -242,13 +280,13 @@ proc readIndex*(indexName: string): NifIndex =
 
 proc readEmbeddedIndex*(r: var Reader): OrderedTable[string, NifIndexEntry] =
   ## Reader-based twin of the classic streaming version (mirrors
-  ## `foreignmodules.readEmbeddedIndex`, but keeps visibility). ORDERED because
+  ## `foreignmodules.readEmbeddedIndex`, but keeps visibility). Ordered because
   ## the overload sets built from it are iterated in table order, and a plain
   ## `Table` does not agree with itself across builds of the compiler: nimony's
   ## `Table` keeps its payload in a `seq` and iterates it in insertion order,
   ## Nim's walks the bucket array. So a host-Nim built compiler and a
   ## self-hosted one would list overloads differently. Each entry's
-  ## line-info suffix records the indexed decl's PARENT absolute info (written
+  ## line-info suffix records the indexed decl's parent absolute info (written
   ## relative to the `.index` head's root anchor when the file matches, see
   ## `emitValueIndexed`); resolve it here so an index-jumped `parse` can seed
   ## its parent stack with it — a decl whose file switch sits on an ancestor
