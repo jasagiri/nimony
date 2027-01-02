@@ -2,7 +2,7 @@
 
 Branches on top of Nimony that let you store, return and split views (`openArray`, `lent`) and have the compiler check them. Each feature is a branch of its own, so you can take one and leave the rest. Nothing here is a pull request; I send those one at a time, starting with the small fixes.
 
-`borrowing/common` is the part that all features need. Each other branch is `common` plus one feature, and the links show only that difference.
+[`borrowing/common`](https://github.com/jasagiri/nimony/tree/borrowing/common) is the part that all features need. Each other branch is `common` plus one feature, and the links show only that difference.
 
 ## Try it
 
@@ -17,7 +17,7 @@ Each example has two steps: one that compiles, and one change to it.
 
 ## The common part
 
-Views can be stored in objects, tuples and containers, captured, returned and yielded, and the checker follows them. `{.feature: "lastViewRead".}` ends a borrow at the last read instead of the end of the scope; it is off by default. Examples 01 to 04, documentation in `doc/view_borrows.md` and `doc/borrow_last_read.md`. +12,530 lines, most of them tests, examples and documentation.
+Views can be stored in objects, tuples and containers, captured, returned and yielded, and the checker follows them. `{.feature: "lastViewRead".}` ends a borrow at the last read instead of the end of the scope; it is off by default. [Examples 01 to 04](https://github.com/jasagiri/nimony/tree/borrowing/common/examples/borrow), documentation in `doc/view_borrows.md` and `doc/borrow_last_read.md`. +12,530 lines, most of them tests, examples and documentation.
 
 ## The features
 
