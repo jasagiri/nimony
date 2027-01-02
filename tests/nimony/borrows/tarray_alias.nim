@@ -1,7 +1,7 @@
 # Test: array element aliasing within a call should not be flagged.
 # `result[i] = result[last-i]` accesses potentially different elements.
 
-proc reverseString(s: string): string =
+func reverseString(s: string): string =
   result = s
   let last = result.len - 1
   var i = 0
@@ -14,3 +14,15 @@ proc reverseString(s: string): string =
 
 import std/assertions
 assert reverseString("hello") == "olleh"
+
+# Distinct constant indices name distinct elements: no aliasing.
+func swapInts(a, b: var int) =
+  let t = a
+  a = b
+  b = t
+
+func swapEnds(): array[3, int] =
+  result = [1, 2, 3]
+  swapInts(result[0], result[2])
+
+assert swapEnds() == [3, 2, 1]

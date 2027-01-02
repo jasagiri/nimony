@@ -8,7 +8,7 @@
 #
 
 ## Fixed-capacity unsigned big integers and Montgomery arithmetic, for
-## SIGNATURE VERIFICATION.
+## signature verification.
 ##
 ## Everything a verifier computes is public — the signature, the message
 ## digest, the public key — so this module is deliberately *not* constant
@@ -37,7 +37,7 @@ type
     n*: LimbCount
 
   Mont* = object
-    ## A Montgomery context for an ODD modulus `m`: `R = 2^(32*n)`.
+    ## A Montgomery context for an odd modulus `m`: `R = 2^(32*n)`.
     m*: BigNum
     m0inv: uint32       ## `-m^-1 mod 2^32`
     r2: Limbs           ## `R^2 mod m`
@@ -77,7 +77,8 @@ func fromBytesBE*(data: openArray[byte]; res: var BigNum): bool =
     shift = shift + 8
     if shift == 32:
       shift = 0
-      inc limb
+      # past the last limb every further byte is dropped anyway
+      if limb < MaxLimbs: inc limb
     dec i
   var used = (significant + 3) div 4
   if used < 1: used = 1
@@ -110,7 +111,7 @@ func cmpLimbs(a, b: Limbs; n: LimbCount): int =
   result = 0
 
 func cmp*(a, b: BigNum): int =
-  let n = max(a.n, b.n)
+  let n = if a.n > b.n: a.n else: b.n # `max` would widen it to `int`
   result = cmpLimbs(a.limbs, b.limbs, n)
 
 func subLimbs(a: var Limbs; b: Limbs; n: LimbCount): uint32 =
@@ -196,7 +197,7 @@ func reduce*(ctx: Mont; a: BigNum): Limbs =
   ## generally for any `a` that fits `m.n` limbs: subtract until below.
   result = a.limbs
   let n = ctx.m.n
-  var i = n
+  var i: int = n # not a `LimbCount`: it runs up to `MaxLimbs`, past `high(LimbCount)`
   while i < MaxLimbs:
     result[i] = 0'u32
     inc i

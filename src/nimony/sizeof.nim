@@ -10,7 +10,7 @@ include ".." / lib / nifprelude
 include ".." / lib / compat2
 import nimony_model, decls, programs, xints, semdata, expreval
 
-proc align(address, alignment: int): int {.inline.} =
+func align(address, alignment: int): int {.inline.} =
   result = (address + (alignment - 1)) and not (alignment - 1)
 
 type
@@ -18,28 +18,28 @@ type
     size, maxAlign: int   # when maxAlign == 0, it is packed and fields of the object are placed without paddings.
     overflow, strict: bool
 
-proc update(c: var SizeofValue; size, align: int) =
+func update(c: var SizeofValue; size, align: int) =
   if c.maxAlign == 0:
     c.size += size
   else:
     c.maxAlign = max(c.maxAlign, align)
     c.size = align(c.size, align) + size
 
-proc combine(c: var SizeofValue; inner: SizeofValue) =
-  if c.maxAlign != 0:
-    c.maxAlign = max(c.maxAlign, inner.maxAlign)
-  c.size = c.size + inner.size
+func combine(c: var SizeofValue; inner: SizeofValue) =
+  # a packed `inner` has `maxAlign` 0 and goes anywhere
+  update c, inner.size, max(inner.maxAlign, 1)
   c.overflow = c.overflow or inner.overflow
 
-proc combineCaseObject(c: var SizeofValue; inner: SizeofValue) =
-  c.maxAlign = max(c.maxAlign, inner.maxAlign)
+func combineCaseObject(c: var SizeofValue; inner: SizeofValue) =
+  if c.maxAlign != 0:
+    c.maxAlign = max(c.maxAlign, inner.maxAlign)
   c.size = max(c.size, inner.size)
   c.overflow = c.overflow or inner.overflow
 
-proc createSizeofValue(strict: bool, packed = false): SizeofValue =
+func createSizeofValue(strict: bool, packed = false): SizeofValue =
   SizeofValue(size: 0, maxAlign: if packed: 0 else: 1, overflow: false, strict: strict)
 
-proc finish(c: var SizeofValue) =
+func finish(c: var SizeofValue) =
   if c.maxAlign != 0:
     c.size = align(c.size, c.maxAlign)
 
@@ -68,7 +68,7 @@ proc parseTypePragmas(n: Cursor): TypePragmas =
     n.into PragmasU:
       while n.hasMore:
         case n.pragmaKind:
-        of {PackedP, UnionP, InheritableP, IncompleteStructP}:
+        of {PackedP, UnionP, InheritableP, PureP, IncompleteStructP}:
           result.pragmas.incl n.pragmaKind
           skip n
         else:
@@ -76,7 +76,7 @@ proc parseTypePragmas(n: Cursor): TypePragmas =
   elif not n.isDotToken:
     error "illformed AST inside type section: ", n
 
-proc `<`(x: xint; b: int64): bool = x < createXint(b)
+func `<`(x: xint; b: int64): bool = x < createXint(b)
 
 proc getSize(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; n: Cursor; ptrSize: int)
 
@@ -121,6 +121,7 @@ proc getSizeObject(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; ite
           else:
             error "illformed AST inside case object: ", n
             skip n  # avoid infinite loop on unexpected
+      finish cCase
       combine(c, cCase)
     else:
       let field = takeLocal(n, SkipFinalParRi)
@@ -175,18 +176,24 @@ proc getSize(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; n: Cursor
   of SinkT, OwnedT, DistinctT:
     getSize c, cache, n.childCursor, ptrSize
   of EnumT, HoleyEnumT, AnumT:
-    let b = enumBounds(n)
-    if b.lo < 0:
-      update c, 4, 4 # always int32
+    let base = n.childCursor
+    if not base.isDotToken:
+      # sem chose it from the `size` pragma or the field values
+      getSize c, cache, base, ptrSize
     else:
-      if b.hi < (1 shl 8):
-        update c, 1, 1
-      elif b.hi < (1 shl 16):
-        update c, 2, 2
-      elif b.hi < (1'i64 shl 32):
-        update c, 4, 4
+      # an enum declared later in the type section: not checked yet
+      let b = enumBounds(n)
+      if b.lo < 0:
+        update c, 4, 4 # always int32
       else:
-        update c, 8, 8
+        if b.hi < (1 shl 8):
+          update c, 1, 1
+        elif b.hi < (1 shl 16):
+          update c, 2, 2
+        elif b.hi < (1'i64 shl 32):
+          update c, 4, 4
+        else:
+          update c, 8, 8
   of ObjectT:
     if c.strict or (IncompleteStructP in pragmas.pragmas):
       # mark as invalid as we pretend to not to know the alignment the backend ends up using etc.
@@ -196,8 +203,8 @@ proc getSize(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; n: Cursor
     var c2 = createSizeofValue(c.strict, PackedP in pragmas.pragmas)
     if not n.isDotToken:  # base type
       getSize(c2, cache, n, ptrSize)
-    elif InheritableP in pragmas.pragmas:
-      # No explicit base, but inheritable: account for the RTTI pointer in
+    elif InheritableP in pragmas.pragmas and PureP notin pragmas.pragmas:
+      # No explicit base, but inheritable and not pure: account for the RTTI pointer in
       # `c2` so the *cached* size matches the actual size. Updating `c`
       # directly works for the immediate caller but stores size=0 for an
       # inheritable empty-base object in the cache, poisoning every later
@@ -212,12 +219,20 @@ proc getSize(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; n: Cursor
     if cacheKey != NoSymId: cache[cacheKey] = c2
     combine c, c2
 
+  of UarrayT:
+    # takes no space of its own, but is aligned like its element
+    var elem = createSizeofValue(c.strict)
+    getSize(elem, cache, n.childCursor, ptrSize)
+    update c, 0, max(elem.maxAlign, 1)
+    c.overflow = c.overflow or elem.overflow
   of ArrayT:
     var elem = createSizeofValue(c.strict)
     getSize(elem, cache, n.childCursor, ptrSize)
     let al1 = asSigned(getArrayLen(n), c.overflow)
     var arr = createSizeofValue(c.strict)
-    if elem.overflow or elem.size <= 0 or al1 >= high(int) div elem.size:
+    # an element of size 0 (an empty object) makes an array of size 0
+    if elem.overflow or elem.size < 0 or
+        elem.size > 0 and al1 >= high(int) div elem.size:
       arr.overflow = true
     else:
       update arr, int(al1 * elem.size), elem.maxAlign
@@ -228,7 +243,8 @@ proc getSize(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; n: Cursor
   of SetT:
     let size0 = bitsetSizeInBytes(n.childCursor)
     let size1 = int asSigned(size0, c.overflow)
-    update c, size1, 1
+    # `lengcgen` stores these sizes as an unsigned integer, others as a byte array
+    update c, size1, (if size1 in [1, 2, 4, 8]: size1 else: 1)
   of ClosureTupleT:
     # The lowered (fn, env) pair. Its fn slot keeps the `closure` pragma but is
     # a bare function pointer (`closuretypes.addClosureTuple`), so walking the
@@ -254,7 +270,7 @@ proc getSize(c: var SizeofValue; cache: var Table[SymId, SizeofValue]; n: Cursor
   of RangetypeT:
     getSize c, cache, n.childCursor, ptrSize
   of NoType, ErrT, VoidT, VarargsT, OrT, AndT, NotT,
-     ConceptT, StaticT, InvokeT, UarrayT,
+     ConceptT, StaticT, InvokeT,
      AutoT, SymkindT, TypekindT, TypedescT, UntypedT, TypedT, OrdinalT,
      PluginCallT:
     c.overflow = true

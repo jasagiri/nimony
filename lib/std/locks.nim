@@ -32,6 +32,9 @@ func `$`*(lock: Lock): string =
   # workaround bug #14873
   result = "()"
 
+# Lock operations are deliberately procs: they synchronize access to shared
+# storage and may block, so their contract is not that of a pure function even
+# though the Nimony effect model can see only the `var Lock` parameter.
 proc initLock*(lock: var Lock) {.sync, inline.} =
   ## Initializes the given lock.
   when not defined(js):
@@ -77,14 +80,13 @@ proc broadcast*(cond: var Cond) {.sync, inline.} =
   ## specified condition variable `cond`.
   broadcastSysCond(cond)
 
-# template withLock*(a: Lock, body: untyped) =
-#   ## Acquires the given lock, executes the statements in body and
-#   ## releases the lock after the statements finish executing.
-#   acquire(a)
-#   {.locks: [a].}:
-#     try:
-#       body
-#     finally:
-#       release(a)
+template withLock*(a: Lock, body: untyped) =
+  ## Acquires the given lock, executes the statements in body and
+  ## releases the lock after the statements finish executing.
+  acquire(a)
+  try:
+    body
+  finally:
+    release(a)
 
 # {.pop.}

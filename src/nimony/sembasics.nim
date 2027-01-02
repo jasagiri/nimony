@@ -29,6 +29,9 @@ template buildTree*(dest: var TokenBuf; kind: StmtKind|ExprKind|TypeKind|SymKind
   body
   dest.addParRi()
 
+func markLookedUp*(c: var SemContext; s: SymId) {.inline.} =
+  c.lookedUpLocals.incl s
+
 proc considerImportedSymbols(c: var SemContext; dest: var TokenBuf; name: StrId; info: NifLineInfo;
                              marker: var HashSet[SymId]; option = FindAll): int =
   result = 0
@@ -76,7 +79,7 @@ proc buildSymChoiceForDot(c: var SemContext; dest: var TokenBuf; identifier: Str
     dest.shrink oldLen
     dest.addIdent(identifier, info)
 
-proc isNonOverloadable*(t: SymKind): bool {.inline.} =
+func isNonOverloadable*(t: SymKind): bool {.inline.} =
   t in {LetY, VarY, ParamY, StaticParamY, TypevarY, StaticTypevarY, ConstY, TypeY, ResultY, FldY, GfldY, CursorY, PatternvarY, BlockY, GletY, TletY, GvarY, TvarY}
 
 proc buildSymChoiceForSelfModule*(c: var SemContext; dest: var TokenBuf;
@@ -109,6 +112,7 @@ proc rawBuildSymChoiceForForeignModule(c: var SemContext; dest: var TokenBuf; mo
                                        identifier: StrId; info: NifLineInfo;
                                        marker: var HashSet[SymId]): int =
   result = 0
+  if marker.containsOrIncl(module): return # cyclic modules can export each other
   let m = addr c.importedModules.getOrQuit(module)
   let ignoreStyle = IgnoreStyleFeature in c.features
   for k in stylesOfIface(m[].iface, identifier, ignoreStyle):
@@ -136,7 +140,7 @@ proc rawBuildSymChoice(c: var SemContext; dest: var TokenBuf; identifier: StrId;
                        option: ChoiceOption; nearestIsUnique: var bool): int =
   ## Gathers every candidate for `identifier` into `dest`, innermost level
   ## first. A module's own toplevel scope and everything imported into it are
-  ## the SAME, outermost level: `import` is not a shadowing boundary, it is the
+  ## the same, outermost level: `import` is not a shadowing boundary, it is the
   ## `Scope` / `ImportScope` distance that overload resolution already ranks by
   ## (see "Identifier lookup" and "Module-of-origin" in doc/language.md).
   ##
@@ -174,11 +178,12 @@ proc rawBuildSymChoice(c: var SemContext; dest: var TokenBuf; identifier: StrId;
             (option != FindOverloads or isValidFnHead(sym.kind)) and
             not marker.containsOrIncl(sym.name):
           dest.addSymUse sym, info
+          markLookedUp c, sym.name
           inc result
           if sym.kind.isNonOverloadable:
             inc nonOverloadable
     if nearest < 0 and result > before: nearest = result - before
-    # A lone NON-overloadable declaration (let, var, const, type, param, …)
+    # A lone non-overloadable declaration (let, var, const, type, param, …)
     # shadows: nothing further out is visible. Overloadable ones — routines
     # and enum fields — never shadow; they accumulate, and context plus scope
     # distance sort them out later. `FindAll` wants everything regardless.
@@ -215,6 +220,7 @@ proc addSymChoiceSyms*(c: var SemContext; dest: var TokenBuf; identifier: StrId;
       for sym in it.tab.getOrDefault(k):
         if not marker.containsOrIncl(sym.name):
           dest.addSymUse sym, info
+          markLookedUp c, sym.name
     it = it.up
   # mirror considerImportedSymbols:
   for realName in stylesOfImport(c.importTab, identifier, ignoreStyle):
@@ -237,10 +243,10 @@ proc isDeclared*(c: var SemContext; name: StrId): bool =
     if k in c.importTab: return true
   result = false
 
-proc openScope*(c: var SemContext) =
+func openScope*(c: var SemContext) =
   c.currentScope = Scope(tab: initTable[StrId, seq[Sym]](), up: c.currentScope, kind: NormalScope)
 
-proc closeScope*(c: var SemContext) =
+func closeScope*(c: var SemContext) =
   c.currentScope = c.currentScope.up
 
 template withNewScope*(c: var SemContext; body: untyped) =
@@ -252,8 +258,8 @@ template withNewScope*(c: var SemContext; body: untyped) =
 
 # -------------------------- error handling -------------------------
 
-proc pushErrorContext*(c: var SemContext; info: NifLineInfo) = c.instantiatedFrom.add info
-proc popErrorContext(c: var SemContext) = discard c.instantiatedFrom.pop
+func pushErrorContext*(c: var SemContext; info: NifLineInfo) = c.instantiatedFrom.add info
+func popErrorContext(c: var SemContext) = discard c.instantiatedFrom.pop
 
 template withErrorContext*(c: var SemContext; info: NifLineInfo; body: untyped) =
   pushErrorContext(c, info)
@@ -273,7 +279,7 @@ proc buildErr*(c: var SemContext; dest: var TokenBuf; info: NifLineInfo; msg: st
   ##
   ## Errors in `ErrT` are printed in `reportErrors` proc in `nimony/reporters.nim`.
   when defined(debugBuildErr):
-    if not c.debugAllowErrors:
+    if DebugAllowErrors notin c.flags:
       writeStackTrace()
       for instFrom in items(c.instantiatedFrom):
         echo "instantiated from: ", infoToStr(instFrom)
@@ -331,7 +337,7 @@ proc buildErrAt*(c: var SemContext; dest: var TokenBuf; pos: int; msg: string) =
 
 proc combineErr*(c: var SemContext; dest: var TokenBuf; pos: int; info: NifLineInfo; msg: string; orig: Cursor) =
   ## Builds an ErrT node and combines it with the node at `pos` so that what
-  ## spans from `pos` on is still a SINGLE node.
+  ## spans from `pos` on is still a single node.
   ##
   ## That is the entire contract, and it is not cosmetic. A caller that had
   ## emitted one child of the node it is building must still have emitted one
@@ -356,6 +362,18 @@ proc combineErr*(c: var SemContext; dest: var TokenBuf; pos: int; info: NifLineI
     # every call site there is.
     buildErrAt c, dest, pos, msg
 
+proc bodyAsList*(n: Cursor; list: var TokenBuf): Cursor =
+  ## A statement body is a statement list. Inside parentheses the parser
+  ## returns a one-line body bare (`(while c: inc t)`), and a macro or plugin
+  ## can too: such a body is read as the `(stmts X)` the indented form gives.
+  if n.stmtKind in {StmtsS, ScopeS}:
+    result = n
+  else:
+    list.addParLe(StmtsS, n.info)
+    list.addSubtree n
+    list.addParRi()
+    result = beginRead(list)
+
 proc combineErr*(c: var SemContext; dest: var TokenBuf; pos: int; info: NifLineInfo; msg: string) =
   var orig = createTokenBuf(1)
   orig.addDotToken()
@@ -363,7 +381,7 @@ proc combineErr*(c: var SemContext; dest: var TokenBuf; pos: int; info: NifLineI
 
 proc buildLocalErr*(dest: var TokenBuf; info: NifLineInfo; msg: string; orig: Cursor) =
   when defined(debug):
-    if true: # not c.debugAllowErrors: - c not given
+    if true: # DebugAllowErrors notin c.flags: - c not given
       writeStackTrace()
       echo infoToStr(info) & " Error: " & msg
       quit msg
@@ -420,7 +438,7 @@ proc makeGlobalSym*(c: var SemContext; result: var string) =
   result.add c.thisModuleSuffix
 
 proc makeFieldSym*(c: var SemContext; result: var string) =
-  # Fields are scoped to their owning object type, so they are NOT numbered with
+  # Fields are scoped to their owning object type, so they are not numbered with
   # a global running counter (which made the same field diverge — `a.0` vs `a.2`
   # — depending on semcheck order). Within a type a field is `.0`; the number is
   # only bumped when an ancestor type already declares the same field name.
@@ -440,7 +458,7 @@ proc makeLocalSym*(c: var SemContext; result: var string) =
 
 proc newSymId*(c: var SemContext; s: SymId; forceGlobal = false): SymId =
   ## A fresh name for a copy of `s`, keeping its layout — `forceGlobal` promotes
-  ## a local-layout one because the copy lands at MODULE scope where the original
+  ## a local-layout one because the copy lands at module scope where the original
   ## did not (a template body declares in the template's scope; expanding it at
   ## toplevel puts the declaration in the module). See `expandTemplateImpl`.
   let isGlobal = not pool.symIsLocal(s)
@@ -451,7 +469,7 @@ proc newSymId*(c: var SemContext; s: SymId; forceGlobal = false): SymId =
     c.makeLocalSym(name)
   result = pool.symId(name)
 
-proc classifyType*(c: var SemContext; n: Cursor): TypeKind =
+func classifyType*(c: var SemContext; n: Cursor): TypeKind =
   result = typeKind(n)
 
 proc hasErrorSince*(dest: TokenBuf; start: int): bool =
@@ -470,7 +488,7 @@ proc hasErrorSince*(dest: TokenBuf; start: int): bool =
 const RoutineLikeSyms* = {TypevarY, StaticTypevarY, ProcY, FuncY, ConverterY,
                           MethodY, TemplateY, MacroY, IteratorY, TypeY, EfldY,
                           ConstY}
-  ## The kinds that get GLOBAL symbol layout wherever they are written, because
+  ## The kinds that get global symbol layout wherever they are written, because
   ## the backends lift every one of them out to module scope regardless of the
   ## scope it was declared in (a const: `finalir.toFinalIr`). `identToSym` and `makeTemplateSym` must agree on
   ## this set or the same declaration is named two different ways depending on
@@ -483,11 +501,11 @@ proc makeTemplateSym*(c: var SemContext; result: var string; kind: SymKind) =
   ## layout — i.e. without mangling in `c.thisModuleSuffix`.
   ##
   ## Except for the kinds that are module-level declarations no matter where
-  ## they are WRITTEN. A gensym'd `proc` inside an untyped template used to come
+  ## they are written. A gensym'd `proc` inside an untyped template used to come
   ## out as `helper.1`, a local-layout name, on a declaration the backends emit
   ## at module scope: `nifcoreparse.toModuleString` indexes a decl only when its
   ## name says global, so nothing named it in the module's `(.index …)`, and the
-  ## module was fine to compile and impossible to IMPORT — nifasm resolves a
+  ## module was fine to compile and impossible to import — nifasm resolves a
   ## foreign module's decls through that index and reported "Unknown symbol:
   ## helper.1" in the importer. A local name on a module-level decl is also two
   ## modules' `helper.1` in one link, which is the same bug waiting for a name
@@ -580,8 +598,8 @@ proc declareOverloadableSym*(c: var SemContext; dest: var TokenBuf; it: var Item
       addOverloadable(c.currentScope, lit, s)
       dest.addSymDef(s.name, info)
 
-proc success*(s: SymStatus): bool {.inline.} = s in {OkNew, OkExisting, OkExistingFresh}
-proc success*(s: DelayedSym): bool {.inline.} = success s.status
+func success*(s: SymStatus): bool {.inline.} = s in {OkNew, OkExisting, OkExistingFresh}
+func success*(s: DelayedSym): bool {.inline.} = success s.status
 
 proc markSymInProgress*(c: var SemContext; s: SymId)  # forward decl
 
@@ -598,6 +616,7 @@ proc handleSymDef*(c: var SemContext; dest: var TokenBuf; n: var Cursor; kind: S
       # `getOrDefault` (not `[]`) because nimony rejects the raising `Table.[]`
       # in effect-checked code; presence is already guaranteed by `hasKey` above.
       let def = c.onDemandResolved.getOrDefault(lit, SymId(0))
+      c.onDemandResolved.del lit # only one declaration may take it
       let s = Sym(kind: kind, name: def, pos: dest.len)
       result = DelayedSym(status: OkExistingFresh, lit: lit, s: s, info: info)
       dest.addSymDef(def, info)
@@ -642,16 +661,19 @@ proc handleSymDef*(c: var SemContext; dest: var TokenBuf; n: var Cursor; kind: S
       result = DelayedSym(status: OkNew, lit: lit, s: s, info: info)
       dest.addSymDef(def, info)
 
-proc addSym*(c: var SemContext; dest: var TokenBuf; s: DelayedSym) =
-  if s.status == OkNew:
-    if addNonOverloadable(c.currentScope, s.lit, s.s) == Conflict:
-      c.buildErr dest, s.info, "attempt to redeclare: " & pool.strings[s.lit]
-
 proc addSymForwardError*(c: var SemContext; s: DelayedSym): bool =
   if s.status == OkNew:
+    if c.currentScope.kind == ToplevelScope:
+      # A toplevel declaration named like this module shadows the implicit
+      # self-module symbol, as in Nim (and as an import of that name does).
+      c.currentScope.removeOverloadable(s.lit, c.selfModuleSym)
     result = addNonOverloadable(c.currentScope, s.lit, s.s) == Conflict
   else:
     result = false
+
+proc addSym*(c: var SemContext; dest: var TokenBuf; s: DelayedSym) =
+  if addSymForwardError(c, s):
+    c.buildErr dest, s.info, "attempt to redeclare: " & pool.strings[s.lit]
 
 proc markSymInProgress*(c: var SemContext; s: SymId) =
   ## Mark a symbol as being processed (for cycle detection in phase 2/3)
@@ -670,8 +692,9 @@ proc publish*(c: var SemContext; dest: var TokenBuf; s: SymId; start: int) =
 
 # -------------------------------------------------------------------------------------------------
 
-proc wantDot*(c: var SemContext; dest: var TokenBuf; n: var Cursor) =
+proc wantDot*(c: var SemContext; dest: var TokenBuf; n: var Cursor; msg: string) =
   if n.isDotToken:
     dest.takeTree n
   else:
-    buildErr c, dest, n.info, "expected '.'"
+    buildErr c, dest, n.info, msg
+    skip n

@@ -46,42 +46,71 @@ template tagEnum*(c: Cursor): TagEnum =
 
 # ── tag-class decoders ──────────────────────────────────────────────────────
 
-proc stmtKind*(c: Cursor): LengStmt {.inline.} =
+func stmtKind*(c: Cursor): LengStmt {.inline.} =
   let e = tagEnumOf(c)
   if rawTagIsLengStmt(e): cast[LengStmt](e) else: NoStmt
 
-proc exprKind*(c: Cursor): LengExpr {.inline.} =
+func exprKind*(c: Cursor): LengExpr {.inline.} =
   let e = tagEnumOf(c)
   if rawTagIsLengExpr(e): cast[LengExpr](e) else: NoExpr
 
-proc pragmaKind*(c: Cursor): LengPragma {.inline.} =
+func isPlatformTest*(c: Cursor): bool {.inline.} =
+  ## `(defined "linux" "bsd")`: Leng's platform test (see leng-spec.md,
+  ## "Platform facts"). An `ite` whose condition is one is collapsed by the
+  ## code generator to the arm `platformTestHolds` picks.
+  c.kind == TagLit and c.exprKind == DefinedC
+
+proc platformTestHolds*(c: Cursor; facts: openArray[string]): bool =
+  ## Is one of the string literals of `(defined ...)` a platform fact?
+  var r = sub(c)
+  while r.hasMore:
+    if r.kind == StrLit:
+      let s = r.strVal
+      for f in facts:
+        if f == s: return true
+    skip r
+  result = false
+
+proc platformArm*(ite: Cursor; facts: openArray[string]; arm: var Cursor): bool =
+  ## `(ite (defined "a" ...) T E|.)`: the platform facts decide the `ite`, and
+  ## only `arm` (T or E; `.` for a missing else) is code. The other arm may
+  ## name what does not exist on this target. False for any other `ite`.
+  var x = sub(ite)
+  if not isPlatformTest(x): return false
+  let holds = platformTestHolds(x, facts)
+  skip x                                  # the condition
+  if not holds: skip x                    # then
+  arm = x
+  result = true
+
+func pragmaKind*(c: Cursor): LengPragma {.inline.} =
   let e = tagEnumOf(c)
   if rawTagIsLengPragma(e): cast[LengPragma](e) else: NoPragma
 
-proc substructureKind*(c: Cursor): LengOther {.inline.} =
+func substructureKind*(c: Cursor): LengOther {.inline.} =
   let e = tagEnumOf(c)
   if rawTagIsLengOther(e): cast[LengOther](e) else: NoSub
 
-proc typeKind*(c: Cursor): LengType {.inline.} =
+func typeKind*(c: Cursor): LengType {.inline.} =
   if c.kind == DotToken: return VoidT       # an empty type slot reads as void
   let e = tagEnumOf(c)
   if rawTagIsLengType(e): cast[LengType](e) else: NoType
 
-proc symKind*(c: Cursor): LengSym {.inline.} =
+func symKind*(c: Cursor): LengSym {.inline.} =
   let e = tagEnumOf(c)
   if rawTagIsLengSym(e): cast[LengSym](e) else: NoSym
 
-proc typeQual*(c: Cursor): LengTypeQualifier {.inline.} =
+func typeQual*(c: Cursor): LengTypeQualifier {.inline.} =
   let e = tagEnumOf(c)
   if rawTagIsLengTypeQualifier(e): cast[LengTypeQualifier](e) else: NoQualifier
 
-proc callConvKind*(c: Cursor): CallConv {.inline.} =
+func callConvKind*(c: Cursor): CallConv {.inline.} =
   let e = tagEnumOf(c)
   if rawTagIsCallConv(e): cast[CallConv](e) else: NoCallConv
 
 # Read helpers:
 
-proc elementType*(n: Cursor): Cursor {.inline.} =
+func elementType*(n: Cursor): Cursor {.inline.} =
   ## First child of a (single-element) type node, e.g. the `T` of `(ptr T)`.
   ## In `nifcore`, `inc` past a `TagLit` head lands on the first body token.
   result = n
@@ -107,7 +136,7 @@ type
   TypeDecl* = object
     name*, pragmas*, body*: Cursor
 
-proc asTypeDeclImpl(n: var Cursor): TypeDecl =
+func asTypeDeclImpl(n: var Cursor): TypeDecl =
   ## Reads child positions; advances `n` past the (type) scope close.
   assert n.stmtKind == TypeS
   n.into:
@@ -118,18 +147,18 @@ proc asTypeDeclImpl(n: var Cursor): TypeDecl =
     result.body = n
     skip n  # consume body so the into-epilogue closes the scope cleanly
 
-proc asTypeDecl*(n: Cursor): TypeDecl =
+func asTypeDecl*(n: Cursor): TypeDecl =
   var n = n
   asTypeDeclImpl(n)  # local cursor is dropped on return
 
-proc takeTypeDecl*(n: var Cursor): TypeDecl =
+func takeTypeDecl*(n: var Cursor): TypeDecl =
   asTypeDeclImpl(n)  # advances `n` past the close
 
 type
   FieldDecl* = object
     name*, pragmas*, typ*: Cursor
 
-proc takeFieldDecl*(n: var Cursor): FieldDecl =
+func takeFieldDecl*(n: var Cursor): FieldDecl =
   assert n.substructureKind == FldU
   n.into:
     result = FieldDecl(name: n)
@@ -145,13 +174,13 @@ type
     body*: Cursor    ## the branch's anonymous `(object ...)`, or `.` if it
                      ## declares no fields (`of x: nil`)
 
-proc isUnionBranch*(n: Cursor): bool {.inline.} =
+func isUnionBranch*(n: Cursor): bool {.inline.} =
   ## True if `n` is a discriminated-union branch, i.e. a case object lowered by
   ## hexer rather than the untagged `{.union.}` form. The two shapes never mix,
   ## so testing the child tag is enough - see `doc/leng-spec.md`, UnionBranch.
   n.substructureKind in {OfU, ElseU}
 
-proc takeUnionBranch*(n: var Cursor): UnionBranch =
+func takeUnionBranch*(n: var Cursor): UnionBranch =
   ## Read a `(of RANGES BODY)` / `(else BODY)` branch and advance past it.
   ## Callers that only need the fields use `result.body`; debug info also reads
   ## `result.ranges` to name the branch after its discriminant values.
@@ -170,7 +199,7 @@ proc takeUnionBranch*(n: var Cursor): UnionBranch =
     result.body = n
     skip n
 
-proc asUnionBranch*(n: Cursor): UnionBranch =
+func asUnionBranch*(n: Cursor): UnionBranch =
   var n = n
   takeUnionBranch(n)  # local cursor is dropped on return
 
@@ -178,7 +207,7 @@ type
   ParamDecl* = object
     name*, pragmas*, typ*: Cursor
 
-proc takeParamDecl*(n: var Cursor): ParamDecl =
+func takeParamDecl*(n: var Cursor): ParamDecl =
   assert n.substructureKind == ParamU
   n.into:
     result = ParamDecl(name: n)
@@ -192,7 +221,7 @@ type
   ProcType* = object
     params*, returnType*, pragmas*: Cursor
 
-proc takeProcType*(n: var Cursor): ProcType =
+func takeProcType*(n: var Cursor): ProcType =
   if n.typeKind == ParamsT:
     # Already inside a (proc/proctype) scope; the caller entered. Read the
     # remaining sibling cursors without entering a new scope.
@@ -224,7 +253,7 @@ type
   ProcDecl* = object
     name*, params*, returnType*, pragmas*, body*: Cursor
 
-proc takeProcDecl*(n: var Cursor): ProcDecl =
+func takeProcDecl*(n: var Cursor): ProcDecl =
   assert n.stmtKind == ProcS
   n.into:
     result = ProcDecl(name: n)
@@ -242,7 +271,7 @@ type
   VarDecl* = object
     name*, pragmas*, typ*, value*: Cursor
 
-proc takeVarDecl*(n: var Cursor): VarDecl =
+func takeVarDecl*(n: var Cursor): VarDecl =
   assert n.stmtKind in {GvarS, TvarS, VarS, ConstS}
   n.into:
     result = VarDecl(name: n)
@@ -298,3 +327,51 @@ template loopInto*(c: var Cursor; expected: LengTagKind; body: untyped) {.tagDis
     "loopInto " & $expected & ": cursor at kind=" & $c.kind
   loopInto c:
     body
+
+# ── control-flow shapes ─────────────────────────────────────────────────────
+
+func twoWayParts*(c: Cursor; cond, thenArm, elseArm: var Cursor): bool =
+  ## The parts of a two-way conditional: Leng's `(ite C T E|.)`, or the legacy
+  ## `(if (elif C T) [(else E)])` with a single one-statement `elif`. `elseArm` is
+  ## a `DotToken` cursor or nil when there is no else-branch. False for any other
+  ## shape (an `elif` chain, a multi-statement arm).
+  result = false
+  if c.kind != TagLit: return
+  if c.stmtKind == IteS:
+    var cc = sub(c)
+    if not cc.hasMore: return
+    cond = cc; skip cc
+    if not cc.hasMore: return
+    thenArm = cc; skip cc
+    elseArm = (if cc.hasMore: cc else: default(Cursor))
+    return true
+  if c.stmtKind != IfS: return
+  var cc = sub(c)
+  if not cc.hasMore or cc.substructureKind != ElifU: return
+  var bc = sub(cc)
+  cond = bc; skip bc
+  if not bc.hasMore: return
+  thenArm = bc; skip bc
+  if bc.hasMore: return                       # more than one statement in the arm
+  skip cc
+  elseArm = default(Cursor)
+  if cc.hasMore:
+    if cc.substructureKind != ElseU: return   # an `elif` chain
+    var ec = sub(cc)
+    if not ec.hasMore: return
+    elseArm = ec; skip ec
+    if ec.hasMore: return
+    skip cc
+    if cc.hasMore: return
+  result = true
+
+func hasArm*(arm: Cursor): bool {.inline.} =
+  ## Is `arm` (from `twoWayParts`) a real branch, not a missing or `.` else?
+  not cursorIsNil(arm) and arm.hasMore and arm.kind != DotToken
+
+func plainLit*(n: Cursor): Cursor {.inline.} =
+  ## `(suf LIT "suffix")` / `(par X)` seen through to the literal: what a
+  ## typed or parenthesized literal really is. Anything else is returned as is.
+  result = n
+  while result.kind == TagLit and result.exprKind in {SufC, ParC}:
+    result = result.childCursor

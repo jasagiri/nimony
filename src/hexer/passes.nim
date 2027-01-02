@@ -7,9 +7,17 @@
 #    distribution, for details about the copyright.
 #
 
+import std/syncio
 when not defined(nimony):
-  import std/[monotimes, times, syncio, os, strutils]
+  import std/[monotimes, times, os, strutils]
 import ../lib/[nifpools]
+import ../nimony/reporters
+
+proc refuse*(info: NifLineInfo; msg: string) {.noreturn.} =
+  ## Reports a program that a pass cannot lower because the language forbids it.
+  var r = Reporter(verbosity: 2, noColors: not useColors())
+  r.error infoToStr(info), msg
+  quit 1
 
 type
   Pass* = object
@@ -45,6 +53,20 @@ when not defined(nimony):
     except IOError:
       discard
 
+  # IR dump for external checkers (profnif's translation validation): with
+  # `NIMONY_PASS_DUMP=<dir>`, every pass's output is written to
+  # `<dir>/<module>.<pass>.nif`.
+  var
+    passDumpInited: bool
+    passDumpDir: string
+
+  proc passDumpTarget(moduleSuffix, passName: string): string =
+    if not passDumpInited:
+      passDumpInited = true
+      passDumpDir = getEnv("NIMONY_PASS_DUMP")
+    if passDumpDir.len == 0: result = ""
+    else: result = passDumpDir / (moduleSuffix & "." & passName & ".nif")
+
   proc logPassTiming(moduleSuffix, passName: string; start: MonoTime) =
     if not passTimingEnabled: return
     let sec = float(inMicroseconds(getMonoTime() - start)) / 1_000_000.0
@@ -59,7 +81,7 @@ proc initPass*(initialBuf: sink TokenBuf; moduleSuffix: string;
                firstPassName: string; bits: int; nextTemp = 0): Pass =
   ## Initialize a new Pass pipeline with the given input buffer.
   ## The buffer is moved into the Pass and a cursor is created.
-  ## `nextTemp` seeds the xelim temp counter: a NESTED pipeline (e.g. the
+  ## `nextTemp` seeds the xelim temp counter: a nested pipeline (e.g. the
   ## per-coroutine Final-IR run in `treIteratorBody`) must continue the outer
   ## pipeline's counter, or its `lowerExprs` re-mints \`x.N SymIds that
   ## collide with still-live outer temps in the same proc (one frame slot,
@@ -83,6 +105,12 @@ proc prepareForNext*(pass: var Pass; nextPassName: string) =
   when not defined(nimony):
     if passTimingEnabled:
       logPassTiming(pass.moduleSuffix, pass.passName, pass.passStart)
+    let dump = passDumpTarget(pass.moduleSuffix, pass.passName)
+    if dump.len > 0:
+      try:
+        writeFile(pass.dest, dump)
+      except:
+        quit "cannot write " & dump
 
   # End reading from old buffer: while a cursor into it is alive, truncating it
   # below would first copy all of it.
@@ -98,6 +126,8 @@ proc prepareForNext*(pass: var Pass; nextPassName: string) =
     if passTimingEnabled:
       pass.passStart = getMonoTime()
 
+# Deliberately a proc: logs pass timing/output when enabled. The Nimony build
+# elides those branches, so the effect probe sees no effects.
 proc finishPass*(pass: var Pass) =
   ## Log the final pass's elapsed time. Call once after the last pass body
   ## has finished; no-op when timing is disabled.

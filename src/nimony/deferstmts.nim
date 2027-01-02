@@ -14,9 +14,9 @@ include nif_annotations
 type
   ActionItem = object
     id: int
-      ## The enclosing scope, identified by the position its body starts at.
+      ## The enclosing scope's id (`Context.scopeCounter` at its opening).
     pos: int
-      ## Where this `defer`'s `try` BEGINS: the position the statement after it
+      ## Where this `defer`'s `try` begins: the position the statement after it
       ## will be written to. A `defer` protects what follows it, not what
       ## precedes it, so this is not the scope start.
     action: TokenBuf
@@ -24,6 +24,10 @@ type
     scopeStack: seq[int]
     actionStack: seq[ActionItem]
     retSym: SymId
+    scopeCounter: int
+      ## Scope ids come from a counter, not from buffer positions: a `defer`
+      ## body is translated into a buffer of its own, so a position inside it
+      ## can equal the position of an enclosing scope in the proc's buffer.
 
 proc trStmt(c: var Context; dest: var TokenBuf; n: var Cursor)
   {.ensuresNif: addedAny(dest).}
@@ -39,7 +43,7 @@ proc takeUnexpectedChild(dest: var TokenBuf; n: var Cursor) =
   dest.takeTree n
 
 proc wrapOneDefer(dest: var TokenBuf; startsAt: int; action: var TokenBuf;
-                  info: NifLineInfo) =
+                  info: NifLineInfo; isExpr: bool) =
   ## Collect-then-wrap: nifcore's sealed model can't insert unbalanced opens,
   ## so instead of splicing `(try (stmts` in at `startsAt` we take the finished
   ## tail `dest[startsAt..]`, drop it, and re-emit it wrapped.
@@ -54,12 +58,14 @@ proc wrapOneDefer(dest: var TokenBuf; startsAt: int; action: var TokenBuf;
   for i in startsAt ..< dest.len: bodyBuf.add dest[i]
   dest.shrink startsAt
   dest.addParLe(TryS, info)
-  dest.addParLe(StmtsS, info)
+  # in an `(expr …)` the tail ends in its value, which the `try` then yields
+  if isExpr: dest.addParLe(ExprX, info)
+  else: dest.addParLe(StmtsS, info)
   var bc = beginRead(bodyBuf)
   while bc.hasMore:
     dest.addSubtree bc
     skip bc
-  dest.addParRi()                     # close the try's stmts
+  dest.addParRi()                     # close the try's body
   dest.addParLe(FinU, info)
   var dc = beginRead(action)
   while dc.hasMore:
@@ -69,45 +75,62 @@ proc wrapOneDefer(dest: var TokenBuf; startsAt: int; action: var TokenBuf;
   dest.addParRi()                     # close (try …)
 
 proc wrapScopeDefers(c: var Context; dest: var TokenBuf; scopeId: int;
-                     info: NifLineInfo) =
+                     info: NifLineInfo; isExpr = false) =
   ## Wrap every `defer` this scope collected. Popping the stack hands them
   ## back last-declared first, which is also innermost first: the last
   ## `defer`'s `try` starts latest and so must be built before the earlier
   ## ones, which then wrap it along with the statements between them.
   while c.actionStack.len > 0 and c.actionStack[^1].id == scopeId:
     var popped = c.actionStack.pop
-    wrapOneDefer(dest, popped.pos, popped.action, info)
+    wrapOneDefer(dest, popped.pos, popped.action, info, isExpr)
+
+proc trScopeBody(c: var Context; dest: var TokenBuf; n: var Cursor; inParen = false) =
+  ## The statements of a scope. A `(;)` is no scope, so the `defer`s of one that
+  ## is the last son belong to this scope: its sons, and those of the `(stmts …)`
+  ## sem groups its statements into, are spliced into it.
+  while n.hasMore:
+    if (n.exprKind == ExprX and isLastSon(n)) or (inParen and n.stmtKind == StmtsS):
+      n.into:
+        trScopeBody c, dest, n, true
+    else:
+      trStmt c, dest, n
 
 proc trBlock(c: var Context; dest: var TokenBuf; n: var Cursor) =
-  if n.stmtKind notin {ScopeS, StmtsS}:
+  ## Also translates an `(expr …)` that is a scope: the branch of an `if`/`case`/
+  ## `try` expression or a `block` expression's body. A `defer` in it runs when
+  ## it ends, after its value is computed: the wrap turns `(expr a (defer d) b v)`
+  ## into `(expr a (try (expr b v) (fin d)))`, a `try` expression.
+  if n.stmtKind notin {ScopeS, StmtsS} and n.exprKind != ExprX:
     # Sem gives every statement body a `(stmts …)`, so this is the branch of an
-    # `if`/`case` EXPRESSION (`let x = if c: f() else: 2`): a value, not a
+    # `if`/`case` expression (`let x = if c: f() else: 2`): a value, not a
     # block. It used to be wrapped into a `(stmts …)` like a statement body,
     # which turned the branch into a statement, so the lowering that assigns
     # each branch's value to the expression's temp found no value to assign.
     trStmt c, dest, n
     return
-  let beforeBody = dest.len+1
+  inc c.scopeCounter
+  let scopeId = c.scopeCounter
   let blockInfo = n.info
-  c.scopeStack.add beforeBody
+  let isExpr = n.exprKind == ExprX
+  c.scopeStack.add scopeId
   dest.addParLe(n.cursorTagId, n.info)
   n.into:
-    while n.hasMore:
-      trStmt c, dest, n
-  wrapScopeDefers(c, dest, beforeBody, blockInfo)
+    trScopeBody c, dest, n
+  wrapScopeDefers(c, dest, scopeId, blockInfo, isExpr)
   dest.addParRi()
   discard c.scopeStack.pop
 
 proc trDefer(c: var Context; dest: var TokenBuf; n: var Cursor) =
   let mine = c.scopeStack[^1]
-  # `dest.len` BEFORE anything else is emitted: the `defer` statement itself
+  # `dest.len` ahead of anything else is emitted: the `defer` statement itself
   # writes nothing here (its body is captured into `deferBody`), so this is
   # exactly where the statements it protects begin.
   let startsAt = dest.len
   # capture the (transformed) defer body; the wrap happens at scope end
   var deferBody = createTokenBuf(50)
   n.into: # enter (defer
-    trStmt c, deferBody, n
+    # a scope of its own: a `defer` in this body is wrapped in `deferBody`
+    trBlock c, deferBody, n
   c.actionStack.add ActionItem(id: mine, pos: startsAt, action: ensureMove deferBody)
 proc trReturn(c: var Context; dest: var TokenBuf; n: var Cursor) =
   if c.retSym != NoSymId and not (n.childCursor.isSymbol and n.childCursor.symId == c.retSym):
@@ -199,9 +222,9 @@ proc trStmt(c: var Context; dest: var TokenBuf; n: var Cursor) =
           trStmt c, dest, n
     of CallS, CmdS, GvarS, TvarS, VarS, ConstS, GletS, TletS, LetS, CursorS,
        PatternvarS, EmitS, AsgnS, ScopeS, WhenS, BreakS, ContinueS, YldS,
-       StmtsS, AlwaysS, PragmasS, PragmaxS, InclS, ExclS, IncludeS, ImportS, ImportasS,
+       StmtsS, AlwaysS, PragmasS, PragmaxS, InclS, ExclS, IncS, DecS, IncludeS, ImportS, ImportasS,
        FromimportS, ImportexceptS, ExportS, ExportexceptS, CommentS, DiscardS,
-       RaiseS, UnpackdeclS, AssumeS, AssertS, CallstrlitS, InfixS, PrefixS,
+       RaiseS, UnpackdeclS, AssumeS, AssertS, InvariantS, CallstrlitS, InfixS, PrefixS,
        HcallS, StaticstmtS, BindS, MixinS, UsingS, AsmS, LabS, JmpS, NoStmt:
       copyInto dest, n:
         while n.hasMore:
@@ -217,20 +240,12 @@ proc transformDefer*(dest: var TokenBuf; procBody: int) =
   let topInfo = n.info
   var c = Context()
   var buf = createTokenBuf(50)
-  # The scope id is an index into `buf` (where `trStmt`/`trDefer` build), NOT into
-  # `dest`. It must be the position of the first body statement — i.e. right after
-  # the `(stmts` opener `buf.takeTree` copies below — mirroring `trBlock`'s
-  # `beforeBody = dest.len+1`. Seeding it with the `dest`-absolute `procBody`
-  # corrupted the tree whenever enough tokens preceded a top-level `defer` (the
-  # bad insert position only landed correctly while it happened to exceed `buf`'s
-  # length and clamp to an append).
-  let beforeBody = buf.len + 1
-  c.scopeStack.add beforeBody
+  c.scopeStack.add 0
   buf.addParLe(n.cursorTagId, n.info)
   n.into:
     while n.hasMore:
       trStmt c, buf, n
-  wrapScopeDefers(c, buf, beforeBody, topInfo)
+  wrapScopeDefers(c, buf, 0, topInfo)
   buf.addParRi()
 
   dest.shrink procBody

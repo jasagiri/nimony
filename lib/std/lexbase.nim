@@ -82,14 +82,17 @@ proc fillBuffer(L: var BaseLexer) =
     oldBufLen: int
   # we know here that pos == L.sentinel, but not if this proc
   # is called the first time by initBaseLexer()
-  assert(L.sentinel + 1 <= L.buf.len)
+  assert(L.sentinel <= L.buf.len - 1)
   toCopy = L.buf.len - (L.sentinel + 1)
   assert(toCopy >= 0)
   if toCopy > 0:
     # "moveMem" handles overlapping regions
     let p = beginStore(L.buf, L.buf.len)
-    moveMem(p, addr p[L.sentinel + 1], toCopy)
-    endStore(L.buf)
+    # nil: out of memory, `L.buf` is the short OOM marker; the length checks
+    # below cope with a buffer of any size
+    if p != nil:
+      moveMem(p, addr p[L.sentinel + 1], toCopy)
+      endStore(L.buf)
   charsRead = readChunk(L, toCopy, toCopy + L.sentinel)
   s = toCopy + charsRead
   if charsRead < L.sentinel + 1:
@@ -123,7 +126,7 @@ proc fillBuffer(L: var BaseLexer) =
           break
         s = L.buf.len - 1
 
-proc fillBaseLexer(L: var BaseLexer, pos: int): int =
+proc fillBaseLexer(L: var BaseLexer, pos: Natural): Natural =
   assert(pos <= L.sentinel)
   if pos < L.sentinel:
     result = pos + 1 # nothing to do
@@ -133,33 +136,48 @@ proc fillBaseLexer(L: var BaseLexer, pos: int): int =
     L.bufpos = 0
     result = 0
 
-proc handleCR*(L: var BaseLexer, pos: int): int =
+proc handleCR*(L: var BaseLexer, pos: int): Natural {.
+    requires: pos >= 0, ensures: L.lineStart == result.} =
   ## Call this if you scanned over `'\c'` in the buffer; it returns the
   ## position to continue the scanning from. `pos` must be the position
-  ## of the `'\c'`.
-  assert(pos >= 0 and pos < L.buf.len and L.buf[pos] == '\c')
+  ## of the `'\c'`. The returned position is recorded as `L.lineStart`.
+  assert(pos < L.buf.len and charAt(L.buf, pos) == '\c')
   inc(L.lineNumber)
   result = fillBaseLexer(L, pos)
-  if result >= 0 and result < L.buf.len and L.buf[result] == '\L':
+  if result < L.buf.len and charAt(L.buf, result) == '\L':
     result = fillBaseLexer(L, result)
   L.lineStart = result
 
-proc handleLF*(L: var BaseLexer, pos: int): int =
+proc handleLF*(L: var BaseLexer, pos: int): Natural {.
+    requires: pos >= 0, ensures: L.lineStart == result.} =
   ## Call this if you scanned over `'\L'` in the buffer; it returns the
   ## position to continue the scanning from. `pos` must be the position
-  ## of the `'\L'`.
-  assert(pos >= 0 and pos < L.buf.len and L.buf[pos] == '\L')
+  ## of the `'\L'`. The returned position is recorded as `L.lineStart`.
+  assert(pos < L.buf.len and charAt(L.buf, pos) == '\L')
   inc(L.lineNumber)
   result = fillBaseLexer(L, pos) #L.lastNL := result-1; // BUGFIX: was: result;
   L.lineStart = result
 
-proc handleRefillChar*(L: var BaseLexer, pos: int): int =
+proc handleRefillChar*(L: var BaseLexer, pos: int): Natural {.
+    requires: pos >= 0.} =
   ## Call this if a terminator character other than a new line is scanned
   ## at `pos`; it returns the position to continue the scanning from.
-  assert(pos >= 0 and pos < L.buf.len and L.buf[pos] in L.refillChars)
+  assert(pos < L.buf.len and charAt(L.buf, pos) in L.refillChars)
   result = fillBaseLexer(L, pos) #L.lastNL := result-1; // BUGFIX: was: result;
 
-proc skipUtf8Bom(L: var BaseLexer) =
+proc handleRefill*(L: var BaseLexer, pos: int): int {.inline.} =
+  ## The bounds-checked dispatcher for a lexer that reads through `charAt`:
+  ## calls `handleCR`, `handleLF` or `handleRefillChar` for the character at
+  ## `pos`. A position outside the buffer is returned unchanged: it does not
+  ## advance, so a caller must not loop on it at such a position.
+  result = pos
+  if pos >= 0 and pos < L.buf.len:
+    case charAt(L.buf, pos)
+    of '\c': result = handleCR(L, pos)
+    of '\L': result = handleLF(L, pos)
+    else: result = handleRefillChar(L, pos)
+
+func skipUtf8Bom(L: var BaseLexer) =
   if L.buf.len >= 3 and L.buf[0] == '\xEF' and L.buf[1] == '\xBB' and L.buf[2] == '\xBF':
     inc(L.bufpos, 3)
     inc(L.lineStart, 3)
@@ -180,11 +198,14 @@ proc open*(L: var BaseLexer, input: Stream, bufLen: int = 8192;
   fillBuffer(L)
   skipUtf8Bom(L)
 
-proc getColNumber*(L: BaseLexer, pos: int): int =
+func getColNumber*(L: BaseLexer, pos: int): Natural =
   ## retrieves the current column.
-  result = abs(pos - L.lineStart)
+  let d = pos - L.lineStart
+  if d >= 0: result = d
+  elif d != low(int): result = -d # not `abs`: `-low(int)` wraps to `low(int)`
+  else: result = high(int)
 
-proc getCurrentLine*(L: BaseLexer, marker: bool = true): string =
+func getCurrentLine*(L: BaseLexer, marker: bool = true): string =
   ## retrieves the current line.
   var i: int
   result = ""

@@ -10,7 +10,7 @@
 # included from llvmcodegen.nim
 # Generates LLVM IR types from Leng types.
 
-proc integralBitsLLVM(t: Cursor; c: LLVMCode): int {.inline.} =
+func integralBitsLLVM(t: Cursor; c: LLVMCode): int {.inline.} =
   let res = intVal(t)
   if res == -1: c.bits else: int(res)
 
@@ -126,17 +126,6 @@ proc genTypeLLVM(c: var LLVMCode; n: var Cursor): LLType =
 proc genTypeLLVMReadOnly(c: var LLVMCode; n: Cursor): LLType =
   var nn = n
   result = genTypeLLVM(c, nn)
-
-proc fixedArrayLen(c: var LLVMCode; n: Cursor): int =
-  result = -1
-  var t = navigateToObjectBody(c.m, n)
-  if t.typeKind == ArrayT:
-    inc t
-    skip t
-    if t.kind == IntLit:
-      result = int(intVal(t))
-    elif t.kind == UIntLit:
-      result = int(uintVal(t))
 
 proc typeSizeBits(c: var LLVMCode; n: Cursor): int =
   case n.typeKind
@@ -369,7 +358,7 @@ proc genUnionBodyLLVM(c: var LLVMCode; n: var Cursor): LLType =
       fields.add LLStructField(typ: newLLArrayType(paddingBytes, c.prim.i8))
   result = newLLStructType(fields)
 
-proc flushBitfieldAccum(fields: var seq[LLType]; bitfieldAccum: var int64) =
+func flushBitfieldAccum(fields: var seq[LLType]; bitfieldAccum: var int64) =
   if bitfieldAccum > 0:
     var storeBits = 8
     while storeBits < bitfieldAccum: storeBits *= 2
@@ -396,8 +385,8 @@ proc addObjectFieldsLLVM(c: var LLVMCode; n: var Cursor; fields: var seq[LLType]
       if n.kind == DotToken:
         inc n
       elif n.kind == Symbol:
-        let baseName = mangleSym(c, n.symId)
-        fields.add LLType(kind: llStruct, name: baseName)
+        # The base is embedded by value, so this module needs its definition.
+        fields.add ensureTypeDef(c, n.symId)
         inc n
       else:
         error c.m, "expected `Symbol` or `.` for inheritance but got: ", n
@@ -487,8 +476,7 @@ proc searchFieldIdx(c: var LLVMCode; body: var Cursor; fldSym: SymId;
         let unionIdx = access.index
         var unionBody = body
         skip unionBody
-        var search = body
-        inc search
+        var search = sub(body)
         while search.hasMore:
           if search.substructureKind == FldU:
             let fdecl = takeFieldDecl(search)
@@ -608,7 +596,7 @@ proc genTypeDefBodyLLVM(c: var LLVMCode; body: var Cursor): LLType =
   else:
     result = nil
 
-proc typeDefByName(c: var LLVMCode; name: string): int =
+func typeDefByName(c: var LLVMCode; name: string): int =
   ## Index of `name` in c.module.typeDefs, or -1. Linear scan: type count is small.
   for i, nt in c.module.typeDefs:
     if nt.name == name: return i
@@ -699,8 +687,7 @@ proc getStructFieldTypes(c: var LLVMCode; typeSym: Cursor): seq[LLType] =
         var bitfieldUnit = 0
         body.into:
           if body.kind == Symbol:
-            let baseName = mangleToC(c.m.pool.symString(body.symId))
-            result.add LLType(kind: llStruct, name: baseName)
+            result.add ensureTypeDef(c, body.symId)
             inc body
           elif body.kind == DotToken:
             inc body
@@ -718,6 +705,13 @@ proc isPackedType(c: var LLVMCode; typeSym: Cursor): bool =
           if p.pragmaKind == PackedP:
             result = true
           skip p
+
+func specialFloat(k: LengExpr; typ: LLType): LLValue =
+  case k
+  of InfC: result = llFloatText("0x7FF0000000000000", typ)
+  of NeginfC: result = llFloatText("0xFFF0000000000000", typ)
+  of NanC: result = llFloatText("0x7FF8000000000000", typ)
+  else: raiseAssert "expected a non-finite float"
 
 proc operandStr(v: LLValue): string {.inline.} =
   ## Typed operand text "<type> <value>" for one constant-initializer element
@@ -742,7 +736,10 @@ proc genGlobalConstr(c: var LLVMCode; n: var Cursor;
     inc n
   of FloatLit:
     let typ = genTypeLLVMReadOnly(c, declaredType)
-    result = llFloatText(llFloatHexText(floatVal(n)), typ)
+    # LLVM spells a float as the double encoding of the rounded value.
+    let v = floatVal(n)
+    let rounded = if typ.kind == llFloat and typ.floatBits == 32: float(float32(v)) else: v
+    result = llFloatText(llFloatHexText(rounded), typ)
     inc n
   of CharLit:
     let typ = genTypeLLVMReadOnly(c, declaredType)
@@ -777,6 +774,9 @@ proc genGlobalConstr(c: var LLVMCode; n: var Cursor;
     inc n
   else:
     case n.exprKind
+    of InfC, NeginfC, NanC:
+      result = specialFloat(n.exprKind, genTypeLLVMReadOnly(c, declaredType))
+      skip n
     of FalseC:
       result = llIntText("0", c.prim.i8)
       skip n
@@ -904,7 +904,7 @@ proc genGlobalConstr(c: var LLVMCode; n: var Cursor;
       if needsAnon:
         var sfields: seq[LLStructField] = @[]
         for ft in typeParts: sfields.add LLStructField(typ: ft)
-        let anonTyp = newLLStructType(sfields)
+        let anonTyp = newLLStructType(sfields, packed)
         if packed:
           resultTyp = anonTyp
           resultVal = "<{ " & valStr & " }>"
@@ -953,13 +953,18 @@ proc genGlobalConstr(c: var LLVMCode; n: var Cursor;
                 inc at
                 elemType = genTypeLLVMReadOnly(c, at)
                 elemTypeCursor = at
+        var arrTypeCur = n
         skip n # type
         var elems: seq[string] = @[]
         while n.hasMore:
           let tc = genGlobalConstr(c, n, elemTypeCursor)
           elems.add operandStr(tc)
-        let arrTyp = newLLArrayType(elems.len, elemType)
-        result = rawConst(arrTyp, "[ " & elems.join(", ") & " ]")
+        if elems.len == 0 and arrTypeCur.typeKind != FlexarrayT:
+          # `(aconstr T)`: the all-zero array, whatever `T`'s length
+          result = rawConst(genTypeLLVMReadOnly(c, arrTypeCur), "zeroinitializer")
+        else:
+          let arrTyp = newLLArrayType(elems.len, elemType)
+          result = rawConst(arrTyp, "[ " & elems.join(", ") & " ]")
     of CastC, ConvC:
       n.into:
         skip n

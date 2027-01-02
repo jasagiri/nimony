@@ -117,7 +117,7 @@ const
   SchemeRsaPssSha256 = 0x0804
   SchemeRsaPssSha384 = 0x0805
   SchemeRsaPssSha512 = 0x0806
-  # offered only so a server knows which CERTIFICATE signatures we can check;
+  # offered only so a server knows which certificate signatures we can check;
   # TLS 1.3 forbids them for CertificateVerify itself
   SchemeRsaPkcs1Sha256 = 0x0401
   SchemeRsaPkcs1Sha384 = 0x0501
@@ -134,55 +134,56 @@ const
 
 # ------------------------------------------------------------- byte building
 
-proc put8(s: var seq[byte]; v: int) {.inline.} = s.add byte(v and 0xFF)
-proc put16(s: var seq[byte]; v: int) =
+func put8(s: var seq[byte]; v: int) {.inline.} = s.add byte(v and 0xFF)
+func put16(s: var seq[byte]; v: int) =
   s.add byte((v shr 8) and 0xFF)
   s.add byte(v and 0xFF)
-proc put24(s: var seq[byte]; v: int) =
+func put24(s: var seq[byte]; v: int) =
   s.add byte((v shr 16) and 0xFF)
   s.add byte((v shr 8) and 0xFF)
   s.add byte(v and 0xFF)
 proc putBytes(s: var seq[byte]; b: openArray[byte]) =
   for x in b: s.add x
-proc putStr(s: var seq[byte]; b: string) =
+func putStr(s: var seq[byte]; b: string) =
   for x in b: s.add byte(x)
 
-proc patch16(s: var seq[byte]; at, v: int) =
+func patch16(s: var seq[byte]; at, v: int) =
   ## Back-fills a length that was reserved with `put16(0)`.
-  if at >= 0 and at + 1 < s.len:
+  if at >= 0 and at < s.len - 1:
     s[at] = byte((v shr 8) and 0xFF)
     s[at + 1] = byte(v and 0xFF)
 
 # ------------------------------------------------------------- byte reading
 
-proc get8(d: openArray[byte]; pos: var int; limit: int; v: var int): bool =
+func get8(d: openArray[byte]; pos: var int; limit: int; v: var int): bool =
   result = false
   if pos < 0 or pos >= limit or limit > d.len: return
   v = int(d[pos])
   pos = pos + 1
   result = true
 
-proc get16(d: openArray[byte]; pos: var int; limit: int; v: var int): bool =
+func get16(d: openArray[byte]; pos: var int; limit: int; v: var int): bool =
   result = false
-  if pos < 0 or pos + 2 > limit or limit > d.len: return
+  if pos < 0 or limit > d.len or limit < 2 or pos > limit - 2: return
   v = int(d[pos]) shl 8 or int(d[pos + 1])
   pos = pos + 2
   result = true
 
-proc get24(d: openArray[byte]; pos: var int; limit: int; v: var int): bool =
+func get24(d: openArray[byte]; pos: var int; limit: int; v: var int): bool =
   result = false
-  if pos < 0 or pos + 3 > limit or limit > d.len: return
+  if pos < 0 or limit > d.len or limit < 3 or pos > limit - 3: return
   v = int(d[pos]) shl 16 or int(d[pos + 1]) shl 8 or int(d[pos + 2])
   pos = pos + 3
   result = true
 
-proc getBytes(d: openArray[byte]; pos: var int; limit, n: int; res: var seq[byte]): bool =
+func getBytes(d: openArray[byte]; pos: var int; limit, n: int; res: var seq[byte]): bool =
   result = false
   if n < 0 or pos < 0 or pos + n > limit or limit > d.len: return
+  let start = pos # a write to `res` is a write to a `var` parameter, as `pos` is one
   res = @[]
-  for i in pos ..< pos + n:
+  for i in start ..< start + n:
     if i < d.len: res.add d[i]
-  pos = pos + n
+  pos = start + n
   result = true
 
 # ------------------------------------------------------------ key schedule --
@@ -212,7 +213,7 @@ proc setKeys(d: var Direction; secret: seq[byte]) =
     if i < iv.len: d.iv[i] = iv[i]
   d.seqNo = 0'u64
 
-proc nonceFor(d: Direction): ChaChaNonce =
+func nonceFor(d: Direction): ChaChaNonce =
   ## The per-record nonce: the IV xored with the record number, left-padded.
   result = d.iv
   for i in 0 ..< 8:
@@ -233,7 +234,7 @@ template fail(e: NimonyTlsEngine; f: TlsFailure; err: ErrorCode) =
 
 template fail(e: NimonyTlsEngine; f: TlsFailure) = fail(e, f, ProtocolError)
 
-proc isIpLiteral(host: string): bool =
+func isIpLiteral(host: string): bool =
   result = host.len > 0
   for ch in host:
     if ch notin {'0'..'9', '.', ':'}: return false
@@ -592,7 +593,10 @@ proc processRecord(e: NimonyTlsEngine; hdr: array[5, byte]; body: seq[byte]) {.r
   var contentType = typ
   var payload: seq[byte] = @[]
   if not e.encrypted or typ != ContentApplicationData:
-    if e.encrypted and typ != ContentAlert: e.fail(tfProtocol)
+    # Once records are protected, an unprotected one is forged or broken —
+    # an alert included: a plaintext `close_notify` would let anyone on the
+    # path end the stream early and truncate the response unnoticed.
+    if e.encrypted: e.fail(tfProtocol)
     payload = body
   else:
     if body.len < 17: e.fail(tfDecrypt)
@@ -627,7 +631,7 @@ proc processRecord(e: NimonyTlsEngine; hdr: array[5, byte]; body: seq[byte]) {.r
 
 # ------------------------------------------------------------- the engine --
 
-proc newTlsEngine*(store: sink TrustStore): NimonyTlsEngine =
+func newTlsEngine*(store: sink TrustStore): NimonyTlsEngine =
   ## An engine that trusts `store`'s roots.
   NimonyTlsEngine(failure: tfNone, certError: ceNone, alert: 0, alpn: "",
                   store: store, host: "", state: hsIdle,

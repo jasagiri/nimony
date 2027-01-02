@@ -25,12 +25,74 @@ proc typedBinOp(c: var GeneratedCode; n: var Cursor; opr: string) =
     c.add ParRi
     while n.hasMore: skip n
 
+proc literalDivisor(n: Cursor; bits: int; val: var int64): bool =
+  ## Is `n` an integer literal (bare, `(suf N "...")` or `(conv T N)`) whose
+  ## value a `bits`-bit signed integer holds unchanged? Its value in `val`.
+  ## `(conv (i 8) 255)` is -1, so a literal that does not fit is not one.
+  var v = n
+  if v.kind == TagLit and v.exprKind in {SufC, ConvC}:
+    let isConv = v.exprKind == ConvC
+    inc v
+    if isConv: skip v # the target type
+  if v.kind != IntLit: return false
+  val = intVal(v)
+  result = bits == 64 or
+      (val >= -(1'i64 shl (bits - 1)) and val < (1'i64 shl (bits - 1)))
+
+proc divModOp(c: var GeneratedCode; n: var Cursor; opr, helper: string) =
+  ## A signed `div`/`mod` is total: `low(T) div -1` is `low(T)` and
+  ## `low(T) mod -1` is 0. C's `/` and `%` are undefined there, so the
+  ## division goes through the prelude's `_Qlengc_sdiv<bits>`/`_Qlengc_smod<bits>`
+  ## unless the divisor is a literal other than -1.
+  var t = n
+  inc t # the type
+  if t.typeKind in {UT, FT, CT, BoolT}:
+    typedBinOp c, n, opr
+    return
+  var bits = 0
+  if t.typeKind == IT:
+    var b = t
+    inc b
+    if b.kind == IntLit:
+      bits = int(intVal(b))
+      if bits == -1: bits = c.bits
+  if bits notin [8, 16, 32, 64]:
+    error c.m, "expected a signed integer type of 8, 16, 32 or 64 bits for `div`/`mod` but got: ", t
+  var rhs = t
+  skip rhs # the type
+  skip rhs # the dividend
+  var dval = 0'i64
+  if literalDivisor(rhs, bits, dval) and dval != -1:
+    typedBinOp c, n, opr
+    return
+  n.into:
+    c.add ParLe
+    c.add ParLe
+    genType c, n
+    c.add ParRi
+    c.add helper & $bits
+    c.add ParLe
+    genx c, n
+    c.add Comma
+    genx c, n
+    c.add ParRi
+    c.add ParRi
+    while n.hasMore: skip n
+
+proc genOperand(c: var GeneratedCode; n: var Cursor) =
+  ## An operand whose signedness decides the result. Leng's `(c 8)` is unsigned,
+  ## but storage declared in C (an imported type, field, global or function
+  ## result, or what they point to) holds a `char`, which C may sign-extend.
+  if n.kind != CharLit and getType(c.m, n).typeKind == CT:
+    c.add "(NC8)"
+  genx c, n
+
 proc cmpOp(c: var GeneratedCode; n: var Cursor; opr: string) =
   n.into:
     c.add ParLe
-    genx c, n
+    genOperand c, n
     c.add opr
-    genx c, n
+    genOperand c, n
     c.add ParRi
     while n.hasMore: skip n
 
@@ -53,7 +115,7 @@ proc typedUnOp(c: var GeneratedCode; n: var Cursor; opr: string) =
     # the constant into `-y` -- must not glue onto `-` as C's `--`
     if opr == "-":
       c.add " "
-    genx c, n
+    genOperand c, n
     c.add ParRi
     while n.hasMore: skip n
 
@@ -88,7 +150,7 @@ proc genInstr(c: var GeneratedCode; n: var Cursor) =
       # NB: no early `return` from inside `n.into:` — its epilogue drains the
       # scope, and skipping that left the statement generator closing a brace it
       # had not opened.
-      # Not a builtin call: C spells a volatile access as a CAST, which is also
+      # Not a builtin call: C spells a volatile access as a cast, which is also
       # how Nim's own `std/volatile` emits it. `__typeof__` keeps this free of any
       # type rendering — the pointee's type is whatever the operand already has,
       # and naming it again is a chance to name it differently.
@@ -109,6 +171,36 @@ proc genInstr(c: var GeneratedCode; n: var Cursor) =
         c.add ParLe
         genx c, n                           # the value
         c.add ParRi
+      while n.hasMore: skip n
+    elif op.isMemOp:
+      # The operands are locations: the written one spelled `(haddr L)` (rendered
+      # `&L`) like any intrinsic's `var` operand, the read ones bare lvalues, whose
+      # address is taken here. The byte count is optional: absent, it is the size
+      # of the first operand.
+      template genLocAddr(n: var Cursor) =
+        if n.exprKind == HaddrC:
+          genx c, n
+        else:
+          c.add "&("
+          genx c, n
+          c.add ")"
+      skip n                                # the callee symbol
+      c.add cBuiltinFor(op, bits)
+      c.add ParLe
+      let first = n
+      for i in 0 ..< memLocOperands(op):
+        if i > 0: c.add Comma
+        genLocAddr n
+        if i == 0 and op == ZeroMemOp: c.add ", 0"
+      c.add Comma
+      if n.hasMore:
+        genx c, n                           # the explicit byte count
+      else:
+        c.add "sizeof(*("
+        var f = first
+        genLocAddr f
+        c.add "))"
+      c.add ParRi
       while n.hasMore: skip n
     else:
      var builtin = ""
@@ -191,7 +283,9 @@ proc genDeref(c: var GeneratedCode; n: var Cursor) =
       skip n
     while n.hasMore: skip n
 
-proc genField(c: var GeneratedCode; fld: Cursor; objBody: Cursor; objTypeIsImported: bool) =
+proc genField(c: var GeneratedCode; fld: Cursor; objBody: Cursor; ownerIsImported: bool) =
+  ## `ownerIsImported`: the type that declares the field (not a type that
+  ## inherits it) is `importc`/`importcpp`; must agree with `genObjectOrUnionBody`.
   if fld.kind == Symbol:
     let s = fld.symId
     var t = objBody
@@ -203,15 +297,13 @@ proc genField(c: var GeneratedCode; fld: Cursor; objBody: Cursor; objTypeIsImpor
           case p.pragmaKind
           of ImportcP, ImportcppP, ExportcP:
             let litId = externName(s, p)
-            c.add c.m.pool.strings[litId]
+            let name = c.m.pool.strings[litId]
+            c.add name
             return
           else:
             discard
           skip p
-    if objTypeIsImported:
-      c.add c.m.pool.symBasename(s)
-    else:
-      c.add mangleToC(c.m.pool.symString(s))
+    c.add fieldName(c, s, ownerIsImported)
   else:
     error c.m, "expected field name but got: ", fld
 
@@ -242,14 +334,14 @@ proc genLvalue(c: var GeneratedCode; n: var Cursor) =
         c.add Dot
         c.add "a"
       c.add BracketLe
-      genx c, n
+      genOperand c, n
       c.add BracketRi
       while n.hasMore: skip n
   of PatC:
     n.into:
       genx c, n
       c.add BracketLe
-      genx c, n
+      genOperand c, n
       c.add BracketRi
       while n.hasMore: skip n
   of DotC:
@@ -259,14 +351,24 @@ proc genLvalue(c: var GeneratedCode; n: var Cursor) =
       genx c, n
       var fld = n
       skip n
+      var depth = 0
       if n.hasMore and n.kind == IntLit:
-        var inh = intVal(n)
+        depth = int(intVal(n))
         inc n
-        while inh > 0:
+        for _ in 0 ..< depth:
           c.add ".Q"
-          dec inh
       c.add Dot
-      genField c, fld, objBody, c.m.isImportC(objType)
+      genField c, fld, objBody, c.m.isImportC(inheritedType(c.m, objType, depth))
+      while n.hasMore: skip n
+  of BaseobjC:
+    n.into:
+      skip n # type not interesting for us
+      var counter = intVal(n)
+      skip n
+      c.genx n
+      while counter > 0:
+        c.add ".Q"
+        dec counter
       while n.hasMore: skip n
   of ErrvC:
     if {gfMainModule, gfHasError} * c.flags == {}:
@@ -360,8 +462,38 @@ proc genCond(c: var GeneratedCode; n: var Cursor) =
   of LtC: cmpOp c, n, " < "
   else:
     c.add ParLe
-    genx c, n
+    genOperand c, n
     c.add ParRi
+
+proc genAconstr(c: var GeneratedCode; n: var Cursor; raw: bool) =
+  ## `raw`: the array is a member of an imported struct, so it is a plain C
+  ## array there, not Nimony's `{.a = ...}` wrapper; nested arrays likewise.
+  n.into:
+    let isUncheckedArray = n.typeKind in {PtrT, AptrT, FlexarrayT}
+    let isZeroSizedArray = not isUncheckedArray and isZeroSized(c.m, n)
+    let raw = raw and not isUncheckedArray
+    if raw: skip n
+    else: c.objConstrType(n)
+    c.add CurlyLe
+    if not (raw or isUncheckedArray):
+      c.add ".a = "
+      c.add CurlyLe
+    var i = 0
+    while n.hasMore:
+      if i > 0: c.add Comma
+      if raw and n.exprKind == AconstrC: genAconstr c, n, true
+      else: c.genx n
+      inc i
+    if i == 0 and not isUncheckedArray and not isZeroSizedArray:
+      # `(aconstr T)`: the all-zero array, whatever `T`'s length. A
+      # zero-sized array (`a[0]` or an array of zero-sized elements, both
+      # GNU extensions) takes `{}`: brace elision would hand the `0` to a
+      # zero-length array, an excess initializer. Only arrays reach this
+      # path: desugar keeps the `default` call for objects.
+      c.add "0"
+    if not (raw or isUncheckedArray):
+      c.add CurlyRi
+    c.add CurlyRi
 
 proc genx(c: var GeneratedCode; n: var Cursor) =
   if n.exprKind notin AddrKinds and n.kind != StrLit:
@@ -387,7 +519,7 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
       c.add s
       inc n
     of StrLit:
-      # The cast and the literal must be emitted as ONE parenthesized unit.
+      # The cast and the literal must be emitted as a single parenthesized unit.
       # C's postfix operators bind tighter than a cast, so an unwrapped
       # `(NC8*)"lit"` that a caller then subscripts yields
       # `(NC8*)"lit"[i]` = `(NC8*)("lit"[i])` — a char cast to a pointer,
@@ -417,8 +549,12 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
   of TrueC:
     c.add "NIM_TRUE"
     skip n
+  of DefinedC:
+    # a platform test outside an `ite` condition: just its value
+    c.add(if platformTestHolds(n, c.m.facts): "NIM_TRUE" else: "NIM_FALSE")
+    skip n
   of NilC:
-    # A bare `NIM_NIL`, NOT a cast to the `(nil T)` type the frontend attaches.
+    # A bare `NIM_NIL`, not a cast to the `(nil T)` type the frontend attaches.
     # `NIM_NIL` is assignment-compatible with every pointer type, and casting
     # would make an `{.importc.}` signature whose C spelling differs from
     # Nimony's (`cstring` is `unsigned char*`, `strtod` wants `char**`) a hard
@@ -436,21 +572,7 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
     c.add "NAN"
     skip n
   of AconstrC:
-    n.into:
-      let isUncheckedArray = n.typeKind in {PtrT, AptrT, FlexarrayT}
-      c.objConstrType(n)
-      c.add CurlyLe
-      if not isUncheckedArray:
-        c.add ".a = "
-        c.add CurlyLe
-      var i = 0
-      while n.hasMore:
-        if i > 0: c.add Comma
-        c.genx n
-        inc i
-      if not isUncheckedArray:
-        c.add CurlyRi
-      c.add CurlyRi
+    genAconstr c, n, false
   of OconstrC:
     n.into:
       let objType = n
@@ -466,15 +588,16 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
             var depth = n
             skip depth
             skip depth
+            var d = 0
             if depth.hasMore and depth.hasMore:
               # inheritance depth
               assert depth.kind == IntLit
-              let d = intVal(depth)
+              d = int(intVal(depth))
               for _ in 0 ..< d:
                 c.add "Q"
                 c.add Dot
             let fldSym = if n.kind == Symbol: n.symId else: SymId(0)
-            c.genField n, objBody, c.m.isImportC(objType)
+            c.genField n, objBody, c.m.isImportC(inheritedType(c.m, objType, d))
             inc n
             c.add AsgnOpr
             # For flexible array member fields, suppress the (NC8*) cast on string literals
@@ -482,7 +605,8 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
             let fldType = if fldSym != SymId(0): typeOfField(c.m, fldBody, fldSym) else: default(Cursor)
             let isFlexArr = not cursorIsNil(fldType) and fldType.typeKind == FlexarrayT
             if isFlexArr: c.flags.incl gfInFlexArray
-            c.genx n
+            if n.exprKind == AconstrC and c.m.isImportC(objType): genAconstr c, n, true
+            else: c.genx n
             if isFlexArr: c.flags.excl gfInFlexArray
             while n.hasMore: skip n
         elif n.exprKind == OconstrC:
@@ -495,16 +619,6 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
           c.genx n
         inc i
       c.add CurlyRi
-  of BaseobjC:
-    n.into:
-      skip n # type not interesting for us
-      var counter = intVal(n)
-      skip n
-      c.genx n
-      while counter > 0:
-        c.add ".Q"
-        dec counter
-      while n.hasMore: skip n
   of ParC:
     c.add ParLe
     n.into:
@@ -512,7 +626,7 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
       c.add ParRi
       while n.hasMore: skip n
   of AddrC, HaddrC:
-    # C has one `&`: a hidden address is the same `&x`, only the REASON differs
+    # C has one `&`: a hidden address is the same `&x`, only the reason differs
     # (see `nifcdecl.AddrKinds`), and C has nowhere to put the reason.
     genAddr c, n
     c.flags.excl gfInCallImportC
@@ -546,8 +660,8 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
   of AddC: typedBinOp c, n, " + "
   of SubC: typedBinOp c, n, " - "
   of MulC: typedBinOp c, n, " * "
-  of DivC: typedBinOp c, n, " / "
-  of ModC: typedBinOp c, n, " % "
+  of DivC: divModOp c, n, " / ", "_Qlengc_sdiv"
+  of ModC: divModOp c, n, " % ", "_Qlengc_smod"
   of ShlC: typedBinOp c, n, " << "
   of ShrC: typedBinOp c, n, " >> "
   of BitandC: typedBinOp c, n, " & "
@@ -577,5 +691,5 @@ proc genx(c: var GeneratedCode; n: var Cursor) =
       genx c, value
     else:
       suffixConv c, value, suffix
-  of ErrvC, AtC, DerefC, DotC, PatC, OvfC:
+  of ErrvC, AtC, DerefC, DotC, PatC, OvfC, BaseobjC:
     genLvalue c, n
