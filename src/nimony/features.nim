@@ -64,6 +64,8 @@ type
       ## routine body sat in `{.cast(assumeSync).}:`. Without it a mutable
       ## global may only be passed to a `var`/`ptr` parameter of a `.sync`
       ## routine (an atomic operation, `acquire` and the like).
+    BorrowedFieldsFeature
+      ## Read-only references and scoped scalar writers in object fields.
     OwnedRefsFeature
       ## RFC #575: object constructors yield `owned`, so that the creator of
       ## a cell is its owner. `owned ref T` / `owned proc` themselves are
@@ -117,6 +119,7 @@ func parseFeatures*(s: string): set[Feature] =
   of "anonblockbreaks": {AnonBlockBreaksFeature}
   of "assumesync": {AssumeSyncFeature}
   of "staticoverloads": {StaticOverloadsFeature}
+  of "borrowedfields": {BorrowedFieldsFeature}
   of "ownedrefs": {OwnedRefsFeature}
   of "totalwhens": {TotalWhensFeature}
   of "lastviewread": {LastViewReadFeature}

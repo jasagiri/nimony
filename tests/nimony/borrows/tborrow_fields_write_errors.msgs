@@ -1,0 +1,4 @@
+tests/nimony/borrows/tborrow_fields_write_errors.nim(12, 4) Error: cannot mutate expression r.value
+tests/nimony/borrows/tborrow_fields_write_errors.nim(13, 8) Error: cannot pass r.value to var/out T parameter
+tests/nimony/borrows/tborrow_fields_write_errors.nim(15, 4) Error: cannot mutate expression h.value
+tests/nimony/borrows/tborrow_fields_write_errors.nim(16, 27) Error: a lent field requires a stable location
