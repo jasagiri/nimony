@@ -1,0 +1,8 @@
+tests/nimony/borrows/tslice_snapshots_errors.nim(11, 17) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tslice_snapshots_errors.nim(21, 15) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tslice_snapshots_errors.nim(30, 3) Error: 'parent' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tslice_snapshots_errors.nim(39, 18) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tslice_snapshots_errors.nim(42, 19) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tslice_snapshots_errors.nim(50, 18) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tslice_snapshots_errors.nim(65, 15) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tslice_snapshots_errors.nim(74, 15) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]

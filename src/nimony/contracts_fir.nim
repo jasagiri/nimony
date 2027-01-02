@@ -118,6 +118,18 @@ type
       ## The proposition is about the scope being analysed (no callee's
       ## parameter in it), so the facts here describe its locations.
 
+  SliceAccess = object
+    ## A proven outer bound for a system slice. NoSymId means unknown.
+    owner: SymId
+    first, last: Cursor
+    halfOpen: bool # std/borrowregions uses [first, past)
+    holder: SymId # a stored loan uses its own immutable endpoint snapshots
+    current: bool # the access being evaluated at this statement
+
+  BoundSnapshot = object
+    holder: SymId
+    slot: VarId
+
   CallContext = object
     ## What the calls of one statement established about the locations they
     ## wrote. The lowering puts an `(unknown x)` after that statement for every
@@ -133,6 +145,7 @@ type
     views: seq[SymId]
       ## `var openArray` arguments: their elements are unknown now, never their
       ## length (`isElementView`).
+    slice: SliceAccess
     borrower: SymId
       ## What the statement stored the call's result in. A view of a `var`
       ## argument, `let v = toMutOpenArray(s)`, is made after the call wrote `s`:
@@ -194,6 +207,11 @@ type
     seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
     callbackViews: Table[int, Cursor]  # unconditional slice assignments by write index
     branchDepth: int
+    stableBounds: HashSet[SymId] # by-value integer parameters and non-repeating lets
+    changingBounds: HashSet[SymId] # plain integer locals, including iteration binders
+    sliceSnapshots: Table[int, BoundSnapshot] # endpoint cursor -> saved value
+    boundedConversions: HashSet[int] # whole conversion used only as a slice receiver
+    mutableChildren: Table[int, Cursor] # reslice identity -> original call
     readHolders: HashSet[SymId] # locals eligible for lastViewRead
     liveViews: Table[int, HashSet[SymId]] # live-in sets by statement identity
     callbackViewInits: Table[SymId, Cursor]  # var initializers are not stored in the type cache
@@ -800,9 +818,11 @@ proc readsInlineTemp(c: var FirContext; n: Cursor): bool =
     if r.isSymbol and r.symId in c.p.inlineVars: return true
     r = locInner(c, r, false)
 
+proc disjointSlice(c: var FirContext; access: SliceAccess; write: Cursor; loan: BorrowInfo): bool
+
 proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
                          action = "mutated"; lentTemps: openArray[SymId] = [];
-                         held = true; justBorrowed = NoSymId) =
+                         held = true; justBorrowed = NoSymId; slice = SliceAccess()) =
   ## `held`: also the borrows `flow.borrows` holds; a read that may move `mut`
   ## (`held = false`) conflicts only with the `lentTemps`. `justBorrowed`: a
   ## borrower that got its view after `mut` was written.
@@ -811,7 +831,7 @@ proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
     for b in c.p.flow.borrows.held:
       if keepsIncoming(c, mut, b): continue
       if (justBorrowed == NoSymId or b.borrower != justBorrowed) and
-          overlaps(c, mut, true, b.loc, true):
+          overlaps(c, mut, true, b.loc, true) and not disjointSlice(c, slice, mut, b):
         conflict = true
         break
   if not readsInlineTemp(c, mut):
@@ -5312,11 +5332,16 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
           return true
   result = false
 
+include borrowslices
+include borrowchildren
+
 proc borrowsForStore(c: var FirContext; value: Cursor): seq[BorrowInfo] =
   ## In a constructor like `(wrap(a), push(a))` the first element
   ## can be invalidated before the tuple is stored. Calls already check
   ## their arguments in `checkHoistedArgs`.
   result = borrowsCarriedBy(c, value)
+  if LastViewReadFeature in c.features and result.len > 0:
+    rememberMutableChild(c, value, result)
   if value.exprKind notin CallKinds and LenientAliasingFeature notin c.features:
     discard invalidatedView(c, result)
 
@@ -6096,6 +6121,9 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var paramMap = initTable[SymId, Cursor]()
   # Collect argument paths for aliasing check
   let args = n
+  # The compiler emits an unknown write for this var argument even though
+  # the standard constructor only creates a descriptor over its interval.
+  let slice = sliceAccess(c, tt, args, false)
   var needsBorrowCheck = false
   var written: seq[Cursor] = @[]
   var modes: seq[ArgMode] = @[]
@@ -6169,7 +6197,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       if not isMut and not isElementView(c, param.typ):
         let tracked = borrowMode(c, n).isTracked
         if tracked:
-          checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
+          checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower, slice = slice)
         # ... and against the other arguments of this call. Only a forwarded
         # parameter: an inline temp holding a `var T` call result (`s[i]`)
         # was never judged as a location for a local either.
@@ -6388,6 +6416,7 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     else:
       invalidateFactsAbout(c.facts, getVarId(c, root))
       invalidateDerivedFrom(c, root)
+  call.slice = slice
   call.mutated = mutatedRoots
   if mutatesUnknown:
     invalidateAllDerived(c)
@@ -6444,6 +6473,7 @@ proc recordRaiseBorrows(c: var FirContext) =
   for b in c.p.flow.borrows: recordRaiseBorrow(c, b)
 
 proc analyseCall(c: var FirContext; n: var Cursor; call: var CallContext) =
+  checkMutableChildren(c, n)
   # A `{.noreturn.}` callee (e.g. `quit`, an out-of-range raiser) does not fall
   # through. Mark the path dead after it, so a sibling branch that assigns
   # `result` is correctly seen as the only way out (matches nj.nim, which emits
@@ -7798,7 +7828,10 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
 
   let canCarry = canCarryBorrow(c, valueStart)
   var carried: seq[BorrowInfo] = @[]
-  if canCarry: carried = borrowsForStore(c, valueStart)
+  if canCarry:
+    if c.loopDepth == 0 and n.isSymbol and getLocalInfo(c.typeCache, n.symId).kind == VarY:
+      snapshotSliceBounds(c, valueStart, NoSymId)
+    carried = borrowsForStore(c, valueStart)
   checkStoreDest(c, n, rhs, carried)
   if (c.p.nested or c.p.closureWrites.len > 0) and c.p.branchDepth == 0 and
       c.p.tr.live and n.isSymbol and valueStart.exprKind in CallKinds and
@@ -8738,6 +8771,8 @@ proc declareForVars(c: var FirContext; vars: Cursor; binders: var seq[SymId]) =
     for frame in c.p.tries.mitems: frame.locals.incl name
     markInit c, name
     c.forBinders.incl name
+    if local.typ.typeKind == IntT:
+      c.p.changingBounds.incl name
     binders.add name
 
 proc borrowIterArgs(c: var FirContext; firstArg: Cursor; binders: openArray[SymId]) =
@@ -9169,11 +9204,15 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   # default-value question below is not its to answer.
   let isForeignStorage = hasPragma(n, ImportcP) or hasPragma(n, ImportcppP)
   let isInline = hasPragma(n, InlineP)
+  let plainLocal = kind in {LetY, VarY} and n.isDotToken
   if kind == CursorY or hasPragma(n, CursorP): c.p.cursorLocals.incl name
   skip n # pragmas
   let localType = n
   skip n # type
   let initStart = n
+  if plainLocal and not initStart.isDotToken and localType.typeKind == IntT:
+    if kind == LetY and c.loopDepth == 0: c.p.stableBounds.incl name
+    else: c.p.changingBounds.incl name
   let keepInit = kind == LetY or (kind == VarY and initStart.isSymbol and isViewRef(localType))
   c.typeCache.registerLocal(name, kind, localType, if keepInit: initStart else: default(Cursor))
   for frame in c.p.tries.mitems: frame.locals.incl name
@@ -9229,7 +9268,13 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     # alive far past the statement that needed it. Their aliasing is covered
     # precisely, and only for the duration of the call, by the inline-var
     # look-through in `locInner`.
-    if derivesView(c, n): call.borrower = name
+    if derivesView(c, n):
+      call.borrower = name
+      if plainLocal:
+        # In a loop a rebindable holder might receive an earlier instance
+        # of its own initializer through a copy carried on the back edge.
+        if c.loopDepth == 0: snapshotSliceBounds(c, n, NoSymId)
+        elif kind == LetY: snapshotSliceBounds(c, n, name)
     # `let a = b` for a view `b`: `a` aliases whatever `b` does, so it takes over
     # `b`'s borrow. Otherwise `b = toOpenArray(r)` would release the only borrow
     # on `b`'s old source while `a` still points into it. A constructor or a
@@ -9514,6 +9559,9 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
           if (r.typ.typeKind in {MutT, OutT} and not isElementView(c, r.typ)) or
               r.typ.typeKind == LentT:
             c.p.borrowedParams.incl r.name.symId
+          if r.typ.typeKind == IntT and not hasPragma(r.pragmas, ByrefP) and
+              (r.name.symId in c.p.laterParams or not firstParamPassedByRef(n)):
+            c.p.stableBounds.incl r.name.symId
           c.typeCache.registerLocal(r.name.symId, ParamY, r.typ)
           if r.typ.typeKind == OutT and not hasPragma(r.pragmas, NoinitP):
             outParams.add r.name.symId
@@ -9730,7 +9778,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     # Check borrow conflicts: passing a borrowed path to a var param is a mutation.
     n.into:
       if borrowMode(c, n).isTracked:
-        checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
+        checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower, slice = call.slice)
       # The location's contents are now unknown: every fact we knew about it is
       # stale. Dropping them is what makes e.g. `move(a)` correctly forget the
       # `a != nil` proof — `a` was passed by `haddr` and reset to a moved-from
