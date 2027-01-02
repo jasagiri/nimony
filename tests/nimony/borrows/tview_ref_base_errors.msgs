@@ -1,0 +1,8 @@
+tests/nimony/borrows/tview_ref_base_errors.nim(13, 16) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'a' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_base_errors.nim(15, 46) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'line' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_base_errors.nim(20, 18) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'a' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_base_errors.nim(21, 12) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'a' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_base_errors.nim(22, 8) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'a' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_base_errors.nim(28, 24) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'a' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_base_errors.nim(29, 21) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'a' [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_base_errors.nim(30, 13) Error: cannot convert to 'ref Shape.Obj': that type hides the borrow of 'a' [pass --verbose for the Final IR]

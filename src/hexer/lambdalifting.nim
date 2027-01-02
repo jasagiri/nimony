@@ -821,10 +821,11 @@ proc refuseBorrowingIterValue(iterSym: SymId; info: NifLineInfo) =
     params = sub(params)
     while params.hasMore:
       let p = takeLocal(params, SkipFinalParRi)
-      if p.typ.typeKind in {MutT, OutT, VarargsT} or isViewType(p.typ.skipModifier):
+      if borrowsFrameParam(p.typ):
+        let hint = if borrowsByValue(p.typ): "Pass owned data" else: "Take it by value"
         refuse info, "an iterator value can outlive the `for` loop that calls it, so its parameter `" &
           asNimCode(p.name.symId) & ": " & typeToString(p.typ) &
-          "` would alias a location that is already gone. Take it by value, or loop over the iterator directly"
+          "` would alias a location that is already gone. " & hint & ", or loop over the iterator directly"
 
 proc emitIterJoin(c: var Context; dest: var TokenBuf; maker: string; iterSym: SymId;
                   info: NifLineInfo) =
@@ -901,7 +902,9 @@ proc genEnvLocal(c: var Context; dest: var TokenBuf; owner: SymId; needsHeap: bo
     # Otherwise, we need to init the environment via the `=wasMoved` hooks:
     var fields: seq[SymId] = @[]
     for _, field in c.currentProc.localToEnv:
-      if field.objType == c.currentProc.env.typ:
+      # A captured alias is a pointer slot. The parameter binding
+      # initializes it directly. A hook for T would expect a T here.
+      if field.objType == c.currentProc.env.typ and field.typ.typeKind notin {MutT, OutT, LentT}:
         fields.add field.field
     if link.field != SymId(0): fields.add link.field
     for field in fields:
@@ -1441,7 +1444,7 @@ proc treParams(c: var Context; dest, init: var TokenBuf; n: var Cursor; doAddEnv
         # parameter might have been captured:
         let fld = c.currentProc.localToEnv.getOrDefault((c.envTypeForProc(routine), name))
         if fld.field != SymId(0):
-          # XXX Check here for memory safety violations: Cannot capture a `var T` parameter
+          # contracts_fir checks whether a borrowed parameter can escape.
           # We're emitting `<env>.<field> = <param>` into the
           # body-prologue (treProcBody splices `init` after the env-local
           # decl). `c.currentProc.env` isn't usable yet — it'll be set up by
@@ -1586,14 +1589,10 @@ proc isStaticCall(c: var Context;s: SymId): bool =
     result = isRoutine(local.kind)
 
 proc capturedBaseType(c: var Context; o: Cursor): Cursor =
-  ## Type an object expression that may bottom out at a pass-1 capture
-  ## rewrite `(envp EnvType field)`. typenav cannot type `envp` (the env
-  ## field's type only lives in `c.envFieldType`, not the global symtab), so
-  ## `getType` on any dot chain rooted at one falls back to `auto`. Walk the
-  ## chain here, resolving the envp leaf through `envFieldType` and every
-  ## intermediate field through `lookupField` (which handles ref/ptr auto-
-  ## deref). `hderef`/`deref` wrappers are transparent — `lookupField` derefs
-  ## the ref itself. Returns nil for any shape we don't recognize.
+  ## After pass 1 a field or index can be rooted at `(envp EnvType field)`.
+  ## Only `envFieldType` knows the captured type. Follow object fields,
+  ## tuple projections and array indices from that type. `lookupField`
+  ## already handles ref/ptr dereferences for object fields.
   # Shape probe, not a dispatch: recognize the few wrapper forms and
   # delegate every other expr kind to typenav (an if/elif chain, like
   # duplifier's probes — a `case` here would need to enumerate the whole
@@ -1623,6 +1622,24 @@ proc capturedBaseType(c: var Context; o: Cursor): Cursor =
         lookupField(c.typeCache, objTyp, fld.symId)
       else:
         default(Cursor)
+  elif k in {TupatX, ArratX, AtX}:
+    let base = capturedBaseType(c, o.childCursor)
+    if cursorIsNil(base): return default(Cursor)
+    var typ = skipTypeAliases(skipModifierAndOwned(base))
+    if k == TupatX and typ.typeKind in TupleTypes:
+      var index = o.childCursor
+      skip index
+      if index.isIntLit:
+        var i = index.intVal
+        inc typ
+        while i > 0 and typ.hasMore:
+          skip typ
+          dec i
+        if i == 0 and typ.hasMore:
+          return getTupleFieldType(typ)
+    elif k != TupatX and typ.typeKind == ArrayT:
+      return typ.childCursor
+    result = default(Cursor)
   else:
     result = c.typeCache.getType(o, {SkipAliases})
 
@@ -1691,26 +1708,13 @@ proc genCall(c: var Context; dest: var TokenBuf; n: var Cursor) =
     if fieldSym.kind == Symbol and c.envFieldType.hasKey(fieldSym.symId):
       typ = c.envFieldType.getOrQuit(fieldSym.symId)
   elif not (isClosure(typ) or isLiftedClosureTuple(typ)) and
-       n.exprKind in {DotX, DdotX}:
-    # A closure-typed object field reached through a captured env — the
-    # call-position sibling of the direct-envp case above (and of the
-    # nil-compare shape generalization in coro_transform, 7bbe47b0). Pass 1
-    # rewrote the object base of `state.onDrawImageRecreated()` to
-    # `(envp …)`, which typenav cannot type, so `getType` on the whole dot
-    # fell back to `auto`; the closure call would then be emitted as a
-    # direct call of the tuple value (clang: "called object type '…tuple…'
-    # is not a function"). Re-resolve the callee's type through the env-aware
-    # `capturedBaseType` walk and take the closure field type. Only overrides
-    # when the field itself is a closure, so a non-captured dot (getType
-    # already succeeds) and a plain-proc field (a nimcall proctype) are left
-    # untouched.
-    var obj = n
-    inc obj  # past the dot / ddot tag
-    var fld = obj
-    skip fld # past the object expression -> field symbol
-    let objTyp = capturedBaseType(c, obj)
-    if fld.kind == Symbol and not cursorIsNil(objTyp):
-      let ftyp = lookupField(c.typeCache, objTyp, fld.symId)
+       n.exprKind in {DotX, DdotX, TupatX, ArratX, AtX}:
+    # After pass 1 the base of the selected callback may be an envp.
+    # Resolve the selection from the captured type so the closure gets
+    # its environment argument, even through nested arrays and tuples.
+    let selected = capturedBaseType(c, n)
+    if not cursorIsNil(selected):
+      let ftyp = skipTypeAliases(selected)
       if isClosure(ftyp) or isLiftedClosureTuple(ftyp):
         typ = ftyp
   # A `sink`/`lent` closure parameter, captured or not, is called like the
@@ -1718,7 +1722,7 @@ proc genCall(c: var Context; dest: var TokenBuf; n: var Cursor) =
   typ = typ.skipModifier
   # Upstream #2142: `isStatic` is computed up-front and drives `wantsEnv` below
   # (a static call to a proc that captures nothing is no longer a closure). Our
-  # `var typ` re-resolution above (envp / captured-dot callees) feeds the
+  # `var typ` re-resolution above (envp and captured selections) feeds the
   # non-static `else` branch of `wantsEnv`, so both survive.
   let isStatic = n.kind == Symbol and isStaticCall(c, n.symId)
   # A closure iter-value call target type can appear here in two guises:

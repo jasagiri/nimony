@@ -16,3 +16,8 @@ tests/nimony/borrows/thoisted_operand_mutated_errors.nim(29, 23) Error: 's' is b
 tests/nimony/borrows/thoisted_operand_mutated_errors.nim(30, 21) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/thoisted_operand_mutated_errors.nim(35, 25) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
 tests/nimony/borrows/thoisted_operand_mutated_errors.nim(41, 23) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/thoisted_operand_mutated_errors.nim(65, 24) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/thoisted_operand_mutated_errors.nim(66, 24) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/thoisted_operand_mutated_errors.nim(67, 34) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/thoisted_operand_mutated_errors.nim(68, 37) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/thoisted_operand_mutated_errors.nim(74, 23) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]

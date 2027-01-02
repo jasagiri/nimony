@@ -1,0 +1,1 @@
+tests/nimony/borrows/tborrow_paths_errors.nim(10, 3) Error: 'old' is borrowed and cannot be mutated [pass --verbose for the Final IR]

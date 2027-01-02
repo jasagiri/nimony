@@ -1,0 +1,6 @@
+tests/nimony/borrows/tview_incoming_errors.nim(21, 4) Error: 'm' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_incoming_errors.nim(26, 4) Error: 'n' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_incoming_errors.nim(31, 9) Error: 'n' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_incoming_errors.nim(36, 4) Error: 'n' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_incoming_errors.nim(42, 18) Error: borrow of 's' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_incoming_errors.nim(44, 14) Error: borrow of 's' escapes the proc; it does not live long enough [pass --verbose for the Final IR]

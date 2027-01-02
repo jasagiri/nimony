@@ -1116,6 +1116,10 @@ proc semCast(c: var SemContext; dest: var TokenBuf; it: var Item) =
     it.typ = destType
   elif sameTrees(destBase, srcBase):
     commonType c, dest, it, beforeExpr, destType
+  elif destBase.typeKind == ProctypeT and srcBase.typeKind == ProctypeT and
+      procHasPragma(destBase, NoSideEffectP) and not procHasPragma(srcBase, NoSideEffectP):
+    dest.shrink beforeExpr
+    c.buildErr dest, info, "cannot cast a side-effecting proc to a `.noSideEffect` callback"
   elif destBase.isCastableType and srcBase.isCastableType:
     commonType c, dest, it, beforeExpr, destType
   elif containsGenericParams(srcType) or containsGenericParams(destType) or
@@ -2067,29 +2071,6 @@ proc addImpliedPragma[T: PragmaKind | CallConv](c: var SemContext; dest: var Tok
     dest.insert pragmaBuf, insertPos
     widenSealed(dest, pragmasAt, dest.len - before)
 
-proc hasCallConv(pragmas: Cursor): bool =
-  result = false
-  if pragmas.substructureKind == PragmasU:
-    var n = pragmas
-    n.loopInto:
-      if callConvKind(n) != NoCallConv: result = true
-      skip n
-
-proc addRoutineTypePragmas(dest: var TokenBuf; pragmas: Cursor; info: NifLineInfo) =
-  ## The pragmas of a proc type built from a routine: the routine's own, plus
-  ## `nimcall` when they name no calling convention, as `semLocalTypeImpl`
-  ## writes it into every proc type.
-  if hasCallConv(pragmas):
-    dest.addSubtree pragmas
-  else:
-    dest.addParLe PragmasU, info
-    if pragmas.substructureKind == PragmasU:
-      var n = pragmas
-      n.loopInto:
-        dest.takeTree n
-    dest.addParPair Nimcall, info
-    dest.addParRi()
-
 proc procType(routine: Routine): TypeCursor =
   ## The type of `routine` used as a value.
   # Closure iterators surface as a first-class `itertype` value. Same
@@ -2103,7 +2084,7 @@ proc procType(routine: Routine): TypeCursor =
   buf.addSubtree routine.params
   buf.addSubtree routine.retType
   if isClosureIter: buf.addSubtree routine.pragmas
-  else: addRoutineTypePragmas buf, routine.pragmas, routine.params.info
+  else: addRoutineTypePragmas buf, routine
   buf.addParRi() # end of (proc|iter)type
   result = beginRead(buf)
 
@@ -4551,6 +4532,8 @@ proc escapingDelayParam(fnType: TypeCursor): Local =
   ## `var`/`out`/`lent` parameter is an alias of a location the caller owns, and
   ## the coroutine frame stores it as a bare pointer — so it dangles as soon as
   ## the caller moves on, with nothing at the use site to say so.
+  ## Copying or sinking a view into the frame does not extend the
+  ## lifetime of its referent. A varargs array also belongs to the call.
   ##
   ## Answers the first such parameter of `f`, or a `Local` whose `name` is nil.
   result = default(Local)
@@ -4562,7 +4545,7 @@ proc escapingDelayParam(fnType: TypeCursor): Local =
                        # raw `inc` would read past an empty (params)
   while params.hasMore:
     let p = asLocal(params)
-    if p.typ.typeKind in {MutT, OutT, LentT}:
+    if borrowsFrameParam(p.typ):
       return p
     skip params
 
@@ -4587,25 +4570,29 @@ proc delayCalleeType(c: var SemContext; fn: Cursor): TypeCursor =
   ## can do, for a routine and a proc variable alike.
   var buf = createTokenBuf(16)
   var callee = Item(n: fn, typ: c.types.autoType)
-  if fn.isSymbol: semExpr c, buf, callee
-  result = callee.typ
+  semExpr c, buf, callee
+  result = skipModifier(callee.typ)
 
 proc delayNonPassiveErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo; fn: Cursor) =
   buildErr c, dest, info,
-    "`delay` requires a `.passive` routine, but `" & asNimCode(fn.symId) & "` is not `.passive`"
+    "`delay` requires a `.passive` routine, but `" & asNimCode(fn) & "` is not `.passive`"
 
 proc delayResultErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
                     fn: Cursor; what: string) =
   buildErr c, dest, info,
-    "`delay` hands `" & asNimCode(fn.symId) & "` to a scheduler, which runs it after this expression is gone; `" &
-      asNimCode(fn.symId) & "` " & what & " there. Handle it inside the task instead"
+    "`delay` hands `" & asNimCode(fn) & "` to a scheduler, which runs it after this expression is gone; `" &
+      asNimCode(fn) & "` " & what & " there. Handle it inside the task instead"
 
 proc delayEscapeErr(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
                     fn: Cursor; p: Local) =
+  let hint = if borrowsByValue(p.typ):
+               "Pass the owned data instead"
+             else:
+               "Take it as `sink` instead"
   buildErr c, dest, info,
-    "`delay` hands `" & asNimCode(fn.symId) & "` to a scheduler, so its continuation can outlive this frame; parameter `" &
+    "`delay` hands `" & asNimCode(fn) & "` to a scheduler, so its continuation can outlive this frame; parameter `" &
       asNimCode(p.name.symId) & ": " & typeToString(p.typ) &
-      "` would alias a location that is already gone. Take it as `sink` instead"
+      "` would alias a location that is already gone. " & hint
 
 proc semDelay(c: var SemContext; dest: var TokenBuf; it: var Item) =
   # delay() no-arg -> (delay0)
@@ -4627,7 +4614,7 @@ proc semDelay(c: var SemContext; dest: var TokenBuf; it: var Item) =
     let fnType = delayCalleeType(c, fn)
     let escaping = escapingDelayParam(fnType)
     let unreceived = undelayableResult(fnType)
-    if fn.isSymbol and not procHasPragma(fnType, PassiveP):
+    if (fn.isSymbol or fnType.typeKind in RoutineTypes) and not procHasPragma(fnType, PassiveP):
       delayNonPassiveErr c, dest, info, fn
       it.n = delayStart; skip it.n
     elif not cursorIsNil(escaping.name):
@@ -4662,7 +4649,7 @@ proc semDelay(c: var SemContext; dest: var TokenBuf; it: var Item) =
     let fnType = delayCalleeType(c, fn)
     let escaping = escapingDelayParam(fnType)
     let unreceived = undelayableResult(fnType)
-    if fn.isSymbol and not procHasPragma(fnType, PassiveP):
+    if (fn.isSymbol or fnType.typeKind in RoutineTypes) and not procHasPragma(fnType, PassiveP):
       delayNonPassiveErr c, dest, info, fn
     elif not cursorIsNil(escaping.name):
       delayEscapeErr c, dest, info, fn, escaping
@@ -4782,7 +4769,8 @@ proc semArrayConstrElem(c: var SemContext, dest: var TokenBuf, elem: var Item, i
       arrCtx.hasFirstIdx = true
     semExpr c, dest, elem
 
-proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[SemFlag]) =
+proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[SemFlag];
+                elemHint: Cursor = default(Cursor)) =
   let exprStart = dest.len
   let info = it.n.info
 
@@ -4843,6 +4831,9 @@ proc semBracket(c: var SemContext; dest: var TokenBuf, it: var Item; flags: set[
     hasFirstIdx: false
   )
 
+  if not cursorIsNil(elemHint):
+    elem.typ = elemHint
+    freshElemType = false
   semArrayConstrElem(c, dest, elem, it, ctx)
   if freshElemType:
     # do not save modifier in array type unless it was annotated as such

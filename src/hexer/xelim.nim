@@ -141,7 +141,17 @@ proc declareTemp(c: var Context; dest: var TokenBuf; n: Cursor): SymId =
     dest.addSymDef result, info
     dest.addDotToken() # export, pragmas
     dest.addDotToken()
-    copyTree dest, typ # type
+    if typ.typeKind in {ProcT, FuncT, MethodT, ConverterT}:
+      # A branch can name a routine directly. Its declaration is not
+      # the type of the temporary holding the selected proc value.
+      let r = asRoutine(typ)
+      copyIntoKind dest, ProctypeT, info:
+        dest.addDotToken() # nilability
+        dest.copyTree r.params
+        dest.copyTree r.retType
+        dest.copyTree r.pragmas
+    else:
+      copyTree dest, typ
     dest.addDotToken() # value
 
 proc declareTempBool(c: var Context; dest: var TokenBuf; info: NifLineInfo): SymId =
@@ -285,13 +295,41 @@ proc closeIfElse(c: var Context; dest: var TokenBuf) =
     dest.addParRi() # else
   dest.addParRi() # if/ite
 
+proc needsViewStorage(c: var Context; n: Cursor): bool =
+  ## The const-ref pass would give this literal a local address after
+  ## borrow checking. Give it a name and a lifetime in the Final IR too.
+  if c.goal != TowardsFinalIr or n.exprKind notin CallKinds: return false
+  let fn = n.childCursor
+  var arg = fn
+  skip arg
+  if not arg.hasMore: return false
+  if arg.isStringLit:
+    if pool.strings[arg.strId].len == 0: return false
+  elif arg.exprKind in {AconstrX, TupconstrX, OconstrX}:
+    var v = arg.childCursor
+    skip v # type
+    if not v.hasMore: return false # empty array
+  else:
+    return false
+  let params = skipProcTypeToParams(getType(c.typeCache, fn))
+  if not params.isParamsTag or not firstParamPassedByRef(params): return false
+  var ret = params
+  skip ret
+  result = carriesViews(ret) or isViewRef(ret)
+
+proc bindValue(c: var Context; dest: var TokenBuf; n: var Cursor; tar: var Target)
+
 proc trExprLoop(c: var Context; dest: var TokenBuf; n: var Cursor; tar: var Target) =
   if tar.m in {IsEmpty, IsBound}:
     tar.m = IsAppend
   else:
     assert tar.m == IsAppend, toString(n, false) & " " & $tar.m
+  let bindFirst = needsViewStorage(c, n)
   tar.t.addParLe(n.cursorTagId, n.info)
   n.into:
+    if bindFirst:
+      trExpr c, dest, n, tar # fn
+      bindValue(c, dest, n, tar)
     while n.hasMore:
       trExpr c, dest, n, tar
   tar.t.addParRi()
@@ -307,10 +345,12 @@ proc trAggregateValue(c: var Context; dest: var TokenBuf; n: var Cursor; tar: va
   ## duplifier runs later and only moves out of an owning location, so the
   ## aggregate's read (the last one) becomes a move; a cursor would get a
   ## `=dup` and leak the call's result.
-  if n.kind != TagLit or n.exprKind notin CallKinds:
+  if n.kind == TagLit and n.exprKind in CallKinds:
+    bindValue(c, dest, n, tar)
+  else:
     trExpr c, dest, n, tar
-    return
 
+proc bindValue(c: var Context; dest: var TokenBuf; n: var Cursor; tar: var Target) =
   let info = n.info
   let typ = getType(c, n)
 

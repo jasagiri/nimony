@@ -276,7 +276,46 @@ proc firstParamIsCallers(params: Cursor): bool =
   let t = asLocal(p).typ
   result = t.typeKind in {MutT, OutT, LentT} or firstParamPassedByRef(params)
 
-proc validBorrowsFrom(c: var Context; n: Cursor): bool =
+proc indexesCallerView(c: var Context; fn, receiver: Cursor; resultKind: TypeKind): bool =
+  ## Follow let-bound descriptors, never a copy of the array. Returning
+  ## an element borrows its storage, not the local descriptor itself.
+  if not receiver.isSymbol or c.r.firstParam == NoSymId: return false
+  if systemInstanceName(getType(c.typeCache, fn)) != "[]": return false
+  # A view parameter may itself be passed by value. Its elements still
+  # belong to the caller, including when the descriptor is copied.
+  let owner = c.typeCache.getLocalInfo(c.r.firstParam).typ
+  if not c.r.firstParamIsCallers and not isArrayView(owner): return false
+  if resultKind != LentT:
+    # A writable result needs both a writable owner and a writable view.
+    if resultKind notin {MutT, OutT} or
+        (owner.typeKind notin {MutT, OutT} and not isMutOpenArray(owner)) or
+        not isMutOpenArray(c.typeCache.getLocalInfo(receiver.symId).typ):
+      return false
+  var source = receiver
+  while source.isSymbol and source.symId != c.r.firstParam:
+    let local = c.typeCache.getLocalInfo(source.symId)
+    if local.kind != LetY or not isArrayView(local.typ) or cursorIsNil(local.val):
+      return false
+    source = local.val
+    while true:
+      # An array view can itself be a field or a fixed array element.
+      while source.exprKind in {DotX, TupatX, ArratX, ParX, HaddrX, HderefX}:
+        source = source.childCursor
+      if source.exprKind notin CallKinds: break
+      var arg = source.childCursor
+      let decl = getType(c.typeCache, arg)
+      # The system converter from string is not a generic instance.
+      let direct = arg.isSymbol and pool.symModule(arg.symId) == SystemModuleSuffix and
+        pool.symBasename(arg.symId) == "toOpenArray"
+      if not isRoutine(decl.symKind) or
+          (not direct and systemInstanceName(decl) notin ["toOpenArray", "toMutOpenArray"]) or
+          not hasPragma(asRoutine(decl, SkipInclBody).pragmas, EstablishesBorrowP):
+        return false
+      skip arg
+      source = arg
+  result = source.isSymbol and source.symId == c.r.firstParam
+
+proc validBorrowsFrom(c: var Context; n: Cursor; resultKind: TypeKind): bool =
   # --------------------------------------------------------------------------
   # We need to borrow from a location that is derived from the proc's
   # first parameter.
@@ -326,6 +365,7 @@ proc validBorrowsFrom(c: var Context; n: Cursor): bool =
       let fn = n
       skip n # skip the `fn`
       if n.hasMore:
+        if indexesCallerView(c, fn, n, resultKind): return true
         var fnType = skipProcTypeToParams(getType(c.typeCache, fn))
         assert fnType.isParamsTag
         let params = fnType
@@ -517,6 +557,17 @@ proc isMutable(c: var Context; n: Cursor): bool =
   var root = NoSymId
   result = locationKind(c, n, root) == MutableLocation
 
+proc isReadonlyBorrow(c: var Context; n: Cursor): bool =
+  ## Is `n` a part of a `lent` borrow? The result of a `lent` routine is
+  ## read-only no matter what it borrows from.
+  var root = NoSymId
+  result = locationKind(c, n, root) == BorrowedLocation
+  var part = n
+  while not result and part.exprKind in {DotX, AtX, ArratX, TupatX, ParX} + CallKinds:
+    result = getType(c.typeCache, part).typeKind == LentT
+    if part.exprKind in CallKinds: break
+    part = part.childCursor
+
 proc isAsgnTarget(c: var Context; n: Cursor): bool =
   if n.exprKind == TupconstrX:
     # `(a, b) = (b, a)` assigns to each element
@@ -562,7 +613,7 @@ proc checkTupleConstrBorrowing(c: var Context; n: Cursor): LvalueStatus =
       kvStart = n; n = sub(n)
       skip n # skip key
     if fieldType.typeKind in {MutT, LentT, OutT}:
-      if not validBorrowsFrom(c, n):
+      if not validBorrowsFrom(c, n, fieldType.typeKind):
         buildLocalErr(c.dest, n.info, "cannot borrow from " & asNimCode(n))
         return InvalidBorrow
 
@@ -581,7 +632,8 @@ proc trReturn(c: var Context; n: var Cursor) =
     if isResultUsage(c, n):
       takeTree c.dest, n
     else:
-      var err = c.r.returnExpects == WantVarTResult and not validBorrowsFrom(c, n)
+      var err = c.r.returnExpects == WantVarTResult and
+        not validBorrowsFrom(c, n, c.r.returnType.typeKind)
       if err:
         buildLocalErr(c.dest, n.info, "cannot borrow from " & asNimCode(n))
         skip n
@@ -1294,7 +1346,7 @@ proc trAsgn(c: var Context; n: var Cursor) =
       e = c.r.returnExpects
       if e == WantVarTResult:
         tr c, n, e
-        if not validBorrowsFrom(c, n):
+        if not validBorrowsFrom(c, n, c.r.returnType.typeKind):
           err = InvalidBorrow
         elif varResultThroughPointer(c, n):
           errAlreadyEmitted = true
@@ -1377,7 +1429,12 @@ proc trLocation(c: var Context; n: var Cursor; e: Expects) =
       else:
         trSonsLocation c, n, WantT
   elif e.wantMutable:
-    if e == WantVarTResult:
+    if e == WantVarTResult and wantWritable(c, e) and isReadonlyBorrow(c, n):
+      # Taking the address of a field of a lent result must not turn
+      # that read-only location into a writable result.
+      cannotPassToVar c, n.info, n
+      skip n
+    elif e == WantVarTResult:
       c.dest.addParLe(HaddrX, n.info)
       if n.isSymbol:
         takeTree c, n
@@ -1492,10 +1549,13 @@ proc trTupleConstr(c: var Context; n: var Cursor; outerE: Expects) =
     while n.hasMore:
       let fieldType = getTupleFieldType(typ)
       skip typ
-      let e = fieldMode(fieldType.typeKind, outerE)
-      # a `lent` field only borrows, like the result of a `lent` routine
+      # Forwarding a lent field borrows a read-only location. Treat it
+      # like a lent return, including for an explicit tuple constructor.
       let oldResultIsLent = c.r.resultIsLent
-      if fieldType.typeKind == LentT: c.r.resultIsLent = true
+      var e = fieldMode(fieldType.typeKind, outerE)
+      if fieldType.typeKind == LentT:
+        c.r.resultIsLent = true
+        e = WantVarTResult
       if n.substructureKind == KvU:
         takeInto c.dest, n:
           takeTree c.dest, n # skip key

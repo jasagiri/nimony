@@ -46,8 +46,9 @@ proc views(c: bool) =
   var x = 1
   var y = 2
   at(if c: viewOf(x) else: viewOf(y)) = 10
-  let v = if c: viewOf(x) else: viewOf(y)
-  bump(at(v))
+  block:
+    let v = if c: viewOf(x) else: viewOf(y)
+    bump(at(v))
   let w = block:
     let inner = viewOf(y)
     inner

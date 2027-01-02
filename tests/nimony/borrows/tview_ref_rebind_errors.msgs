@@ -1,0 +1,4 @@
+tests/nimony/borrows/tview_ref_rebind_errors.nim(8, 12) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_rebind_errors.nim(7, 12) Error: borrow of 'a' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_rebind_errors.nim(15, 3) Error: 'b' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_rebind_errors.nim(23, 16) Error: borrow of 'b' escapes its scope; it does not live long enough [pass --verbose for the Final IR]

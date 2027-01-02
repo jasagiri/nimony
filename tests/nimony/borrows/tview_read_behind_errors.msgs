@@ -1,0 +1,6 @@
+tests/nimony/borrows/tview_read_behind_errors.nim(23, 35) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_read_behind_errors.nim(24, 35) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_read_behind_errors.nim(28, 39) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_read_behind_errors.nim(33, 49) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_read_behind_errors.nim(37, 41) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_read_behind_errors.nim(40, 39) Error: 's' is borrowed and cannot be mutated [pass --verbose for the Final IR]

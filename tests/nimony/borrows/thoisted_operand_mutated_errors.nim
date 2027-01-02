@@ -53,3 +53,26 @@ proc fine(s, t: var seq[int]) =
 
 var s = @[1, 2]
 arith s
+
+# The values of a constructor are hoisted like operands.
+type
+  Pair = object
+    a, b: int
+  PairRef = ref object
+    a, b: int
+
+proc constructors(s: var seq[int]) =
+  let a = (s[0], clear(s))
+  let b = [s[0], clear(s)]
+  let c = Pair(a: s[0], b: clear(s))
+  let d = PairRef(a: s[0], b: clear(s))
+
+proc setConstructor(s: var seq[char]) =
+  proc drop(s: var seq[char]): char =
+    s.shrink 0
+    result = 'a'
+  let a = {s[0], drop(s)}
+
+proc fineConstructors(s, t: var seq[int]) =
+  let a = (clear(s), s[0])
+  let b = (s[0], clear(t))

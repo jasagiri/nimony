@@ -1,0 +1,3 @@
+tests/nimony/borrows/tview_yield_errors.nim(5, 9) Error: borrow of 'b' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_yield_errors.nim(8, 15) Error: borrow of 'b' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_yield_errors.nim(12, 9) Error: borrow of 'tmp' escapes the proc; it does not live long enough [pass --verbose for the Final IR]

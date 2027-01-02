@@ -68,7 +68,7 @@ proc rootOf*(n: Cursor; mode = CanFollowDerefs): SymId =
   var n = n
   while true:
     case n.exprKind
-    of DerefX, HderefX, PatX:
+    of DerefX, HderefX, DdotX, PatX:
       if mode == CannotFollowDerefs:
         break
       inc n
@@ -93,7 +93,7 @@ proc rootOf*(n: Cursor; mode = CanFollowDerefs): SymId =
        AndX, OrX, XorX, NotX, NegX, SizeofX, CanFormCyclesX, SupportsCopyMemX, AlignofX, OffsetofX, OconstrX,
        AconstrX, BracketX, CurlyX, CurlyatX, KvX, OvfX, AddX, SubX, SuccX, PredX, MulX,
        DivX, ModX, ShrX, ShlX, BitandX, BitorX, BitxorX, BitnotX, EqX, NeqX,
-       LeX, LtX, CchoiceX, OchoiceX, PragmaxX, QuotedX, DdotX, NewrefX,
+       LeX, LtX, CchoiceX, OchoiceX, PragmaxX, QuotedX, NewrefX,
        NewobjX, TupX, TupconstrX, SetconstrX, TabconstrX, AshrX, CompilesX, StaticX,
        DeclaredX, DefinedX, AstToStrX, BindSymX, BindSymNameX, InstanceofX,
        HighX, LowX, TypeofX, UnpackX, FieldsX, FieldpairsX, EnumtostrX,

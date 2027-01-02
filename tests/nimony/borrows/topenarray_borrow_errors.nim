@@ -145,3 +145,67 @@ proc viewReadAfterSink =
   discard view[0]
 
 viewReadAfterSink()
+
+# 13. A `var` argument behind a `ref` is a write too, like an assignment there.
+type
+  Node = ref object
+    items, others: seq[int]
+
+proc growBehindRef(n: Node) =
+  let view = toOpenArray(n.items)
+  grow(n.others)
+  grow(n.items)
+  discard view[0]
+
+growBehindRef(Node(items: @[1], others: @[]))
+
+proc mutableSlice =
+  var a = @[1, 2]
+  var b = @[3]
+  var v = toMutOpenArray(a)
+  let part = v.toMutOpenArray(1, 1)
+  v = toMutOpenArray(b)
+  a.add 4
+  discard part[0]
+
+mutableSlice()
+
+# 13. A tuple assignment writes each of its elements.
+proc tupleStore =
+  var s = @[1, 2, 3]
+  var n = 0
+  let view = toOpenArray(s)
+  (s, n) = (@[4], 0)
+  discard view[n]
+
+tupleStore()
+
+proc nestedTupleStore(h: var Holder) =
+  var last = 0
+  var n = 0
+  for x in h.items:
+    (n, (last, h.items)) = (1, (x, @[4]))
+
+nestedTupleStore(holder)
+
+# ... also while an argument evaluated before it still points into `s`,
+proc show(x: string; n: int) = discard
+
+proc tupleStoreInArgument =
+  var s = @["a", "b"]
+  var n = 0
+  show(s[0], ((s, n) = (@["c"], 1); n))
+
+tupleStoreInArgument()
+
+# ... and an element must not point into what the right-hand side changes.
+proc growBy(s: var seq[int]; val: int): int =
+  s.add val
+  result = s.len
+
+proc tupleStoreOfGrown =
+  var s = @[1, 2, 3]
+  var n = 0
+  (s[0], n) = (growBy(s, 4), 1)
+
+tupleStoreOfGrown()

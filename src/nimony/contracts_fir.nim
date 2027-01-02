@@ -163,6 +163,18 @@ type
                           ## itself is that call's own doing, not a second,
                           ## unclassified write
 
+  TryBorrows = object
+    locals: HashSet[SymId]  # holders that die before the handler runs
+    raised: Borrows         # borrows reaching the handler or finally
+    mayRaise: bool          # the fin may start a borrow on the way out
+
+  WriteKind = enum
+    DirectWrite, SinkArgument, OwningRead, ElementStore
+
+  ViewCapture = object
+    routine, view: SymId
+    levels: int16  # routine boundaries to the view's owner
+
   ProcCon = object
     ## What is known inside the routine being analysed. `traverseProc` swaps
     ## in a fresh one and restores the enclosing routine's on the way out; the
@@ -172,16 +184,38 @@ type
                                        # `inferle` facts, mutated in place.
     tr: FlowTracker                    # control flow: fall-through liveness +
                                        # per-exit state accumulation (journaled).
+    tries: seq[TryBorrows]
+    captures: seq[ViewCapture]
+    nested: bool
+    capturedCalls: seq[BorrowInfo]  # calls through enclosing mutable variables
+    closureWrites: Table[SymId, seq[BorrowInfo]]  # writes through a closure environment
+    closureDecls: Table[SymId, Cursor]  # lowered declarations of the corresponding nested routines
+    initialSeqLengths: Table[SymId, int64]  # lengths of literal callback sequences
+    seqRemovals: HashSet[int]  # entries in writes that always remove exactly one element
+    callbackViews: Table[int, Cursor]  # unconditional slice assignments by write index
+    branchDepth: int
+    readHolders: HashSet[SymId] # locals eligible for lastViewRead
+    liveViews: Table[int, HashSet[SymId]] # live-in sets by statement identity
+    callbackViewInits: Table[SymId, Cursor]  # var initializers are not stored in the type cache
+    takenCallbacks: Table[int, seq[BorrowInfo]]  # call results before pop or move changes their source
     procCanRaise: bool
+    noDestroy: bool                    # suppress implicit ownership hooks
+    cursorLocals: HashSet[SymId]       # non-owning locals, before iterinliner
     inHook: bool                       # inside a `=destroy`/`=wasMoved`/… body:
                                        # hooks operate on raw, possibly
                                        # moved-from memory, so a `notnil` field
                                        # may legitimately be set to `nil` there.
     inlineVars: Table[SymId, Cursor] # var -> to its init expression
-    writes: seq[Cursor]                # every location written so far, in
-                                       # evaluation order, whatever the branch
+    mutableBinders: Table[SymId, Cursor] # var loop binder -> iterator's first argument
+    hasViewTemp: bool                  # a hoisted view may still be read
+    writes: seq[tuple[loc: Cursor, kind: WriteKind]]
+      ## Writes and possible ownership transfers, in evaluation order.
+      ## Use possible moves to validate hoisted views. Reads through
+      ## `lent` temps already have their own move check.
     tempStart: Table[SymId, int]       # inline temp -> `writes.len` when it
                                        # was declared
+    hiddenViews: seq[tuple[conv, source: Cursor]]
+      ## Conversions of this statement to a base type that shows no view.
     lentTemps: seq[SymId]              # inline `lent` temps not read yet: their
                                        # call still borrows its first argument
     aliased: HashSet[SymId]            # locals of the routine whose address is
@@ -239,6 +273,7 @@ type
     obligationOpen: bool               # a range obligation is being judged;
                                        # cleared when it is not discharged
     root: Cursor                       # the lowered module, for token positions
+    dupReads: HashSet[int]             # reads that must leave borrowed storage in place
     dischargedIndexes: HashSet[int]    # positions of proven `(arrat …)` nodes
     provenCalls: HashSet[int]          # positions of callees whose `.requires`
                                        # was proven
@@ -436,21 +471,33 @@ proc establishesBorrow(c: var FirContext; n: Cursor): bool =
   skip fnType # return type
   result = hasPragma(fnType, EstablishesBorrowP)
 
-proc canCarryBorrow(c: var FirContext; n: Cursor): bool =
+proc canCarryBorrow(c: var FirContext; n: Cursor; includeSequences = true): bool =
   ## Only a reference-like value can carry a borrow past the expression that
   ## produced it. `for x in s: return x` reads through an iteration borrow but
   ## hands back a copy, and a case-of temp holding a plain field value is no
   ## different — in both the borrow ends at the load, so the type is what
   ## decides, not the path.
   let t = getType(c.typeCache, n)
-  result = t.typeKind in {MutT, LentT, OutT} or isViewType(t)
+  let value = skipModifier(t)
+  result = t.typeKind in {MutT, LentT, OutT} or isViewType(value) or
+    isViewRef(value) or (includeSequences and ownsViews(value))
 
 proc isFreshCall(c: var FirContext; n: Cursor): bool =
   ## A call whose result is a new value owned by the caller: not `var`/`lent`,
   ## not a view and not `.establishesBorrow.`, so it aliases none of its
   ## arguments.
   result = n.isTagLit and n.exprKind in CallKinds and
-    not canCarryBorrow(c, n) and not establishesBorrow(c, n)
+    not canCarryBorrow(c, n, includeSequences = false) and not establishesBorrow(c, n)
+
+proc seqViewsBorrowFirst(c: var FirContext; n: Cursor): bool =
+  ## A returned seq owns its buffer, but its elements can refer to the
+  ## caller's storage. Use the same formal parameter as the ABI decision.
+  let ret = getType(c.typeCache, n)
+  if not ownsViews(ret): return false
+  let params = skipProcTypeToParams(getType(c.typeCache, n.childCursor))
+  if not params.isParamsTag: return false
+  var p = sub(params)
+  result = p.hasMore and canBackSeqViews(takeLocal(p, SkipFinalParRi).typ, ret)
 
 # A location is the expression the lowered module writes for it: `(dot (at s
 # i) f)` already says everything a borrow or a write needs — the variable it
@@ -474,9 +521,15 @@ proc followsInto(c: var FirContext; n: Cursor; follow: bool): bool =
   let s = n.symId
   if s notin c.p.inlineVars: return false
   let init = c.p.inlineVars.getOrQuit(s)
-  result = not isFreshCall(c, init) and
-    (follow or getType(c.typeCache, n).typeKind in {MutT, OutT, LentT} or
-     establishesBorrow(c, init))
+  # The literal bound for a by-reference argument owns its storage just
+  # like a fresh call result. Its address dies at the temp's kill.
+  if init.isStringLit or init.exprKind in {AconstrX, TupconstrX, OconstrX}: return false
+  if isFreshCall(c, init): return false
+  let t = getType(c.typeCache, n)
+  # A holder returned by value owns its fields even when it also
+  # carries views. Only those views lead back to the call's argument.
+  if init.exprKind in CallKinds and isViewType(t) and not varIsTheView(t): return false
+  result = follow or t.typeKind in {MutT, OutT, LentT} or establishesBorrow(c, init)
 
 proc locInner(c: var FirContext; n: Cursor; follow: bool): Cursor =
   ## One step from the location `n` towards its root: the operand a selector,
@@ -503,7 +556,7 @@ proc locInner(c: var FirContext; n: Cursor; follow: bool): Cursor =
       # other result is a fresh value the caller owns: `for e in
       # g.rules.getOrDefault(k)` iterates a temporary and borrows nothing of
       # `g`.
-      if not isFreshCall(c, n):
+      if not isFreshCall(c, n) or seqViewsBorrowFirst(c, n):
         result = n.childCursor
         skip result # fn
     else:
@@ -662,6 +715,42 @@ proc selectsBranchOf(c: var FirContext; objType: Cursor; tag, field: SymId): boo
       return false
   result = not parent.isDotToken and selectsBranchOf(c, parent, tag, field)
 
+proc onlyViews(c: var FirContext; typ: Cursor; depth = 0): bool =
+  ## Does a value of this type consist of view descriptors and refs to their
+  ## holders alone? It has no storage of its own that a view could point to,
+  ## and a copy of a ref keeps the object.
+  if varIsTheView(typ) or isViewRef(typ): return true
+  if depth >= 16: return false
+  var t = default(Cursor)
+  if not typeBody(c, typ, t): return false
+  case t.typeKind
+  of TupleT:
+    var f = sub(t)
+    result = f.hasMore
+    while result and f.hasMore:
+      result = onlyViews(c, getTupleFieldType(f), depth + 1)
+      skip f
+  of ObjectT:
+    var f = sub(t)
+    let parent = f
+    result = parent.isDotToken or onlyViews(c, parent, depth + 1)
+    skip f
+    var any = not parent.isDotToken
+    var fields = initObjFieldIter()
+    while result and nextField(fields, f):
+      any = true
+      result = onlyViews(c, asLocal(f).typ, depth + 1)
+      skip f
+    result = result and any
+  else:
+    result = false
+
+proc keepsIncoming(c: var FirContext; mut: Cursor; b: BorrowInfo): bool =
+  ## A view copied out of `box.left` borrows what that view borrows. Putting
+  ## another view into `box.left` leaves the copy intact, as it does when the
+  ## holder is a local whose sources are known.
+  b.incoming and not b.loopOnly and onlyViews(c, skipModifier(getType(c.typeCache, mut)))
+
 proc selectorsDisjoint(c: var FirContext; a, b: Cursor): bool =
   ## Does a write to the selection `a` certainly leave the selection `b` of the
   ## same value alone? A store to a discriminator ends the branches it selects.
@@ -719,7 +808,8 @@ proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
   ## borrower that got its view after `mut` was written.
   var conflict = false
   if held:
-    for b in c.p.flow.borrows:
+    for b in c.p.flow.borrows.held:
+      if keepsIncoming(c, mut, b): continue
       if (justBorrowed == NoSymId or b.borrower != justBorrowed) and
           overlaps(c, mut, true, b.loc, true):
         conflict = true
@@ -743,9 +833,15 @@ proc localInfoOf(c: var FirContext; s: SymId): LocalInfo =
       let l = asLocal(res.decl)
       result = LocalInfo(kind: l.kind, typ: l.typ, val: l.val)
 
-proc diesWithProc(c: var FirContext; s: SymId): bool =
-  ## Locals are gone once the proc returns; params, globals and consts are not.
-  result = localInfoOf(c, s).kind in {VarY, LetY, CursorY}
+proc diesWithProc(c: var FirContext; s: SymId; loc: Cursor): bool =
+  ## A sink parameter owns its storage like a local, even in first
+  ## position. Passing on a view it already carried is fine. Taking a
+  ## new view of the storage it owns would outlive that storage.
+  let x = localInfoOf(c, s)
+  result = x.kind in {VarY, LetY, CursorY}
+  if isParamLike(x.kind) and x.typ.typeKind == SinkT and loc.exprKind in CallKinds:
+    let source = nextSelector(c, loc, true)
+    result = not varIsTheView(skipModifier(getType(c.typeCache, source)))
 
 proc outlivesProc(c: var FirContext; s: SymId): bool =
   ## Storing here makes the value observable after the proc has returned:
@@ -753,8 +849,43 @@ proc outlivesProc(c: var FirContext; s: SymId): bool =
   ## `var`/`out` param writes through to a location the caller owns.
   if s == c.p.resultSym: return true
   let x = localInfoOf(c, s)
-  result = x.kind in {GvarY, TvarY, GletY, TletY} or
+  # A closure can also leave a view in its enclosing routine.
+  result = x.crossedProc > 0 or x.kind in {GvarY, TvarY, GletY, TletY} or
            (isParamLike(x.kind) and x.typ.typeKind in {MutT, OutT})
+
+proc escapingStoreRoot(c: var FirContext; dest: Cursor): SymId =
+  ## A by-value parameter is local, but a write through one of its refs
+  ## reaches an object the caller can still observe after the call.
+  var root = locRootSym(c, dest)
+  if root == NoSymId or outlivesProc(c, root): return root
+  if not throughPointer(c, dest, {RefT}): return NoSymId
+  # Copying a ref into a let does not copy its pointee. Attribute the
+  # store to the original argument, not the local holding the copy.
+  for depth in 0 ..< 64:
+    let local = localInfoOf(c, root)
+    if isParamLike(local.kind): return root
+    if local.kind in {LetY, VarY} and sharesViews(local.typ):
+      # A copy of a ref parameter carries the whole parameter, unlike a
+      # fresh object whose individual fields merely borrow its data.
+      # The borrow set already follows reassignments and control-flow joins.
+      for b in c.p.flow.borrows.held:
+        if b.borrower == root and b.slots.len == 0:
+          let source = locRootSym(c, b.loc)
+          if source == NoSymId: continue
+          let origin = localInfoOf(c, source)
+          if (isParamLike(origin.kind) or outlivesProc(c, source)) and
+              sharesViews(origin.typ):
+            return source
+    if local.kind != LetY or cursorIsNil(local.val): break
+    root = locRootSym(c, local.val)
+    if root == NoSymId or outlivesProc(c, root): return root
+  result = NoSymId
+
+proc callValueType(c: var FirContext; n: Cursor): Cursor =
+  ## A `lent` or `var` result, e.g. a container's `[]`, can itself refer
+  ## to a view. Loading its value copies the view, not its elements.
+  result = getType(c.typeCache, n)
+  if result.typeKind in {LentT, MutT}: result = result.childCursor
 
 proc derivesView(c: var FirContext; n: Cursor): bool =
   ## A call whose result is a view, or holds one, made from its first
@@ -767,11 +898,194 @@ proc derivesView(c: var FirContext; n: Cursor): bool =
   if n.isTagLit and n.exprKind in CallKinds:
     if establishesBorrow(c, n):
       result = true
-    elif isViewType(getType(c.typeCache, n)):
+    else:
+      let ret = callValueType(c, n)
+      if not isViewType(ret) and not isViewRef(ret): return false
       var arg = n.childCursor
       skip arg # fn
-      result = arg.hasMore and toTypeImpl(getType(c.typeCache, arg)).typeKind notin
-        {PtrT, RefT, PointerT, CstringT}
+      # A `var` argument is passed under (haddr ...). Its synthetic pointer
+      # is not the raw pointer exception: the argument itself owns storage.
+      if arg.hasMore and arg.exprKind == HaddrX: arg = arg.childCursor
+      if arg.hasMore:
+        let source = toTypeImpl(getType(c.typeCache, arg))
+        result = source.typeKind notin {PtrT, RefT, PointerT, CstringT} or isViewRef(source)
+
+proc arrayBound(c: var FirContext; n: Cursor; res: var xint): bool
+
+proc borrowSlot(c: var FirContext; n: Cursor): BorrowSlot =
+  var key = n.childCursor
+  skip key # base
+  if n.exprKind in {DotX, DdotX}:
+    result = BorrowSlot(field: key.symId)
+  elif n.exprKind == TupatX:
+    result = BorrowSlot(index: key.intVal)
+  else:
+    # (arrat base index [hi [lo]]). Constructors count from zero even
+    # for arrays with a different lower bound.
+    result = BorrowSlot(index: -1)
+    var index = zero()
+    let known = arrayBound(c, key, index)
+    skip key
+    var hi = zero()
+    let bounded = not known and key.hasMore and arrayBound(c, key, hi)
+    if key.hasMore: skip key
+    var lo = zero()
+    if not key.hasMore or arrayBound(c, key, lo):
+      if known:
+        var err = false
+        let offset = asSigned(index - lo, err)
+        if not err and offset >= 0: result.index = offset
+      elif bounded and hi == lo:
+        # A successful store into a singleton replaces its only element.
+        result.index = 0
+
+const MaxViewSlots = 64
+
+type ViewField = tuple[slot: BorrowSlot, typ: Cursor]
+
+proc viewFields(c: var FirContext; typ: Cursor; slots: var seq[ViewField]): bool =
+  ## Collect possible view fields, including those of a base object. If a
+  ## layout is unknown, the caller must ignore even the fields found so far.
+  # The element storage of a seq is opaque. A field that holds the
+  # sequence is nevertheless a distinct slot of the enclosing value.
+  if varIsTheView(typ) or isSeqOfViews(typ): return false
+  var t = default(Cursor)
+  if not typeBody(c, typ, t): return false
+  if t.typeKind == DistinctT: return viewFields(c, t.childCursor, slots)
+  if t.typeKind == ArrayT:
+    # Use the same zero-based offsets as constructors and `borrowSlot`.
+    # A large or unknown length must not expand into one entry per element.
+    var err = false
+    let count = asSigned(getArrayLen(t), err)
+    if err or count < 0 or count > MaxViewSlots: return false
+    let elem = t.childCursor
+    if borrowsByValue(elem):
+      for i in 0'i64 ..< count: slots.add (BorrowSlot(index: i), elem)
+    return true
+  if t.typeKind notin {ObjectT, TupleT}: return false
+  var f = sub(t)
+  if t.typeKind == ObjectT:
+    if not f.isDotToken and not viewFields(c, f, slots): return false
+    skip f
+  var index = 0'i64
+  while f.hasMore:
+    if t.typeKind == TupleT:
+      let elem = getTupleFieldType(f)
+      # A tuple can retain element references alongside view descriptors.
+      # Rebinding one descriptor must not release a sibling's reference.
+      if borrowsFrameParam(elem):
+        slots.add (BorrowSlot(index: index), elem)
+    elif isLocal(f.symKind):
+      let field = asLocal(f)
+      if borrowsByValue(field.typ): slots.add (BorrowSlot(field: field.name.symId), field.typ)
+    else:
+      return false # case or conditional fields
+    skip f
+    inc index
+  result = true
+
+proc addViewPaths(c: var FirContext; typ: Cursor;
+                  paths: var seq[seq[BorrowSlot]]; remaining: var int) =
+  ## A small nested holder can be fully rebound one leaf at a time.
+  ## Bound the whole walk, even for arrays of arrays. An unknown or
+  ## large subtree is represented by its enclosing field alone.
+  if remaining == 0: return
+  var fields: seq[ViewField] = @[]
+  if not viewFields(c, typ, fields) or fields.len > remaining: return
+  dec remaining, fields.len
+  for field in fields:
+    let first = paths.len
+    addViewPaths(c, field.typ, paths, remaining)
+    if paths.len == first:
+      paths.add @[field.slot]
+    else:
+      for i in first ..< paths.len: paths[i].add field.slot
+
+proc viewPaths(c: var FirContext; typ: Cursor): seq[seq[BorrowSlot]] =
+  result = @[]
+  var remaining = MaxViewSlots
+  addViewPaths(c, typ, result, remaining)
+
+proc markResultSlots(c: var FirContext; value: Cursor;
+                     dest: var seq[BorrowInfo]; first: int) =
+  ## The body of a view-returning routine is opaque. For an ordinary
+  ## holder any of its view fields may carry the borrow. Replacing all of
+  ## them releases it. Keep explicit borrows and unknown layouts opaque.
+  if establishesBorrow(c, value): return
+  var typ = callValueType(c, value)
+  if isViewRef(typ):
+    # A whole ref parameter can be forwarded unchanged. Keep that
+    # identity for escapingStoreRoot even when its fields are replaced.
+    for i in first ..< dest.len:
+      let source = locRoot(c, dest[i].loc, true)
+      if source.isSymbol and sharesViews(getType(c.typeCache, source)):
+        return
+    typ = typ.childCursor
+  let paths = viewPaths(c, typ)
+  if paths.len > 0:
+    let stop = dest.len
+    for i in first ..< stop:
+      for j in 1 ..< paths.len:
+        var extra = dest[i]
+        extra.slots = paths[j]
+        dest.add extra
+      dest[i].slots = paths[0]
+
+proc mergeViewSources(dest: var seq[BorrowInfo]; first: int) =
+  ## When a call forgets its argument's shape, the same borrow from
+  ## several slots becomes one. Otherwise successive calls returning
+  ## pairs would double the number of entries at every step.
+  if dest.len <= first + 1: return
+  var seen = initHashSet[(int, SymId, bool)]()
+  var keep = first
+  for i in first ..< dest.len:
+    if not seen.containsOrIncl((toUniqueId(dest[i].loc), dest[i].borrower, dest[i].incoming)):
+      if keep != i: dest[keep] = dest[i]
+      inc keep
+  dest.setLen keep
+
+proc systemInstance(decl: Cursor; name: string): bool =
+  result = systemInstanceName(decl) == name
+
+proc isSystemSwap(typ: Cursor): bool =
+  if typ.typeKind != FuncT: return false
+  let origin = asRoutine(typ).typevars
+  result = origin.typeKind == AtT and origin.childCursor.isSymbol and
+    pool.symString(origin.childCursor.symId) == "swap.0." & SystemModuleSuffix
+
+proc liftedTransfer(c: var FirContext): bool =
+  ## The caller's assignment is checked, not the generated hook behind it.
+  if not c.p.inHook: return false
+  let decl = asRoutine(c.p.currentProcStart)
+  let name = pool.symBasename(decl.name.symId)
+  result = hasPragma(decl.pragmas, LiftedP) and
+    (name.startsWith("=sink") or name.startsWith("=copy"))
+
+proc followArrayElements(c: var FirContext; item: Cursor;
+                         sources: var seq[BorrowInfo]; first: int; inLoop = false)
+
+iterator constructorItems(value: Cursor): tuple[val: Cursor, slot: BorrowSlot] {.sideEffect.} =
+  var n = value.childCursor
+  skip n # type
+  var index = 0'i64
+  while n.hasMore:
+    var v = n
+    var slot = BorrowSlot(index: index)
+    if v.substructureKind == KvU:
+      v = v.childCursor
+      if value.exprKind in {OconstrX, NewobjX}: slot = BorrowSlot(field: v.symId)
+      skip v # the field
+    yield (v, slot)
+    inc index
+    skip n
+
+proc readArrayElement(c: var FirContext; n: Cursor; dest: var seq[BorrowInfo]): bool
+
+proc loadsRefs(c: var FirContext; n: Cursor): bool =
+  ## `rs[i]` copies the ref out of its slot. The object stays alive when
+  ## the seq moves or drops its elements.
+  systemInstance(getType(c.typeCache, n.childCursor), "[]") and
+    not isViewType(callValueType(c, n)) and sharesViews(callValueType(c, n))
 
 proc borrowsCarriedBy(c: var FirContext; value: Cursor;
                       dest: var seq[BorrowInfo]) =
@@ -783,37 +1097,145 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
   ## conversion stores (`Reader(data: toOpenArray(a))`, `D(toOpenArray(a))`).
   let s = extractSymId(value)
   if s != NoSymId:
-    for b in c.p.flow.borrows:
-      if b.borrower == s:
-        dest.add b
+    for b in c.p.flow.borrows.carriedBy(s):
+      dest.add b
+    let local = getLocalInfo(c.typeCache, s)
     if s in c.p.inlineVars:
       let init = c.p.inlineVars.getOrQuit(s)
+      let first = dest.len
       borrowsCarriedBy(c, init, dest)
+      # Keep the first temp that captured a view. A later argument may
+      # have written its source before the call finally reads the temp.
+      for i in first ..< dest.len:
+        if dest[i].borrower == NoSymId: dest[i].borrower = s
+    elif isParamLike(local.kind) or local.crossedProc > 0 or
+        (not pool.symIsLocal(s) and borrowMode(c, value) == IsBorrowableFromGlobal):
+      # Parameters, captures and mutable globals have no initializer here.
+      # A copy can still be sliced, returned or stored elsewhere.
+      let typ = skipModifier(getType(c.typeCache, value))
+      # The generated sink or copy moves dest into old, replaces dest, then
+      # destroys old. The transfer does not create a borrow of dest.
+      if borrowsByValue(typ) and not liftedTransfer(c):
+        # The bitwise transfer in system.swap is checked at its call,
+        # where the actual owners of both arguments are known.
+        if not (isParamLike(local.kind) and isSystemSwap(c.p.currentProcStart)):
+          dest.add BorrowInfo(incoming: true, loc: value, info: value.info)
+  elif value.exprKind in CallKinds + {DotX, TupatX, ArratX} and
+      readArrayElement(c, value, dest):
+    discard
   elif derivesView(c, value):
-    dest.add BorrowInfo(loc: value, info: value.info)
+    let first = dest.len
+    var arg = value.childCursor
+    skip arg # fn
+    if arg.hasMore and arg.exprKind == HaddrX: arg = arg.childCursor
+    let root = if arg.hasMore: locRoot(c, arg, true) else: arg
+    var descriptor = false
+    if arg.hasMore:
+      let typ = skipModifier(getType(c.typeCache, arg))
+      # Loading an openArray element copies the descriptor. Only
+      # the elements it points to need to outlive the copy.
+      descriptor = isArrayView(typ) or
+        (isViewRef(typ) and isViewRef(callValueType(c, value))) or
+        loadsRefs(c, value) or
+        (copiesArrayDescriptor(typ, callValueType(c, value)) and not establishesBorrow(c, value))
+    let temporary = root.isSymbol and root.symId in c.p.inlineVars and
+      not descriptor and isViewType(getType(c.typeCache, root))
+    if arg.hasMore and (descriptor or
+        temporary or root.exprKind in {OconstrX, NewobjX, TupconstrX, AconstrX}):
+      # Re-slicing a descriptor keeps its backing storage. An anonymous
+      # holder like `get(Reader(data: toOpenArray(s)))` has no variable
+      # to borrow either. Follow the views it carries back to their owners.
+      borrowsCarriedBy(c, arg, dest)
+      if isArrayView(skipModifier(getType(c.typeCache, arg)), viewElementsOnly = true) and
+          not establishesBorrow(c, value):
+        followArrayElements(c, callValueType(c, value), dest, first)
+      mergeViewSources(dest, first)
+      for i in first ..< dest.len:
+        dest[i].info = value.info
+        dest[i].slots.setLen 0 # the result need not have the argument's shape
+    # The callee may also borrow the temporary's own storage. It can
+    # die before any of the views it carries.
+    if dest.len == first or temporary:
+      dest.add BorrowInfo(loc: value, info: value.info)
+    markResultSlots(c, value, dest, first)
   elif value.isTagLit:
     # a borrow a part of the value carries is reported at the whole value,
     # like any other
     let first = dest.len
     case value.exprKind
+    of CallKinds:
+      if ownsViews(callValueType(c, value)):
+        # The result owns its buffer. Its elements can copy descriptors
+        # from arguments, e.g. @arrayOfViews or newSeqOf(n, view).
+        var arg = value.childCursor
+        skip arg # callee
+        if arg.hasMore and seqViewsBorrowFirst(c, value) and not loadsRefs(c, value):
+          dest.add BorrowInfo(loc: value, info: value.info)
+        while arg.hasMore:
+          # A var argument passes the address of the collection.
+          let source = if arg.exprKind == HaddrX: arg.childCursor else: arg
+          if canCarryBorrow(c, source):
+            let start = dest.len
+            borrowsCarriedBy(c, source, dest)
+            if isArrayView(skipModifier(getType(c.typeCache, source)), viewElementsOnly = true):
+              followArrayElements(c, callValueType(c, value), dest, start)
+          skip arg
+        mergeViewSources(dest, first)
+        for i in first ..< dest.len: dest[i].slots.setLen 0
     of HconvX, ConvX, DconvX:
       var n = value.childCursor
       skip n # type
       borrowsCarriedBy(c, n, dest)
-    of OconstrX, TupconstrX, AconstrX:
-      var n = value.childCursor
-      skip n # type
-      while n.hasMore:
-        var v = n
-        if v.substructureKind == KvU:
-          v = v.childCursor
-          skip v # the field
+    of BaseobjX:
+      # A base object copy keeps inherited fields, not the fields added by
+      # the derived object. Keep opaque borrows when no field is known.
+      var source: seq[BorrowInfo] = @[]
+      borrowsCarriedBy(c, locInner(c, value, true), source)
+      var base = default(Cursor)
+      let known = typeBody(c, value.childCursor, base) and base.typeKind == ObjectT
+      for b in source:
+        if not known or b.slots.len == 0 or b.slots[^1].field == NoSymId or
+            not cursorIsNil(lookupField(c.typeCache, base, b.slots[^1].field)):
+          dest.add b
+    of DerefX:
+      if derefsPointer(c, value, {RefT}):
+        borrowsCarriedBy(c, value.childCursor, dest)
+    of DotX, DdotX, TupatX, ArratX:
+      if value.exprKind == DdotX and not derefsPointer(c, value, {RefT}): return
+      borrowsCarriedBy(c, value.childCursor, dest)
+      projectBorrows(dest, first, [borrowSlot(c, value)])
+      # A view selected directly from an incoming holder borrows that
+      # field. Other fields of a `var` parameter remain writable.
+      var base = value.childCursor
+      while base.exprKind in {BaseobjX, DconvX}: base = locInner(c, base, true)
+      for i in first ..< dest.len:
+        if toUniqueId(dest[i].loc) == toUniqueId(base):
+          dest[i].loc = value
+    of OconstrX, NewobjX, TupconstrX, AconstrX:
+      for v, slot in constructorItems(value):
         if canCarryBorrow(c, v):
+          let start = dest.len
           borrowsCarriedBy(c, v, dest)
-        skip n
+          for i in start ..< dest.len: dest[i].slots.add slot
     else:
       discard
     for i in first ..< dest.len: dest[i].info = value.info
+
+proc followArrayElements(c: var FirContext; item: Cursor;
+                         sources: var seq[BorrowInfo]; first: int; inLoop = false) =
+  ## Reading a descriptor through a slice copies the descriptor.
+  ## The result keeps its referent. The iterator also needs the original
+  ## slice until it finishes traversing the buffer.
+  let stop = sources.len
+  for i in first ..< stop:
+    let storage = nextSelector(c, sources[i].loc, true)
+    if (storage.isSymbol or isSelector(storage)) and
+        copiesArrayDescriptor(skipModifier(getType(c.typeCache, storage)), item):
+      let start = sources.len
+      borrowsCarriedBy(c, storage, sources)
+      if sources.len > start:
+        if inLoop: sources[i].loopOnly = true
+        else: sources[i] = sources.pop()
 
 proc borrowsCarriedBy(c: var FirContext; value: Cursor): seq[BorrowInfo] =
   result = @[]
@@ -825,36 +1247,74 @@ proc borrowedName(c: var FirContext; root: SymId): string =
   if root in c.p.inlineVars: "a temporary"
   else: "'" & asNimCode(root) & "'"
 
-proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor) =
+proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
+                            carried: openArray[BorrowInfo]; target = NoSymId;
+                            rawStore = false) =
   ## A borrow must not outlive what it borrows from. `g = toOpenArray(a)` for a
   ## local `a` leaves `g` pointing into a dead frame, which no amount of
   ## mutation checking downstream can catch — by then the owner is gone.
-  if not canCarryBorrow(c, value): return
-  for b in borrowsCarriedBy(c, value):
+  for b in carried:
     let root = locRootSym(c, b.loc)
-    if borrowMode(c, b.loc) == IsBorrowable and diesWithProc(c, root):
+    let mode = borrowMode(c, b.loc)
+    if mode.isTracked and target != NoSymId and getLocalInfo(c.typeCache, target).crossedProc > 0:
+      # The hidden environment argument cannot tell the caller which
+      # owner the closure transferred to a captured variable.
+      buildErr c, value.info, "cannot store a borrow of " & borrowedName(c, root) &
+        " in captured variable " & borrowedName(c, target)
+      break
+    if mode == IsBorrowableFromGlobal and target != NoSymId and
+        isParamLike(localInfoOf(c, target).kind):
+      # As with a result, the caller would get a view without knowing
+      # which mutable global it must leave alone.
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc; cannot store a mutable global's borrow through a parameter"
+      break
+    if mode != IsBorrowable: continue
+    if getLocalInfo(c.typeCache, root).crossedProc > 0:
+      # Even a direct call cannot derive its result from a hidden capture:
+      # the caller attributes a returned view to the first argument.
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc through a closure's environment"
+      break
+    if diesWithProc(c, root, b.loc):
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
         " escapes the proc; it does not live long enough"
       break
+    # Only a returned view communicates a borrow to the caller. Storing a
+    # parameter's view in a global or through another parameter loses that
+    # connection. Copying a view within its holder (or by a type-bound
+    # copy/sink hook, whose caller tracks the transfer) adds no new source.
+    if target != NoSymId and target != c.p.resultSym and
+        isParamLike(localInfoOf(c, root).kind):
+      if liftedTransfer(c): continue # `dest = =dup(src)`
+      if b.loc.exprKind notin CallKinds:
+        if target == root: continue
+        if isParamLike(localInfoOf(c, target).kind):
+          # A sink can transfer a descriptor into raw element storage,
+          # e.g. seq.add writes s.data[i]. This does not rebind s itself.
+          if c.p.inHook or (rawStore and localInfoOf(c, root).typ.typeKind == SinkT):
+            continue
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc; a parameter borrow can only escape via the result"
+      break
 
-proc checkResultBorrow(c: var FirContext; value: Cursor) =
+proc checkResultBorrow(c: var FirContext; value: Cursor;
+                       carried: openArray[BorrowInfo]) =
   ## A view the routine returns may only borrow from its first parameter — the
   ## rule `var T` results follow, and the one parameter the calling convention
   ## guarantees to be the caller's own storage (`firstParamPassedByRef`). Any
   ## other parameter can be a copy that dies with the call: a short `string`
   ## keeps its characters inline (#2837).
-  if canCarryBorrow(c, value):
-    for b in borrowsCarriedBy(c, value):
-      let root = locRootSym(c, b.loc)
-      if root in c.p.laterParams and borrowMode(c, b.loc) == IsBorrowable:
-        buildErr c, value.info, "borrow of " & borrowedName(c, root) &
-          " escapes the proc; a returned view can only borrow from the first parameter"
-        break
-
-proc checkEscapingBorrow(c: var FirContext; value: Cursor; destRoot: SymId) =
-  if destRoot != NoSymId and outlivesProc(c, destRoot):
-    checkBorrowOutlivesProc(c, value)
-    if destRoot == c.p.resultSym: checkResultBorrow(c, value)
+  for b in carried:
+    let root = locRootSym(c, b.loc)
+    let mode = borrowMode(c, b.loc)
+    # A mutable global outlives this proc, but the caller cannot tell
+    # that reassigning it would invalidate a returned view.
+    if mode == IsBorrowableFromGlobal or
+        (root in c.p.laterParams and mode == IsBorrowable):
+      buildErr c, value.info, "borrow of " & borrowedName(c, root) &
+        " escapes the proc; a returned view can only borrow from the first parameter"
+      break
 
 func endBorrow(c: var FirContext; sym: SymId) =
   c.p.flow.borrows.endBorrowsOf sym
@@ -1602,27 +2062,13 @@ proc routineSplits(c: var FirContext; s: SymId): bool =
     if result: c.splitRoutines.incl s
     else: c.notSplit.incl s
 
-proc matchAccessor(decl: Cursor; param: var SymId; value: var Cursor;
-                   temps: var seq[(SymId, Cursor)]): bool =
-  ## Recognize a *transparent accessor*: a one-parameter routine whose body is
-  ## nothing but `result = <expr>`, which is exactly what sem produces for
-  ## `func len[T](s: seq[T]): int = s.len`. The same `(asgn dest value)` shape
-  ## is read from the Final IR and, for an imported routine, from the module's
-  ## interface.
-  result = false
-  if not isRoutine(decl.symKind): return false
-  let r = asRoutine(decl, SkipInclBody)
-  if cursorIsNil(r.params) or not r.params.isParamsTag: return false
-  var p = r.params
-  p = sub(p)
-  if not p.hasMore: return false
-  let first = takeLocal(p, SkipFinalParRi)
-  if p.hasMore: return false          # more than one parameter
-  if first.typ.typeKind in {OutT, MutT}: return false
-  if cursorIsNil(r.body) or r.body.stmtKind != StmtsS: return false
+proc resultExpression(body: Cursor; value: var Cursor;
+                      temps: var seq[(SymId, Cursor)]): bool =
+  ## Read a single assignment to the result, with optional inline temps.
+  if cursorIsNil(body) or body.stmtKind != StmtsS: return false
   var resultSym = NoSymId
   var val = default(Cursor)
-  var b = r.body
+  var b = body
   b = sub(b)
   while b.hasMore:
     if b.symKind == ResultY:
@@ -1654,9 +2100,28 @@ proc matchAccessor(decl: Cursor; param: var SymId; value: var Cursor;
     else:
       return false
   if cursorIsNil(val): return false
-  param = first.name.symId
   value = val
   result = true
+
+proc matchAccessor(decl: Cursor; param: var SymId; value: var Cursor;
+                   temps: var seq[(SymId, Cursor)]): bool =
+  ## Recognize a *transparent accessor*: a one-parameter routine whose body is
+  ## nothing but `result = <expr>`, which is exactly what sem produces for
+  ## `func len[T](s: seq[T]): int = s.len`. The same `(asgn dest value)` shape
+  ## is read from the Final IR and, for an imported routine, from the module's
+  ## interface.
+  result = false
+  if not isRoutine(decl.symKind): return false
+  let r = asRoutine(decl, SkipInclBody)
+  if cursorIsNil(r.params) or not r.params.isParamsTag: return false
+  var p = r.params
+  p = sub(p)
+  if not p.hasMore: return false
+  let first = takeLocal(p, SkipFinalParRi)
+  if p.hasMore: return false          # more than one parameter
+  if first.typ.typeKind in {OutT, MutT}: return false
+  result = resultExpression(r.body, value, temps)
+  if result: param = first.name.symId
 
 proc accessorValue(a: AccessorInfo; buf: var TokenBuf): Cursor =
   ## `a.value` in terms of `a.param` alone: every temp it names, and every temp
@@ -4635,16 +5100,19 @@ const
                       PlussetX, MinussetX, MulsetX, XorsetX, EqsetX, LesetX,
                       LtsetX, InsetX, SuccX, PredX}
     ## `(op T a b)`: `and` and `or` are control flow by now
+  ConstructorOps = {OconstrX, NewobjX, AconstrX, TupconstrX, SetconstrX}
+    ## `(op T a b)` too, where `a` can be a `(kv field value)`
 
-proc checkHoistedArgs(c: var FirContext; args: Cursor)
+proc checkHoistedArgs(c: var FirContext; args: Cursor; copiesViews = false)
 
 proc checkHoistedOperands(c: var FirContext; n: Cursor) =
-  ## `s[0] + clear(s)`: operands are hoisted like the arguments of a call.
-  if n.exprKind in BuiltinBinaryOps and
+  ## `s[0] + clear(s)`, `(s[0], clear(s))`: operands and the values of a
+  ## constructor are hoisted like the arguments of a call.
+  if n.exprKind in BuiltinBinaryOps + ConstructorOps and
       not c.features.contains(LenientAliasingFeature):
     var operands = n.childCursor
     skip operands # the type
-    checkHoistedArgs c, operands
+    checkHoistedArgs c, operands, copiesViews = n.exprKind in ConstructorOps
 
 proc checkHoistedCondition(c: var FirContext; n: Cursor) =
   ## `translateCond` reads a comparison as a fact, so not every operator in a
@@ -4656,13 +5124,58 @@ proc checkHoistedCondition(c: var FirContext; n: Cursor) =
       checkHoistedCondition c, r
       skip r
 
+func borrowedParameter(x: LocalInfo): bool =
+  isParamLike(x.kind) and x.typ.typeKind in {MutT, OutT, LentT, VarargsT}
+
+proc noteBorrowCapture(c: var FirContext; symId: SymId; x: LocalInfo) =
+  if x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY, ParamY} and
+      (borrowedParameter(x) or borrowsByValue(x.typ)):
+    c.p.captures.add ViewCapture(routine: c.p.currentProcStart.childCursor.symId,
+                                 view: symId, levels: x.crossedProc)
+
+proc noteHiddenView(c: var FirContext; conv: Cursor) =
+  ## The type decides whether a value is checked for borrows. A `ref` to a
+  ## base object does not tell that the object has a view.
+  if c.p.inHook: return
+  let typ = getType(c.typeCache, conv)
+  if typ.typeKind != RefT or isViewRef(typ): return
+  let source = locInner(c, conv, true)
+  if not isViewRef(skipModifier(getType(c.typeCache, source))): return
+  for b in borrowsCarriedBy(c, source):
+    if borrowMode(c, b.loc).isTracked:
+      c.p.hiddenViews.add (conv, b.loc)
+      break
+
+proc noteHiddenViews(c: var FirContext; n: Cursor) =
+  if n.exprKind == BaseobjX:
+    noteHiddenView(c, n)
+  elif n.exprKind in {OconstrX, NewobjX, TupconstrX, AconstrX}:
+    # `traverseExpr` does not visit the parts of a constructor.
+    for item, slot in constructorItems(n): noteHiddenViews(c, item)
+
+proc allowHiddenView(c: var FirContext; arg: Cursor) =
+  ## The callee only reads the object, so the borrow stays with the caller.
+  var i = 0
+  while i < c.p.hiddenViews.len:
+    if toUniqueId(c.p.hiddenViews[i].conv) == toUniqueId(arg): c.p.hiddenViews.del i
+    else: inc i
+
+proc reportHiddenViews(c: var FirContext) =
+  let hidden = c.p.hiddenViews
+  c.p.hiddenViews.setLen 0
+  for h in hidden:
+    buildErr c, h.conv.info, "cannot convert to '" & typeToString(getType(c.typeCache, h.conv)) &
+      "': that type hides the borrow of " & borrowedName(c, locRootSym(c, h.source))
+
 proc traverseExpr(c: var FirContext; pc: var Cursor; call: var CallContext) =
   let start = pc
+  noteHiddenViews(c, pc)
   case pc.kind
   of Symbol:
     checkSharedAccess c, pc
     let symId = pc.symId
     let x = getLocalInfo(c.typeCache, symId)
+    if x.crossedProc > 0: noteBorrowCapture(c, symId, x)
     if x.kind in {VarY, LetY, CursorY, PatternvarY, ResultY}:
       if c.p.tr.live and not isInitialized(c, symId):
         buildErr(c, pc.info, "cannot prove that " & asNimCode(pc) & " has been initialized")
@@ -4746,17 +5259,26 @@ type
     amByPointer     ## immutable, but the callee reads it through a pointer
     amForwardedMut  ## a `var` parameter passed on to a `var`/`out` formal
 
-proc collectHoistedReads(c: var FirContext; n: Cursor; dest: var seq[Cursor]) =
+proc collectHoistedReads(c: var FirContext; n: Cursor; dest: var seq[Cursor];
+                         copiesViews: bool) =
   ## The locations the argument `n` reads through inline temps: their addresses
-  ## were taken before the later arguments were evaluated.
+  ## were taken before the later arguments were evaluated. A constructor only
+  ## copies a view (`copiesViews`): what it points into is read by who uses the
+  ## element, and is checked there.
   if borrowMode(c, n, follow = false) == HasAddr:
     discard "`addr` is unchecked"
   elif readsInlineTemp(c, n):
-    dest.add n
+    # A temporary of a lent or var type is an address, so it is read here.
+    var copied = false
+    if copiesViews and n.isSymbol:
+      let typ = getType(c.typeCache, n)
+      copied = typ.typeKind notin {LentT, MutT, OutT} and carriesViews(typ)
+    if not copied: dest.add n
   elif n.isTagLit:
     var r = n.childCursor
     while r.hasMore:
-      collectHoistedReads(c, r, dest)
+      # `x.data[0]` reads through the view `x`, it does not copy it
+      collectHoistedReads(c, r, dest, copiesViews and n.exprKind in ConstructorOps + {KvX})
       skip r
 
 proc writtenSince(c: var FirContext; loc: Cursor; dest: var seq[Cursor]) =
@@ -4766,34 +5288,87 @@ proc writtenSince(c: var FirContext; loc: Cursor; dest: var seq[Cursor]) =
   while not cursorIsNil(r):
     if r.isSymbol and r.symId in c.p.tempStart:
       for i in c.p.tempStart.getOrQuit(r.symId) ..< c.p.writes.len:
-        dest.add c.p.writes[i]
+        if c.p.writes[i].kind == DirectWrite: dest.add c.p.writes[i].loc
       break
     r = locInner(c, r, false)
 
-proc checkHoistedArgs(c: var FirContext; args: Cursor) =
+proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
+  ## Check the actual sources a view carries, including through a call
+  ## or a projection. The temp's own storage may still be untouched.
+  for b in carried:
+    if b.borrower in c.p.tempStart and borrowMode(c, b.loc).isTracked:
+      for i in c.p.tempStart.getOrQuit(b.borrower) ..< c.p.writes.len:
+        let w = c.p.writes[i]
+        if w.kind == ElementStore: continue # the array's storage did not move
+        if overlaps(c, w.loc, true, b.loc, true):
+          # A new local or constructor element can copy its value. A
+          # direct sink argument is subject to the assignment rule.
+          if w.kind == OwningRead:
+            c.dupReads.incl cursorToPosition(c.root, w.loc)
+            continue
+          let action = if w.kind == SinkArgument: "passed to a 'sink' parameter" else: "mutated"
+          buildErr c, w.loc.info, "'" & asNimCode(locRootSym(c, w.loc)) &
+            "' is borrowed and cannot be " & action
+          return true
+  result = false
+
+proc borrowsForStore(c: var FirContext; value: Cursor): seq[BorrowInfo] =
+  ## In a constructor like `(wrap(a), push(a))` the first element
+  ## can be invalidated before the tuple is stored. Calls already check
+  ## their arguments in `checkHoistedArgs`.
+  result = borrowsCarriedBy(c, value)
+  if value.exprKind notin CallKinds and LenientAliasingFeature notin c.features:
+    discard invalidatedView(c, result)
+
+proc viewReadThrough(c: var FirContext; n: Cursor): seq[BorrowInfo] =
+  ## The borrows of the view that the location `n` lies behind, as `data` in
+  ## `reader(s).data[0]`. The location is rooted at the view, not at `s`. One
+  ## that holds a view itself is copied; `invalidatedView` checks those.
+  result = @[]
+  if carriesViews(skipModifier(getType(c.typeCache, n))): return
+  var r = locInner(c, n, true)
+  var guard = 0
+  while not cursorIsNil(r) and guard < 64:
+    if carriesViews(skipModifier(getType(c.typeCache, r))):
+      return borrowsCarriedBy(c, r)
+    r = locInner(c, r, true)
+    inc guard
+
+proc checkHoistedArgs(c: var FirContext; args: Cursor; copiesViews = false) =
   ## `show(s[0], clear(s))` is lowered to `x = s[0]; y = clear(s); show(x[], y)`:
   ## nothing evaluated between the declaration of `x` and the call that reads it
   ## may write what `x` points into. `args` can be the operands of a builtin
   ## operator, too. The counterpart of `checkDestAliasesValue`.
+  if c.p.writes.len == 0: return
   var reads: seq[Cursor] = @[]
   var n = args
   while n.hasMore:
-    collectHoistedReads(c, n, reads)
+    let first = reads.len
+    collectHoistedReads(c, n, reads, copiesViews)
+    if reads.len > first and carriesViews(skipModifier(getType(c.typeCache, n))) and
+        invalidatedView(c, borrowsCarriedBy(c, n)):
+      reads.setLen first # already reported for this argument
     skip n
   for r in reads:
     var written: seq[Cursor] = @[]
     writtenSince c, r, written
+    let behind = if written.len > 0: viewReadThrough(c, r) else: @[]
     for w in written:
-      if overlaps(c, w, true, r, false):
+      var stale = overlaps(c, w, true, r, false)
+      for b in behind:
+        if not stale and not keepsIncoming(c, w, b):
+          stale = overlaps(c, w, true, b.loc, true)
+      if stale:
         buildErr c, w.info, "'" & asNimCode(locRootSym(c, w)) &
           "' is borrowed and cannot be mutated"
 
-proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode]) =
+proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
+                        captured: openArray[Cursor]; info: NifLineInfo) =
   ## `modes[i]` is how argument `i` is passed. A forwarded `var` parameter is
   ## already a location and so carries no `(haddr …)`: it is just as mutable
   ## as one that does. An argument past the formals counts as by pointer.
   var muts: seq[Cursor] = @[]
-  var imms: seq[Cursor] = @[]
+  var imms: seq[tuple[loc: Cursor, follow: bool]] = @[]
   var n = args
   var i = 0
   while n.hasMore:
@@ -4810,18 +5385,35 @@ proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode]) =
           "': path is not borrowable; use 'addr' to override or a temporary move"
       else:
         muts.add inner
-    elif mode == amByPointer:
-      # An inline temp passed by value is the callee's own copy, not the
-      # location it was hoisted from.
-      if borrowMode(c, n, follow = false).isTracked:
-        imms.add n
+    else:
+      if mode == amByPointer and borrowMode(c, n, follow = false).isTracked:
+        imms.add (n, false)
+      # A constructor or a hoisted result can carry views even when the
+      # argument itself is copied. Named locals already hold their borrows.
+      if (n.isTagLit or (n.isSymbol and n.symId in c.p.inlineVars)) and
+          carriesViews(skipModifier(getType(c.typeCache, n))):
+        for b in borrowsCarriedBy(c, n):
+          if borrowMode(c, b.loc).isTracked: imms.add (b.loc, true)
 
     skip n
     inc i
+  # A closure can also reach a mutable location through its environment.
+  # Several writes through one environment need not be disjoint.
+  for path in captured:
+    for arg in imms:
+      if overlaps(c, path, true, arg.loc, arg.follow):
+        buildErr c, info, "closure writes to '" & asNimCode(locRootSym(c, path)) &
+          "' which aliases an immutable argument"
+        return
+    for arg in muts:
+      if overlaps(c, path, true, arg, true):
+        buildErr c, info, "closure writes to '" & asNimCode(locRootSym(c, path)) &
+          "' which aliases a mutable argument"
+        return
   # Check aliasing: a mutable argument must not overlap with any other argument:
   for i in 0 ..< muts.len:
-    for j in 0 ..< imms.len:
-      if overlaps(c, muts[i], true, imms[j], false):
+    for arg in imms:
+      if overlaps(c, muts[i], true, arg.loc, arg.follow):
         buildErr c, muts[i].info, "mutable argument aliases with immutable parameter"
         break
   # Mutable argument must not overlap with any other mutable argument:
@@ -4898,17 +5490,77 @@ proc passedByPointer(c: var FirContext; param: Local; forced: bool): bool =
             passByConstRef(t, param.pragmas, c.bits div 8) or
             not ownsNoHeap(c, t, 0))
 
+proc cursorField(c: var FirContext; typ, field: Cursor): bool =
+  if not field.isSymbol: return false
+  let decl = lookupFieldDecl(c.typeCache, typ, field.symId)
+  result = not cursorIsNil(decl.typ) and hasPragma(decl.pragmas, CursorP)
+
+proc cursorTarget(c: var FirContext; dest: Cursor): bool =
+  ## A cursor assignment is a non-owning bit copy, even for a type
+  ## which normally has a destructor.
+  if dest.isSymbol:
+    return dest.symId in c.p.cursorLocals
+  if dest.exprKind == DotX:
+    let obj = dest.childCursor
+    var field = obj
+    skip field
+    return cursorField(c, getType(c.typeCache, obj), field)
+  result = false
+
+const OwnerConstructors = {OconstrX, NewobjX, NewrefX, AconstrX, TupconstrX}
+
+proc preserveBorrowedOwner(c: var FirContext; value: Cursor; dest = default(Cursor);
+                           constructorOnly = false) =
+  ## The last direct read of a sequence need not be the last read of its
+  ## elements. Moving it into a new owner would let that owner invalidate
+  ## a live view. Make this particular copy explicit for the duplifier.
+  if c.p.noDestroy or (not c.p.hasViewTemp and c.p.flow.borrows.len == 0): return
+  var base = value
+  # Conversions can hide the last read of the same storage, including
+  # beneath a selection such as Box(alias).data. Copy only the result.
+  while base.exprKind in {DotX, TupatX, ArratX, DconvX, HconvX, ConvX, BaseobjX}:
+    base = locInner(c, base, false)
+  if base.exprKind in OwnerConstructors:
+    # Constructing a value can take ownership of any of its elements,
+    # even when the constructor is only an argument to another call.
+    let typ = base.childCursor
+    var e = typ
+    skip e
+    while e.hasMore:
+      if e.substructureKind == KvU:
+        var v = e.childCursor
+        if base.exprKind == TupconstrX or not cursorField(c, typ, v):
+          skip v
+          preserveBorrowedOwner(c, v)
+      else:
+        preserveBorrowedOwner(c, e)
+      skip e
+    return
+  if constructorOnly or not base.isSymbol: return
+  let local = getLocalInfo(c.typeCache, base.symId)
+  if local.kind notin {LetY, VarY} and
+      not (isParamLike(local.kind) and local.typ.typeKind == SinkT): return
+  if not cursorIsNil(dest) and cursorTarget(c, dest): return
+  if isTrivial(c.lifter[], skipModifier(getType(c.typeCache, value))): return
+  for b in c.p.flow.borrows.held:
+    if overlaps(c, value, true, b.loc, true):
+      c.dupReads.incl cursorToPosition(c.root, value)
+      return
+  # A hoisted view borrows only until it is used. At that use we know
+  # which of these possible moves actually overlap its lifetime.
+  if c.p.hasViewTemp: c.p.writes.add (value, OwningRead)
+
 proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
                    temps: seq[SymId]; held: bool) =
   ## Storing `value` or passing it to a `sink` parameter may move the locations
   ## it is built from: `comb(takeLent(x), (if c: q else: x))` while a hoisted
   ## call still borrows `x` (`temps`), or under a borrow `flow.borrows` holds
-  ## (`held`). A constructor's elements are checked only against `temps`: the
-  ## duplifier sees later reads of a held borrow and copies an element (#3051),
-  ## but not reads through a hoisted temp.
+  ## (`held`). A constructor element can be copied even in a sink argument
+  ## (#3051). `preserveBorrowedOwner` handles its views. A pending `lent`
+  ## or `var` temp still prevents the move here.
   if temps.len == 0 and not held:
     discard "nothing is borrowed by a hoisted call"
-  elif value.exprKind in {OconstrX, NewobjX, NewrefX, AconstrX, TupconstrX}:
+  elif value.exprKind in OwnerConstructors:
     var e = value.childCursor
     skip e # the type
     while e.hasMore:
@@ -4919,13 +5571,502 @@ proc checkMovedOut(c: var FirContext; value: Cursor; action: string;
       else:
         checkMovedOut c, e, action, temps, false
       skip e
-  elif value.exprKind in {DotX, TupatX, ArratX} and value.childCursor.exprKind in
-      {OconstrX, NewobjX, NewrefX, AconstrX, TupconstrX}: # `W(r: x).r`
+  elif value.exprKind in {DotX, TupatX, ArratX} and
+      value.childCursor.exprKind in OwnerConstructors: # `W(r: x).r`
     checkMovedOut c, value.childCursor, action, temps, false
   elif borrowMode(c, value).isTracked:
     let typ = getType(c.typeCache, value)
     if not isTrivial(c.lifter[], typ): # a bitwise copy moves nothing
       checkBorrowConflict(c, value, value.info, action, temps, held)
+      # A sink can destroy the storage before an earlier view argument
+      # is read, e.g. `show(toOpenArray(a), consume(a))`.
+      if held and not readsInlineTemp(c, value):
+        c.p.writes.add (value, SinkArgument)
+
+proc forgetBorrowFields(c: var FirContext; n: Cursor)
+proc forgetSharedBorrows(c: var FirContext; n: Cursor)
+proc shareRefs(c: var FirContext; dest: Cursor; origins: openArray[Cursor])
+proc refOrigins(c: var FirContext; value: Cursor): seq[Cursor]
+proc recordRaiseBorrows(c: var FirContext)
+proc storeThroughElements(c: var FirContext; view, value: Cursor;
+                          carried: openArray[BorrowInfo])
+proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[BorrowSlot];
+                       carried: openArray[BorrowInfo]): bool
+
+proc addClosureWrite(dest: var seq[BorrowInfo]; b: BorrowInfo) =
+  for old in dest:
+    if old.onCall == b.onCall and sameTrees(old.loc, b.loc) and old.slots == b.slots: return
+  dest.add b
+
+proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo])
+
+proc forwardedCallbacks(c: var FirContext; value, params, args: Cursor;
+                        dest: var seq[BorrowInfo]): bool =
+  ## Substitute actual callbacks into a simple result, preserving selectors
+  ## on either side of the call. Never look up a callee local in the caller.
+  if value.isSymbol:
+    var p = params.childCursor
+    var a = args
+    while p.hasMore and a.hasMore:
+      let param = takeLocal(p, SkipFinalParRi)
+      if param.name.symId == value.symId:
+        # The actual of a var parameter can still be an address here.
+        let source = if a.exprKind == HaddrX: a.childCursor else: a
+        closureBindings(c, source, dest)
+        return true
+      skip a
+    # A nested setter can store a sibling closure from this environment.
+    if value.symId in c.p.closureWrites or
+        (not pool.symIsLocal(value.symId) and isRoutine(getType(c.typeCache, value).symKind)):
+      closureBindings(c, value, dest)
+      return true
+  elif not value.isTagLit:
+    return true
+  else:
+    case value.exprKind
+    of ToClosureX, NilX: return true
+    of HderefX:
+      return forwardedCallbacks(c, value.childCursor, params, args, dest)
+    of OconstrX, TupconstrX, AconstrX:
+      for item, slot in constructorItems(value):
+        let first = dest.len
+        if not forwardedCallbacks(c, item, params, args, dest): return false
+        for i in first ..< dest.len: dest[i].slots.add slot
+      return true
+    of DotX, TupatX, ArratX:
+      let first = dest.len
+      if not forwardedCallbacks(c, value.childCursor, params, args, dest): return false
+      if first < dest.len: projectBorrows(dest, first, [borrowSlot(c, value)])
+      return true
+    else: discard
+  result = false
+
+proc fixedArrayElement(c: var FirContext; view, key: Cursor;
+                       storage: var Cursor; offset: var int64; reading = false;
+                       includeSeq = false; sliceBound = false): bool
+
+proc seqCallbackSlot(c: var FirContext; key: Cursor): BorrowSlot =
+  result = BorrowSlot(index: -1)
+  var index = zero()
+  if arrayBound(c, key, index):
+    var err = false
+    let pos = asSigned(index, err)
+    if not err and pos >= 0: result.index = pos
+
+proc unchangedDescriptor(c: var FirContext; view: Cursor; allowVar: bool): Cursor =
+  ## Writing through a mutable view changes an element. Rebinding the
+  ## descriptor itself, or taking its address, invalidates its initializer.
+  result = default(Cursor)
+  let local = getLocalInfo(c.typeCache, view.symId)
+  if local.kind == VarY and allowVar:
+    if view.symId notin c.p.callbackViewInits or c.loopDepth > 0 or
+        view.symId in c.p.aliased or local.crossedProc > 0: return
+    for i in 0 ..< c.p.writes.len:
+      let w = c.p.writes[i]
+      if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == view.symId:
+        return
+    result = c.p.callbackViewInits.getOrQuit(view.symId)
+  elif local.kind == LetY and isArrayView(local.typ):
+    result = local.val
+
+proc callbacksInSlice(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]): bool =
+  ## Resolve the two ends in the same index space as an individual read.
+  ## A dynamic index cannot reach a callback outside the resulting range.
+  var call = view
+  while call.isSymbol:
+    call = unchangedDescriptor(c, call, true)
+    if cursorIsNil(call): return false
+  if call.exprKind notin CallKinds: return false
+  var key = call.childCursor
+  if systemInstanceName(getType(c.typeCache, key)) notin ["toOpenArray", "toMutOpenArray"]:
+    return false
+  skip key
+  let input = if key.exprKind == HaddrX: key.childCursor else: key
+  skip key
+  var storage = default(Cursor)
+  var lo, hi = -1'i64
+  if not key.hasMore:
+    # Passing a MutOpenArray to an openArray parameter converts the
+    # descriptor, preserving the original slice bounds.
+    return isArrayView(skipModifier(getType(c.typeCache, input))) and
+      callbacksInSlice(c, input, dest)
+  if not fixedArrayElement(c, input, key, storage, lo,
+      reading = true, includeSeq = true, sliceBound = true): return false
+  skip key
+  if not key.hasMore or not fixedArrayElement(c, input, key, storage, hi,
+      reading = true, includeSeq = true, sliceBound = true): return false
+  let first = dest.len
+  closureBindings(c, storage, dest)
+  var keep = first
+  for i in first ..< dest.len:
+    if dest[i].slots.len > 0:
+      let pos = dest[i].slots[^1].index
+      if pos >= 0 and (pos < lo or pos > hi): continue
+    dest[keep] = dest[i]
+    inc keep
+  dest.setLen keep
+  result = true
+
+proc currentCallbackView(c: var FirContext; view: Cursor): Cursor =
+  ## Only the descriptor being read now can use the latest assignment.
+  ## A let that copied it earlier still refers to the previous storage.
+  result = view
+  if not view.isSymbol or c.p.callbackViews.len == 0 or c.loopDepth > 0 or
+      view.symId in c.p.aliased or getLocalInfo(c.typeCache, view.symId).crossedProc > 0:
+    return
+  for i in countdown(c.p.writes.high, 0):
+    let w = c.p.writes[i]
+    if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == view.symId:
+      if i in c.p.callbackViews: result = c.p.callbackViews.getOrQuit(i)
+      break
+
+proc callbacksInStorage(c: var FirContext; view: Cursor; dest: var seq[BorrowInfo]): bool =
+  ## A view can outlive an element overwrite. An unknown index can read
+  ## any current element of any of its possible backing containers.
+  result = false
+  if not isArrayView(skipModifier(getType(c.typeCache, view))): return false
+  if callbacksInSlice(c, currentCallbackView(c, view), dest): return true
+  for b in borrowsCarriedBy(c, view):
+    if not borrowMode(c, b.loc).isTracked: continue
+    let source = nextSelector(c, b.loc, true)
+    if not source.isSymbol and not isSelector(source): continue
+    let typ = skipModifier(getType(c.typeCache, source))
+    var body = default(Cursor)
+    if isSeqContainer(typ) or (typeBody(c, typ, body) and body.typeKind == ArrayT):
+      closureBindings(c, source, dest)
+      result = true
+
+proc indexedCallbacks(c: var FirContext; arg, key: Cursor; dest: var seq[BorrowInfo]) =
+  var storage = default(Cursor)
+  var offset = -1'i64
+  let first = dest.len
+  if fixedArrayElement(c, currentCallbackView(c, arg), key, storage, offset, reading = true, includeSeq = true):
+    closureBindings(c, storage, dest)
+  else:
+    # A backwards index with an unknown length must not be interpreted
+    # as an index from the beginning.
+    offset = -1
+    if not callbacksInStorage(c, arg, dest): closureBindings(c, arg, dest)
+  if first < dest.len:
+    projectBorrows(dest, first, [BorrowSlot(index: offset)])
+
+proc returnedCallbacks(c: var FirContext; call: Cursor; dest: var seq[BorrowInfo]) =
+  ## A routine that forwards a callback can be called long before the
+  ## resulting value is invoked. Snapshot the arguments at the first call.
+  let fn = call.childCursor
+  var arg = fn
+  skip arg
+  if not arg.hasMore: return
+  let typ = callValueType(c, call)
+  if typ.typeKind notin {ProctypeT, ItertypeT, TupleT, ArrayT, ObjectT, DistinctT} and
+      not typ.isSymbol: return
+  let decl = getType(c.typeCache, fn)
+  if toUniqueId(fn) in c.p.takenCallbacks:
+    for b in c.p.takenCallbacks.getOrQuit(toUniqueId(fn)): dest.add b
+    return
+  if systemInstance(decl, "@"):
+    closureBindings(c, arg, dest)
+    return
+  if systemInstance(decl, "[]") and getType(c.typeCache, call).typeKind in {MutT, LentT}:
+    var key = arg
+    skip key
+    if key.hasMore:
+      indexedCallbacks(c, arg, key, dest)
+      return
+  if isRoutine(decl.symKind):
+    let r = asRoutine(decl, SkipInclBody)
+    var value = default(Cursor)
+    var temps: seq[(SymId, Cursor)] = @[]
+    if r.params.isParamsTag and resultExpression(r.body, value, temps) and temps.len == 0:
+      let first = dest.len
+      if forwardedCallbacks(c, value, r.params, arg, dest): return
+      dest.setLen first
+  # An opaque result may keep any of the callbacks, including in a
+  # newly constructed closure. Don't assume it preserves field order.
+  let first = dest.len
+  while arg.hasMore:
+    if not callbacksInStorage(c, arg, dest): closureBindings(c, arg, dest)
+    skip arg
+  for i in first ..< dest.len: dest[i].slots.setLen 0
+
+proc closureBindings(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo]) =
+  if c.p.nested and (fn.isSymbol or fn.exprKind in {DotX, TupatX, ArratX}):
+    # Capture the selected location, not the current callback. A later
+    # assignment to the field must be visible when the closure runs.
+    let root = if fn.isSymbol: fn.symId else: locRootSym(c, fn, false)
+    if root != NoSymId and pool.symIsLocal(root):
+      let local = getLocalInfo(c.typeCache, root)
+      if local.crossedProc > 0 and local.kind == VarY:
+        let typ = if fn.isSymbol: local.typ else: getType(c.typeCache, fn, {SkipAliases})
+        if skipProcTypeToParams(typ).isParamsTag:
+          dest.add BorrowInfo(loc: fn, onCall: CallsOnCall)
+  if fn.isTagLit:
+    case fn.exprKind
+    of OconstrX, TupconstrX, AconstrX:
+      for item, slot in constructorItems(fn):
+        let first = dest.len
+        closureBindings(c, item, dest)
+        for i in first ..< dest.len: dest[i].slots.add slot
+    of DotX, TupatX, ArratX:
+      let first = dest.len
+      closureBindings(c, fn.childCursor, dest)
+      if first < dest.len: projectBorrows(dest, first, [borrowSlot(c, fn)])
+    of HderefX:
+      # The compiler can put a var result of [] in an inline temporary.
+      closureBindings(c, fn.childCursor, dest)
+    of HconvX, ConvX, DconvX, BaseobjX:
+      closureBindings(c, locInner(c, fn, true), dest)
+    of CallKinds:
+      returnedCallbacks(c, fn, dest)
+    else: discard
+  if not fn.isSymbol: return
+  if fn.symId in c.p.closureWrites:
+    for b in c.p.closureWrites.getOrQuit(fn.symId): dest.add b
+  for b in c.p.flow.borrows:
+    if b.onCall != NoCallEffect and b.borrower == fn.symId: dest.add b
+
+proc addInvocations(dest: var seq[BorrowInfo]; paths: openArray[BorrowInfo]) =
+  # Once the value reaches the call, any of its remaining callbacks
+  # may run. Several fields can hold the same one.
+  for path in paths:
+    var b = path
+    b.slots.setLen 0
+    addClosureWrite(dest, b)
+
+proc closureWritesOf(c: var FirContext; fn: Cursor; dest: var seq[BorrowInfo];
+                     throughView = false) =
+  var paths: seq[BorrowInfo] = @[]
+  if not throughView or not callbacksInStorage(c, fn, paths):
+    closureBindings(c, fn, paths)
+  addInvocations(dest, paths)
+
+proc saveCapturedCalls(c: var FirContext; b: BorrowInfo; dying: openArray[SymId];
+                          dest: var seq[BorrowInfo]) =
+  ## A closure can retain a mutable callback after the callback variable
+  ## leaves scope. Before its binding disappears, follow it to the writes
+  ## and to any callbacks whose variables are still in scope.
+  var queue = @[b]
+  var i = 0
+  while i < queue.len:
+    var effects: seq[BorrowInfo] = @[]
+    closureWritesOf(c, queue[i].loc, effects)
+    inc i
+    for other in effects:
+      if other.onCall == CallsOnCall and locRootSym(c, other.loc) in dying:
+        addClosureWrite(queue, other)
+      else:
+        var saved = other
+        saved.borrower = b.borrower
+        saved.slots = b.slots
+        dest.add saved
+
+proc bindClosure(c: var FirContext; name: SymId; paths: openArray[BorrowInfo];
+                 slots: openArray[BorrowSlot] = []; replace = true) =
+  if replace: c.p.flow.borrows.endBorrowsOf(name, slots, callsOnly = true)
+  for path in paths:
+    var b = path
+    b.borrower = name
+    for slot in slots: b.slots.add slot
+    c.p.flow.borrows.incl b
+
+proc forwardsSwap(decl: Cursor): bool
+proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool)
+proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool
+proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool)
+proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArray[Cursor]): bool
+
+func containsInvocation(n: Cursor): bool =
+  if not n.isTagLit or isRoutine(n.symKind): return false
+  if n.exprKind in CallKinds: return true
+  var child = n.childCursor
+  while child.hasMore:
+    if containsInvocation(child): return true
+    skip child
+  result = false
+
+proc callbackBody(decl: Cursor): Cursor =
+  ## An indirect or external call can invoke any of its callback arguments.
+  result = default(Cursor)
+  if decl.stmtKind notin {ProcS, FuncS, ConverterS}: return
+  let r = asRoutine(decl, SkipInclBody)
+  if cursorIsNil(r.body) or r.body.stmtKind notin {StmtsS, ScopeS}: return
+  for pragma in [MagicP, AssemblerP, ImportcP, ImportcppP, ImportjsP, RequiresP, EnsuresP]:
+    if hasPragma(r.pragmas, pragma): return
+  result = r.body
+
+proc canInvokeCallback(decl: Cursor): bool =
+  ## Constructing a closure does not run the body of the nested routine.
+  let body = callbackBody(decl)
+  result = cursorIsNil(body) or containsInvocation(body)
+
+proc callbackActual(params, args: Cursor; name: SymId): Cursor =
+  var formal = params.childCursor
+  var arg = args
+  while formal.hasMore and arg.hasMore:
+    let param = takeLocal(formal, SkipFinalParRi)
+    if param.name.symId == name:
+      if arg.exprKind == HaddrX: return arg.childCursor
+      return arg
+    skip arg
+  result = default(Cursor)
+
+proc indexedArgument(c: var FirContext; access, params, args: Cursor;
+                     paths: var seq[BorrowInfo]): bool =
+  ## Substitute the actual container before resolving the system indexer.
+  ## This also accounts for the offset of a slice passed to an openArray.
+  if access.exprKind notin CallKinds: return false
+  var p = access.childCursor
+  if not p.isSymbol or pool.symIsLocal(p.symId) or
+      not systemInstance(getType(c.typeCache, p), "[]"): return false
+  skip p
+  if not p.isSymbol: return false
+  let arg = callbackActual(params, args, p.symId)
+  if cursorIsNil(arg): return false
+  skip p
+  if not p.hasMore: return false
+  if p.isSymbol:
+    p = callbackActual(params, args, p.symId)
+    if cursorIsNil(p): return false
+  elif p.kind notin {IntLit, UIntLit} and p.exprKind != DconvX:
+    return false
+  indexedCallbacks(c, arg, p, paths)
+  result = true
+
+proc returnsElement(c: var FirContext; fn, decl, args: Cursor): bool =
+  ## A getter returns the selected callback without invoking it. Accept
+  ## only the index operation and the assignment to the routine result.
+  let body = callbackBody(decl)
+  if cursorIsNil(body): return false
+  var op = body.childCursor
+  if not op.hasMore or op.symKind != ResultY: return false
+  let target = takeLocal(op, SkipFinalParRi).name.symId
+  var temp = NoSymId
+  var access = default(Cursor)
+  if op.hasMore and op.symKind in {VarY, LetY}:
+    let local = takeLocal(op, SkipFinalParRi)
+    if not hasPragma(local.pragmas, InlineP): return false
+    temp = local.name.symId
+    access = local.val
+  if not op.hasMore or op.stmtKind != AsgnS: return false
+  var value = op.childCursor
+  if not value.isSymbol or value.symId != target: return false
+  skip value
+  if value.exprKind == HderefX: value = value.childCursor
+  if temp == NoSymId:
+    access = value
+  elif not value.isSymbol or value.symId != temp:
+    return false
+  skip op
+  if op.hasMore and op.stmtKind == RetS:
+    let ret = op.childCursor
+    if not ret.isSymbol or ret.symId != target: return false
+    skip op
+  if op.hasMore and op.finalIrKind == KillV: skip op
+  if op.hasMore: return false
+  var paths: seq[BorrowInfo] = @[]
+  if not indexedArgument(c, access, asRoutine(decl, SkipInclBody).params, args, paths):
+    return false
+  c.p.takenCallbacks[toUniqueId(fn)] = move paths
+  result = true
+
+proc invokesArgument(c: var FirContext; decl, args: Cursor; effects: var seq[BorrowInfo]): bool =
+  ## For a direct invocation, check the selected callback, including when
+  ## its containing object is passed by reference.
+  let body = callbackBody(decl)
+  if cursorIsNil(body): return false
+  var op = body.childCursor
+  var temp = NoSymId
+  var access = default(Cursor)
+  if op.hasMore and op.symKind in {VarY, LetY}:
+    let local = takeLocal(op, SkipFinalParRi)
+    if not hasPragma(local.pragmas, InlineP): return false
+    temp = local.name.symId
+    access = local.val
+  if not op.hasMore or op.exprKind notin CallKinds: return false
+  var arg = op.childCursor
+  let fn = arg
+  skip arg
+  if arg.hasMore: return false
+  skip op
+  if op.hasMore and op.finalIrKind == KillV: skip op
+  if op.hasMore: return false
+  let params = asRoutine(decl, SkipInclBody).params
+  var paths: seq[BorrowInfo] = @[]
+  if temp != NoSymId:
+    if fn.exprKind != HderefX or not fn.childCursor.isSymbol or fn.childCursor.symId != temp:
+      return false
+    if not indexedArgument(c, access, params, args, paths): return false
+  elif not forwardedCallbacks(c, fn, params, args, paths):
+    return false
+  addInvocations(effects, paths)
+  result = true
+
+proc passedViewRef(c: var FirContext; arg: Cursor): Cursor =
+  ## The local ref to a holder of views that `arg` denotes, or nil. A call
+  ## can forward its first argument, see `refOrigins`.
+  result = default(Cursor)
+  var n = arg
+  for depth in 0 ..< 64:
+    if n.isSymbol:
+      if n.symId notin c.p.inlineVars:
+        if isViewRef(skipModifier(getType(c.typeCache, n))): result = n
+        break
+      n = c.p.inlineVars.getOrQuit(n.symId)
+    elif n.exprKind in {HconvX, ConvX, DconvX, BaseobjX}:
+      n = locInner(c, n, false)
+    elif n.exprKind in CallKinds:
+      n = n.childCursor
+      skip n # fn
+      if not n.hasMore: break
+    else:
+      break
+
+proc mentions(n: Cursor; name: SymId): bool =
+  if n.isSymbol: return n.symId == name
+  result = false
+  if n.isTagLit:
+    var child = sub(n)
+    while child.hasMore and not result:
+      result = mentions(child, name)
+      skip child
+
+proc refSelection(c: var FirContext; n: Cursor; param: Local): Cursor =
+  ## The type of what is reached from `param` through selections only.
+  result = default(Cursor)
+  if n.isSymbol:
+    if n.symId == param.name.symId: result = skipModifier(param.typ)
+  elif n.exprKind in {DotX, DdotX, DerefX}:
+    var typ = refSelection(c, n.childCursor, param)
+    if cursorIsNil(typ): return
+    if n.exprKind in {DdotX, DerefX}:
+      if typ.typeKind != RefT: return default(Cursor)
+      typ = typ.childCursor
+    if n.exprKind == DerefX: return typ
+    var field = n.childCursor
+    skip field
+    let decl = lookupFieldDecl(c.typeCache, typ, field.symId)
+    if not cursorIsNil(decl.typ): result = skipModifier(decl.typ)
+
+proc onlyReadsRef(c: var FirContext; n: Cursor; param: Local): bool =
+  if n.isSymbol: return n.symId != param.name.symId
+  if not n.isTagLit: return true
+  if n.stmtKind == AsgnS or n.exprKind in {HaddrX, AddrX}:
+    if mentions(n.childCursor, param.name.symId): return false
+  let typ = refSelection(c, n, param)
+  if not cursorIsNil(typ):
+    # Neither a view nor plain data leads back to the object.
+    return isViewType(typ) or ownsNoHeap(c, typ, 0)
+  result = true
+  var child = sub(n)
+  while child.hasMore and result:
+    result = onlyReadsRef(c, child, param)
+    skip child
+
+proc calleeOnlyReads(c: var FirContext; decl: Cursor; param: Local): bool =
+  ## Whether the callee can neither store to the object that `param` refers
+  ## to nor hand the ref on. Code that is not known can do both.
+  let body = callbackBody(decl)
+  result = not cursorIsNil(body) and onlyReadsRef(c, body, param)
 
 proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
                      named: openArray[SymId]) =
@@ -4962,6 +6103,8 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
   var viewRoots: seq[SymId] = @[]
   var linearRoots: seq[SymId] = @[]
   var mutatedArgs: seq[Cursor] = @[]
+  var viewSinks: seq[Cursor] = @[]
+  var viewRefs: seq[tuple[arg: Cursor, param: Local]] = @[]
   var mutatesUnknown = false
   var heldTemps: seq[SymId] = @[] # `lent` temps an earlier argument passes on
   while n.hasMore:
@@ -5066,9 +6209,14 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
         else:
           mutatesUnknown = true
     elif pk == SinkT:
+      if borrowsByValue(param.typ): viewSinks.add n
       # The callee may free what it is given, like an assignment to `n` would,
       # under a borrow or a `lent` temp not read yet or passed on before.
       checkMovedOut c, n, "passed to a 'sink' parameter", heldTemps & c.p.lentTemps, true
+    if pk notin {MutT, OutT}: viewRefs.add (n, param)
+    # An ordinary argument need not own its value. A constructor in
+    # it does own its fields, even under a conversion or selection.
+    if n.isTagLit: preserveBorrowedOwner(c, n, constructorOnly = true)
     checkNilMatch c, n, param.typ
     # Binding an argument to a `range[lo..hi]` parameter is the same narrowing
     # as an assignment to one; the callee is proven from the declared type, so
@@ -5081,10 +6229,111 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
     traverseExpr c, n, call
     if syncRoot >= 0: c.syncArgs.excl syncRoot
     firstArg = false
+  var captured: seq[Cursor] = @[]
+  let trackCalls = c.p.nested or c.p.closureWrites.len > 0
+  var knownDecl = tt
+  var resolved = callCursor
+  if (trackCalls or mutatedArgs.len == 2) and tt.typeKind == ProctypeT and callCursor.isSymbol:
+    let local = getLocalInfo(c.typeCache, callCursor.symId)
+    if local.kind == LetY and not cursorIsNil(local.val) and local.val.isSymbol:
+      resolved = local.val
+      knownDecl = getType(c.typeCache, resolved)
+  # A nested routine's type may still refer to its pre-lowering syntax.
+  if resolved.isSymbol and resolved.symId in c.p.closureDecls:
+    knownDecl = c.p.closureDecls.getOrQuit(resolved.symId)
+  let exchanged = mutatedArgs.len == 2 and forwardsSwap(knownDecl)
+  let canExchange = exchanged or (tt.typeKind == ProctypeT and mutatedArgs.len == 2)
+  # A conditional swap can send either callback to either destination.
+  # Keep both possibilities unless we can prove an unconditional exchange.
+  if trackCalls and mutatedArgs.len == 2 and (exchanged or canInvokeCallback(knownDecl)):
+    exchangeCallbacks(c, mutatedArgs[0], mutatedArgs[1], exchanged)
+  if not exchanged and trackCalls:
+    var effects: seq[BorrowInfo] = @[]
+    closureWritesOf(c, callCursor, effects)
+    if not seqCallbackCall(c, callCursor, knownDecl, args, mutatedArgs) and
+        not (args.hasMore and (invokesArgument(c, knownDecl, args, effects) or
+          returnsElement(c, callCursor, knownDecl, args))):
+      let direct = effects.len
+      var arg = args
+      while arg.hasMore:
+        # A callee may use any callback installed in the view since its creation.
+        closureWritesOf(c, arg, effects, throughView = true)
+        skip arg
+      let stored = (mutatedArgs.len > 0 or direct > 0) and
+        storeCallbackArg(c, knownDecl, args, paramMap)
+      if effects.len > direct and (mutatedArgs.len == 0 or stored) and not canInvokeCallback(knownDecl):
+        effects.setLen direct
+    # A captured variable is looked up when the closure runs. A local
+    # alias can point back to the same closure, so add each effect once.
+    var i = 0
+    while i < effects.len:
+      let b = effects[i]
+      inc i
+      if b.onCall == CallsOnCall:
+        if getLocalInfo(c.typeCache, locRootSym(c, b.loc)).crossedProc > 0:
+          addClosureWrite(c.p.capturedCalls, b)
+        else:
+          closureWritesOf(c, b.loc, effects)
+      else:
+        captured.add b.loc
+        if b.onCall == WritesOnCall: written.add b.loc
   if not c.features.contains(LenientAliasingFeature):
     checkHoistedArgs c, args
-    if needsBorrowCheck: borrowCheckForCall c, args, modes
-  for w in written: c.p.writes.add w
+    if needsBorrowCheck or (captured.len > 0 and args.hasMore):
+      borrowCheckForCall c, args, modes, captured, callCursor.info
+  if captured.len > 0:
+    let temps = c.p.lentTemps
+    for path in captured:
+      checkBorrowConflict(c, path, callCursor.info, lentTemps = temps)
+  # A callee can copy a view within a mutable argument before raising.
+  # Preserve those possible copies on both exits, before a normal return
+  # can overwrite the holder or the following `unknown` is reached.
+  # Creating the standard mutable view takes an address but does not
+  # move a descriptor to another element of the array.
+  let sharedElements = mutatedArgs.len == 1 and systemInstance(tt, "toMutOpenArray")
+  for w in written:
+    if trackCalls and c.p.branchDepth == 0 and c.p.tr.live and w.isSymbol and
+        w.symId in c.p.initialSeqLengths and mutatedArgs.len == 1 and written.len == 1 and
+        systemInstanceName(knownDecl) in ["delete", "del", "pop"]:
+      c.p.seqRemovals.incl c.p.writes.len
+    c.p.writes.add (w, DirectWrite)
+    if not exchanged and not sharedElements and borrowMode(c, w).isTracked:
+      forgetBorrowFields(c, w)
+    # The callee can have made the objects it leads to now.
+    if sharesViews(getType(c.typeCache, w)):
+      shareRefs(c, w, [callCursor])
+      if not exchanged: forgetSharedBorrows(c, w)
+  if c.p.hiddenViews.len > 0:
+    for (arg, param) in viewRefs:
+      if arg.exprKind == BaseobjX and calleeOnlyReads(c, knownDecl, param): allowHiddenView(c, arg)
+  # The same goes for the fields of an object the callee gets as a ref.
+  if c.p.flow.borrows.len > 0:
+    for (arg, param) in viewRefs:
+      let holder = passedViewRef(c, arg)
+      if (not cursorIsNil(holder) or sharesViews(getType(c.typeCache, arg))) and
+          not calleeOnlyReads(c, knownDecl, param):
+        if not cursorIsNil(holder): forgetBorrowFields(c, holder)
+        else: forgetSharedBorrows(c, arg)
+  if canExchange:
+    exchangeViewBorrows(c, mutatedArgs[0], mutatedArgs[1], exchanged)
+  # A sink can transfer a view into a mutable element, as in v[i] = x.
+  # Track the transfer in the caller, where both lifetimes are known.
+  if viewSinks.len > 0:
+    for arg in mutatedArgs:
+      let view = if arg.exprKind == HaddrX: arg.childCursor else: arg
+      let typ = skipModifier(getType(c.typeCache, view))
+      if isArrayView(typ, mutableOnly = true, viewElementsOnly = true) or isSeqOfViews(typ):
+        for value in viewSinks:
+          let carried = borrowsCarriedBy(c, value)
+          if systemInstance(tt, "[]="):
+            var key = args
+            skip key
+            var slots: seq[BorrowSlot] = @[]
+            if storeArrayElement(c, view, key, slots, carried): continue
+          storeThroughElements(c, view, value, carried)
+      if sharesViews(typ):
+        for value in viewSinks: shareRefs(c, view, refOrigins(c, value))
+  if c.p.tries.len > 0 and hasPragma(fnPragmas, RaisesP): recordRaiseBorrows(c)
   while fnType.hasMore: skip fnType
   fnType = paramsStart; skip fnType
   skip fnType # skip return type
@@ -5166,6 +6415,33 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
       assumeCond c, ensuresProposition(ens), rd
       for root in mutatedRoots: call.ensured.add root
   call.olds = rd.olds
+
+proc recordRaiseBorrow(c: var FirContext; b: BorrowInfo) =
+  ## Only holders outside the protected scope survive into its handlers.
+  if b.borrower in c.p.tries[^1].locals: return
+  if b.refOrigin:
+    c.p.tries[^1].raised.incl b
+    return
+  let root = locRootSym(c, b.loc)
+  if root notin c.p.tries[^1].locals:
+    c.p.tries[^1].raised.incl b
+  elif b.onCall == CallsOnCall:
+    # Like a normal scope exit, the handler loses the local binding
+    # but can still invoke a closure that retained it.
+    var dying: seq[SymId] = @[]
+    for sym in c.p.tries[^1].locals: dying.add sym
+    var saved: seq[BorrowInfo] = @[]
+    saveCapturedCalls(c, b, dying, saved)
+    for effect in saved: c.p.tries[^1].raised.incl effect
+  elif b.onCall == NoCallEffect:
+    buildErr c, b.info, "borrow of " & borrowedName(c, root) &
+      " escapes its scope; it does not live long enough"
+
+proc recordRaiseBorrows(c: var FirContext) =
+  ## A raise may skip the assignment that would have ended a borrow.
+  if not c.p.tr.live or c.rereading or c.p.tries.len == 0: return
+  c.p.tries[^1].mayRaise = true
+  for b in c.p.flow.borrows: recordRaiseBorrow(c, b)
 
 proc analyseCall(c: var FirContext; n: var Cursor; call: var CallContext) =
   # A `{.noreturn.}` callee (e.g. `quit`, an out-of-range raiser) does not fall
@@ -5545,6 +6821,965 @@ proc markTupleDestInit(c: var FirContext; n: Cursor) =
     else: markTupleDestInit(c, e)
     skip e
 
+proc borrowHolder(c: var FirContext; n: Cursor; slots: var seq[BorrowSlot]): SymId =
+  ## Attribute a store to a local holder or to the fields of a ref
+  ## holding views. Raw pointer writes still do not rebind the pointer.
+  result = extractSymIdForStore(n)
+  if result == NoSymId:
+    var base = n
+    # A distinct conversion on the left denotes the very same storage.
+    while base.exprKind in {DotX, TupatX, ArratX, BaseobjX, DconvX}:
+      if base.exprKind in {DotX, TupatX, ArratX}: slots.add borrowSlot(c, base)
+      base = locInner(c, base, true)
+    if base.isSymbol:
+      result = base.symId
+    elif base.exprKind in {DdotX, DerefX} and base.childCursor.isSymbol:
+      let name = base.childCursor.symId
+      let local = getLocalInfo(c.typeCache, name)
+      if local.kind in {LetY, VarY} and local.crossedProc == 0 and isViewRef(local.typ):
+        if base.exprKind == DdotX: slots.add borrowSlot(c, base)
+        result = name
+
+proc noteInitialSeqLength(c: var FirContext; name: SymId; init: Cursor) =
+  if init.exprKind notin CallKinds or name in c.p.aliased: return
+  var arg = init.childCursor
+  let op = systemInstanceName(getType(c.typeCache, arg))
+  skip arg
+  if not arg.hasMore: return
+  if op == "@" and arg.exprKind == AconstrX:
+    var count = 0'i64
+    for item, slot in constructorItems(arg): inc count
+    c.p.initialSeqLengths[name] = count
+  elif op == "newSeqUninit" and arg.kind == IntLit and arg.intVal == 0:
+    c.p.initialSeqLengths[name] = 0
+
+proc initialSeqLength(c: var FirContext; x: Cursor): int64 =
+  ## Successful deletion and pop consume exactly one element. Do not
+  ## count a conditional or repeated write as an unconditional removal.
+  if not x.isSymbol or c.loopDepth > 0 or x.symId notin c.p.initialSeqLengths:
+    return -1
+  result = c.p.initialSeqLengths.getOrQuit(x.symId)
+  for i in 0 ..< c.p.writes.len:
+    let w = c.p.writes[i]
+    if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == x.symId:
+      if i notin c.p.seqRemovals or result <= 0: return -1
+      dec result
+
+proc removeSeqCallbacks(paths: var seq[BorrowInfo]; pos: int64; truncate: bool;
+                        last = -1'i64) =
+  ## delete shifts the suffix. del moves just the last element into the hole.
+  ## Shrinking keeps the prefix. Preserve unknown slots unless the result is empty.
+  var keep = 0
+  for i in 0 ..< paths.len:
+    var b = paths[i]
+    if truncate and pos == 0: break
+    if b.slots.len > 0:
+      let index = b.slots[^1].index
+      if pos < 0:
+        if not truncate: b.slots[^1].index = -1
+      elif index == pos or (truncate and index > pos):
+        continue
+      elif last >= 0:
+        if index == last: b.slots[^1].index = pos
+      elif not truncate and index > pos:
+        dec b.slots[^1].index
+    paths[keep] = b
+    inc keep
+  paths.setLen keep
+
+proc bindCallbackElement(c: var FirContext; view, key: Cursor;
+                         fields: openArray[BorrowSlot]; paths: openArray[BorrowInfo]) =
+  ## A mutable view is a descriptor. Its element lives in the original
+  ## container, even if the descriptor is about to leave scope.
+  var storage = default(Cursor)
+  var offset = -1'i64
+  if fixedArrayElement(c, currentCallbackView(c, view), key, storage, offset, includeSeq = true):
+    var slots = @fields
+    slots.add BorrowSlot(index: offset)
+    let holder = borrowHolder(c, storage, slots)
+    if holder != NoSymId: bindClosure(c, holder, paths, slots)
+  elif paths.len > 0:
+    # A dynamic store cannot definitely replace a previous callback.
+    var possible: seq[Cursor] = @[]
+    if isSeqContainer(skipModifier(getType(c.typeCache, view))):
+      possible.add view
+    else:
+      for b in borrowsCarriedBy(c, view):
+        if borrowMode(c, b.loc).isTracked:
+          possible.add nextSelector(c, b.loc, true)
+    for item in possible:
+      var slots = @fields
+      slots.add BorrowSlot(index: -1)
+      let holder = borrowHolder(c, item, slots)
+      if holder != NoSymId: bindClosure(c, holder, paths, slots, false)
+
+proc nonemptySequence(c: var FirContext; x: Cursor): bool =
+  ## A length check on the way here can exclude an empty initializer.
+  result = false
+  if not x.isSymbol: return false
+  for i in 0 ..< c.derivedRoots.len:
+    if isViewLen(c, i, x.symId):
+      let v = VarId(FirstDerivedVarId - i)
+      if implies(c.facts, query(VarId(0), v, createXint(-1'i64))): return true
+
+proc seqCallbackCall(c: var FirContext; fn, decl, args: Cursor; mutated: openArray[Cursor]): bool =
+  ## Constructing or indexing a sequence preserves the callbacks without
+  ## executing them. Other mutations can change the positions of elements.
+  if not args.hasMore: return false
+  let op = systemInstanceName(decl)
+  if op == "move" and mutated.len == 1:
+    let source = if args.exprKind == HaddrX: args.childCursor else: args
+    var taken: seq[BorrowInfo] = @[]
+    closureBindings(c, source, taken)
+    if taken.len > 0:
+      c.p.takenCallbacks[toUniqueId(fn)] = move taken
+      var slots: seq[BorrowSlot] = @[]
+      let holder = borrowHolder(c, source, slots)
+      if holder != NoSymId: bindClosure(c, holder, [], slots)
+    return true
+  if op in ["@", "toOpenArray", "toMutOpenArray"]: return true
+  if op in ["[]", "len"]:
+    let typ = skipModifier(getType(c.typeCache, args))
+    if isSeqContainer(typ) or isArrayView(typ) or typ.typeKind == ArrayT: return true
+  if op in ["add", "[]="] and mutated.len == 1:
+    let x = if args.exprKind == HaddrX: args.childCursor else: args
+    let typ = skipModifier(getType(c.typeCache, x))
+    if isSeqContainer(typ) or (op == "[]=" and isMutOpenArray(typ)):
+      var value = args
+      skip value
+      let key = value
+      if op == "[]=": skip value
+      if not value.hasMore: return false
+      var paths: seq[BorrowInfo] = @[]
+      closureBindings(c, value, paths)
+      if op == "[]=":
+        bindCallbackElement(c, x, key, [], paths)
+      elif paths.len > 0:
+        let count = initialSeqLength(c, x)
+        var slots = @[BorrowSlot(index: count)]
+        let holder = borrowHolder(c, x, slots)
+        if holder != NoSymId:
+          bindClosure(c, holder, paths, slots)
+          # A failed allocation can make @[...] empty. A subsequent
+          # successful add then writes slot zero, keeping the old candidate
+          # for the path where the initializer succeeded.
+          if count > 0 and not nonemptySequence(c, x):
+            slots[0] = BorrowSlot(index: 0)
+            bindClosure(c, holder, paths, slots, false)
+      return true
+  for arg in mutated:
+    let x = if arg.exprKind == HaddrX: arg.childCursor else: arg
+    if not isSeqContainer(skipModifier(getType(c.typeCache, x))): continue
+    var paths: seq[BorrowInfo] = @[]
+    closureBindings(c, x, paths)
+    if paths.len == 0: continue
+    var slots: seq[BorrowSlot] = @[]
+    let holder = borrowHolder(c, x, slots)
+    if holder == NoSymId: continue
+    if op == "pop" and mutated.len == 1:
+      let count = initialSeqLength(c, x)
+      let last = if count > 0: count - 1 else: -1'i64
+      # The call's result is used after its arguments have been analysed.
+      # With unknown length any element may have been the last one.
+      var taken = paths
+      projectBorrows(taken, 0, [BorrowSlot(index: last)])
+      c.p.takenCallbacks[toUniqueId(fn)] = move taken
+      if last >= 0:
+        removeSeqCallbacks(paths, last, true)
+        bindClosure(c, holder, paths, slots)
+      return true
+    if op in ["shrink", "setLen", "delete", "del"] and mutated.len == 1:
+      var key = args
+      skip key
+      if key.hasMore:
+        var pos = seqCallbackSlot(c, key).index
+        var last = -1'i64
+        if op == "del":
+          let count = initialSeqLength(c, x)
+          if count > 0: last = count - 1
+          else: pos = -1
+        removeSeqCallbacks(paths, pos, op in ["shrink", "setLen"], last)
+        bindClosure(c, holder, paths, slots)
+        return true
+    for i in 0 ..< paths.len:
+      if paths[i].slots.len > 0: paths[i].slots[^1] = BorrowSlot(index: -1)
+    bindClosure(c, holder, paths, slots)
+  result = false
+
+proc singleOperation(body: Cursor): Cursor =
+  ## A conditional arm can have both a scope and a statement list.
+  var stmt = body
+  while not cursorIsNil(stmt) and stmt.stmtKind in {StmtsS, ScopeS}:
+    var op = stmt.childCursor
+    if not op.hasMore: return default(Cursor)
+    stmt = op
+    skip op
+    if op.hasMore: return default(Cursor)
+  result = stmt
+
+proc forwardsSwap(decl: Cursor): bool =
+  ## A direct wrapper forwarding its two var parameters in either order
+  ## still exchanges their values. Stop at any other operation.
+  var t = decl
+  for depth in 0 ..< 16:
+    if isSystemSwap(t): return true
+    let body = callbackBody(t)
+    if cursorIsNil(body): return false
+    var stmt = body.childCursor
+    var alias, target = NoSymId
+    # Also recognize `let op = swap[T]; op(a, b)`. Do not substitute a
+    # mutable binding or a value whose initializer runs another call.
+    if stmt.hasMore and stmt.symKind == LetY:
+      let local = takeLocal(stmt, SkipFinalParRi)
+      if not local.val.isSymbol: return false
+      alias = local.name.symId
+      target = local.val.symId
+    if not stmt.hasMore or stmt.exprKind notin CallKinds: return false
+    var arg = stmt.childCursor
+    skip stmt
+    if alias != NoSymId and stmt.hasMore and stmt.finalIrKind == KillV:
+      let dying = stmt.childCursor
+      if dying.isSymbol and dying.symId == alias: skip stmt
+    if stmt.hasMore or not arg.isSymbol: return false
+    let fn = if arg.symId == alias: target else: arg.symId
+    if pool.symIsLocal(fn): return false
+    skip arg
+    if not arg.isSymbol: return false
+    let x = arg.symId
+    skip arg
+    if not arg.isSymbol or arg.symId == x: return false
+    let y = arg.symId
+    skip arg
+    if arg.hasMore: return false
+    var params = asRoutine(t, SkipInclBody).params
+    if not params.isParamsTag: return false
+    params = params.childCursor
+    var count = 0
+    while params.hasMore:
+      let p = takeLocal(params, SkipFinalParRi)
+      if p.typ.typeKind != MutT or (p.name.symId != x and p.name.symId != y): return false
+      inc count
+    if count != 2: return false
+    let callee = tryLoadSym(fn)
+    if callee.status != LacksNothing: return false
+    t = callee.decl
+  result = false
+
+proc capturedTarget(c: FirContext; routine, target: SymId): bool =
+  ## Only a write that the enclosing scope knows about can rebind one
+  ## of its callbacks. Never resolve an arbitrary callee local here.
+  if routine in c.p.closureWrites:
+    for effect in c.p.closureWrites.getOrQuit(routine):
+      if effect.onCall == WritesOnCall:
+        var base = effect.loc
+        while isSelector(base): base = base.childCursor
+        if base.isSymbol and base.symId == target: return true
+  result = false
+
+proc storeCallbackAssignment(c: var FirContext; stmt, other, decl, args: Cursor;
+                             actuals: Table[SymId, Cursor]; replace: bool): bool =
+  if cursorIsNil(stmt) or stmt.stmtKind != AsgnS: return false
+  var value = stmt.childCursor
+  var target = value
+  skip value
+  var slots: seq[BorrowSlot] = @[]
+  while target.exprKind in {DotX, TupatX, ArratX}:
+    slots.add borrowSlot(c, target)
+    target = target.childCursor
+  let routine = asRoutine(decl, SkipInclBody)
+  let params = routine.params
+  var x = target
+  if target.exprKind == HderefX:
+    let formal = target.childCursor
+    if not formal.isSymbol or formal.symId notin actuals: return false
+    x = actuals.getOrQuit(formal.symId)
+    if x.exprKind == HaddrX: x = x.childCursor
+  elif not target.isSymbol or not capturedTarget(c, routine.name.symId, target.symId):
+    return false
+  let root = borrowHolder(c, x, slots)
+  if root == NoSymId: return false
+  var paths: seq[BorrowInfo] = @[]
+  if not forwardedCallbacks(c, value, params, args, paths): return false
+  if not cursorIsNil(other):
+    var alternative = other.childCursor
+    skip alternative
+    if not forwardedCallbacks(c, alternative, params, args, paths): return false
+  bindClosure(c, root, paths, slots, replace)
+  result = true
+
+proc callbackCopies(c: var FirContext; body: Cursor; actuals: Table[SymId, Cursor]): bool =
+  ## Interpret a straight-line sequence of callback copies, including a
+  ## swap via a let. Do not change the caller until every step is known.
+  var values = initTable[SymId, seq[BorrowInfo]]()
+  var targets: seq[SymId] = @[]
+  var stmt = body.childCursor
+  while stmt.hasMore:
+    var source = default(Cursor)
+    var dest = NoSymId
+    if stmt.symKind == LetY:
+      let local = takeLocal(stmt, SkipFinalParRi)
+      dest = local.name.symId
+      source = local.val
+    elif stmt.stmtKind == AsgnS:
+      source = stmt.childCursor
+      if source.exprKind != HderefX or not source.childCursor.isSymbol: return false
+      dest = source.childCursor.symId
+      if dest notin actuals: return false
+      if dest notin targets: targets.add dest
+      skip source
+      skip stmt
+    elif stmt.finalIrKind == KillV:
+      skip stmt
+      continue
+    else:
+      return false
+    if source.exprKind == HderefX:
+      source = source.childCursor
+      if not source.isSymbol or source.symId notin actuals: return false
+      if source.symId notin values:
+        var arg = actuals.getOrQuit(source.symId)
+        if arg.exprKind == HaddrX: arg = arg.childCursor
+        if not skipProcTypeToParams(getType(c.typeCache, arg, {SkipAliases})).isParamsTag:
+          return false
+        var paths: seq[BorrowInfo] = @[]
+        closureBindings(c, arg, paths)
+        values[source.symId] = move paths
+    if not source.isSymbol or source.symId notin values: return false
+    let snapshot = values.getOrQuit(source.symId)
+    values[dest] = snapshot
+  for dest in targets:
+    var arg = actuals.getOrQuit(dest)
+    if arg.exprKind == HaddrX: arg = arg.childCursor
+    var slots: seq[BorrowSlot] = @[]
+    let root = borrowHolder(c, arg, slots)
+    if root != NoSymId: bindClosure(c, root, values.getOrQuit(dest), slots)
+  result = targets.len > 0
+
+proc storeCallbackArg(c: var FirContext; decl, args: Cursor; actuals: Table[SymId, Cursor]): bool =
+  let body = callbackBody(decl)
+  if cursorIsNil(body): return false
+  let stmt = singleOperation(body)
+  if cursorIsNil(stmt): return callbackCopies(c, body, actuals)
+  if stmt.finalIrKind != IteV:
+    return storeCallbackAssignment(c, stmt, default(Cursor), decl, args, actuals, true)
+  var arm = stmt.childCursor
+  skip arm # condition
+  let left = singleOperation(arm)
+  skip arm
+  let right = singleOperation(arm)
+  # Drop the current callback only if both arms overwrite the same slot.
+  if not cursorIsNil(left) and not cursorIsNil(right) and
+      left.stmtKind == AsgnS and right.stmtKind == AsgnS and
+      sameTrees(left.childCursor, right.childCursor):
+    return storeCallbackAssignment(c, left, right, decl, args, actuals, true)
+  let a = storeCallbackAssignment(c, left, default(Cursor), decl, args, actuals, false)
+  let b = storeCallbackAssignment(c, right, default(Cursor), decl, args, actuals, false)
+  result = a or b
+
+proc exchangeCallbacks(c: var FirContext; a, b: Cursor; exact: bool) =
+  # system.swap exchanges the values without invoking either one.
+  # Read both paths before replacing any slot, including in the same object.
+  let x = if a.exprKind == HaddrX: a.childCursor else: a
+  let y = if b.exprKind == HaddrX: b.childCursor else: b
+  var left, right: seq[BorrowInfo] = @[]
+  closureBindings(c, x, left)
+  closureBindings(c, y, right)
+  if left.len == 0 and right.len == 0: return
+  if not exact:
+    if not sameTrees(skipModifier(getType(c.typeCache, x)),
+                     skipModifier(getType(c.typeCache, y))): return
+    # The call may also leave both callbacks in place.
+    for path in left: addClosureWrite(right, path)
+    left = right
+  var xs, ys: seq[BorrowSlot] = @[]
+  let xRoot = borrowHolder(c, x, xs)
+  let yRoot = borrowHolder(c, y, ys)
+  if xRoot != NoSymId: bindClosure(c, xRoot, right, xs)
+  if yRoot != NoSymId: bindClosure(c, yRoot, left, ys)
+
+proc addRefOrigins(c: var FirContext; value: Cursor; dest: var seq[Cursor]; depth: int) =
+  if depth >= 64: return
+  if value.isSymbol:
+    if value.symId in c.p.inlineVars:
+      let init = c.p.inlineVars.getOrQuit(value.symId)
+      addRefOrigins(c, init, dest, depth + 1)
+    else:
+      for b in c.p.flow.borrows:
+        if b.refOrigin and b.borrower == value.symId: dest.add b.loc
+    return
+  if not value.isTagLit: return
+  case value.exprKind
+  of CallKinds:
+    dest.add value
+    # A ref can only be the first argument or a part of it. A collection
+    # can keep the refs of any argument.
+    let firstOnly = isViewRef(callValueType(c, value))
+    var arg = value.childCursor
+    skip arg # fn
+    while arg.hasMore:
+      let source = if arg.exprKind == HaddrX: arg.childCursor else: arg
+      if sharesViews(getType(c.typeCache, source)): addRefOrigins(c, source, dest, depth + 1)
+      if firstOnly: break
+      skip arg
+  of NewrefX: dest.add value
+  of NewobjX, OconstrX, TupconstrX, AconstrX:
+    if value.exprKind == NewobjX: dest.add value
+    for item, slot in constructorItems(value):
+      if sharesViews(getType(c.typeCache, item)): addRefOrigins(c, item, dest, depth + 1)
+  of DotX, DdotX, TupatX, ArratX, DerefX, HderefX, BaseobjX, HconvX, ConvX, DconvX:
+    # Which of the objects in a holder is selected is not recorded.
+    addRefOrigins(c, locInner(c, value, false), dest, depth + 1)
+  else: discard
+
+proc refOrigins(c: var FirContext; value: Cursor): seq[Cursor] =
+  ## Where the objects that `value` leads to can come from. A call can
+  ## return a new ref or forward its first argument. Keep both
+  ## possibilities. Two calls on the same array still need not share a
+  ## mutable descriptor.
+  result = @[]
+  addRefOrigins(c, value, result, 0)
+
+proc rememberRef(c: var FirContext; name: SymId; origins: openArray[Cursor]) =
+  for site in origins:
+    c.p.flow.borrows.incl BorrowInfo(borrower: name, refOrigin: true,
+                                     loc: site, info: site.info)
+
+proc refPeers(c: var FirContext; name: SymId): seq[SymId] =
+  ## Different branches may have made different aliases. A write can
+  ## reach any of them, but does not necessarily replace their old data.
+  result = @[]
+  for origin in c.p.flow.borrows:
+    if not origin.refOrigin or origin.borrower != name: continue
+    for b in c.p.flow.borrows:
+      if b.refOrigin and b.borrower != name and toUniqueId(b.loc) == toUniqueId(origin.loc):
+        if b.borrower notin result: result.add b.borrower
+
+proc trackedOwner(c: var FirContext; n: Cursor): SymId =
+  ## The local variable that `n` is a part of or is reached from.
+  result = locRootSym(c, n)
+  if result != NoSymId and result != c.p.resultSym and outlivesProc(c, result): result = NoSymId
+
+proc shareRefs(c: var FirContext; dest: Cursor; origins: openArray[Cursor]) =
+  ## `dest` can now lead to the objects of `origins`, next to those it
+  ## already leads to.
+  if origins.len == 0: return
+  let owner = trackedOwner(c, dest)
+  if owner == NoSymId: return
+  if throughPointer(c, dest, {RefT}):
+    for peer in refPeers(c, owner): rememberRef(c, peer, origins)
+  rememberRef(c, owner, origins)
+
+proc includeSharedBorrow(c: var FirContext; owner: SymId; b: BorrowInfo) =
+  ## A store to an object inside of `owner`. Which one is not recorded, so
+  ## the borrow lasts until the whole of `owner` is replaced.
+  var extra = b
+  extra.slots.setLen 0
+  for peer in refPeers(c, owner):
+    extra.borrower = peer
+    c.p.flow.borrows.incl extra
+  extra.borrower = owner
+  c.p.flow.borrows.incl extra
+
+proc stableRefRoot(c: var FirContext; name: SymId): SymId =
+  ## Two snapshots of a var may point at different objects. Follow
+  ## copies only while each binding still denotes its initial value.
+  result = name
+  var current = name
+  for depth in 0 ..< 64:
+    let local = getLocalInfo(c.typeCache, current)
+    if local.kind notin {LetY, VarY} or local.crossedProc > 0: break
+    if local.kind == VarY:
+      if c.loopDepth > 0 or current in c.p.aliased: break
+      for i in 0 ..< c.p.writes.len:
+        let w = c.p.writes[i]
+        if w.kind in {DirectWrite, SinkArgument} and writtenRoot(c, w.loc) == current:
+          return result
+    result = current
+    if cursorIsNil(local.val) or not local.val.isSymbol: break
+    current = local.val.symId
+
+proc endStoredField(c: var FirContext; holder: SymId; slots: openArray[BorrowSlot]) =
+  c.p.flow.borrows.endBorrowsOf(holder, slots)
+  if slots.len == 0: return
+  let local = getLocalInfo(c.typeCache, holder)
+  if local.kind notin {LetY, VarY} or not isViewRef(local.typ): return
+  let root = stableRefRoot(c, holder)
+  for peer in refPeers(c, holder):
+    if stableRefRoot(c, peer) == root:
+      c.p.flow.borrows.endBorrowsOf(peer, slots)
+
+proc includeStoredBorrow(c: var FirContext; b: BorrowInfo) =
+  ## A dynamic store can land in any matching element. Record each
+  ## candidate so that replacing every element later ends the borrow.
+  ## A large or incompletely known layout keeps its wildcard.
+  if b.slots.len > 0:
+    let typ = getLocalInfo(c.typeCache, b.borrower).typ
+    if not cursorIsNil(typ) and isViewRef(typ):
+      for peer in refPeers(c, b.borrower):
+        var extra = b
+        extra.borrower = peer
+        # A holder of the ref does not have the same fields.
+        if not sameTrees(getLocalInfo(c.typeCache, peer).typ, typ): extra.slots.setLen 0
+        c.p.flow.borrows.incl extra
+  for slot in b.slots:
+    if slot.index >= 0: continue
+    let typ = getLocalInfo(c.typeCache, b.borrower).typ
+    if cursorIsNil(typ): break
+    var matches: seq[seq[BorrowSlot]] = @[]
+    for path in viewPaths(c, skipModifier(typ)):
+      if borrowRelation(b.slots, path) != DisjointSlots:
+        if path.len < b.slots.len:
+          matches.setLen 0 # the bounded walk stopped at an enclosing field
+          break
+        matches.add path
+    if matches.len == 0: break
+    for path in matches:
+      let start = path.len - b.slots.len
+      var extra = b
+      for i in 0 ..< b.slots.len: extra.slots[i] = path[start + i]
+      c.p.flow.borrows.incl extra
+    return
+  c.p.flow.borrows.incl b
+
+proc includeViewFields(c: var FirContext; n: Cursor; depth: int;
+                       affected: openArray[BorrowInfo]) =
+  ## Any view field of n can hold these borrows. Retain the enclosing
+  ## path of each one, including any known array index.
+  if affected.len == 0: return
+  var typ = skipModifier(getType(c.typeCache, n))
+  if isViewRef(typ): typ = typ.childCursor
+  let paths = viewPaths(c, typ)
+  for b in affected:
+    let start = b.slots.len - depth
+    for i in 0 ..< max(1, paths.len):
+      var extra = b
+      if paths.len > 0: extra.slots = paths[i]
+      else: extra.slots.setLen 0
+      for j in start ..< b.slots.len: extra.slots.add b.slots[j]
+      includeStoredBorrow(c, extra)
+
+proc forgetBorrowFields(c: var FirContext; n: Cursor) =
+  ## A `var` call may have copied a view to a different field of its
+  ## argument. Replacing just the original field no longer ends its borrow.
+  var path: seq[BorrowSlot] = @[]
+  let holder = borrowHolder(c, n, path)
+  if holder == NoSymId: return
+  var affected: seq[BorrowInfo] = @[]
+  for b in c.p.flow.borrows.held:
+    if b.borrower == holder and b.slots.len > path.len and
+        borrowRelation(b.slots, path) != DisjointSlots:
+      affected.add b
+  includeViewFields(c, n, path.len, affected)
+
+proc forgetSharedBorrows(c: var FirContext; n: Cursor) =
+  ## A call may have copied a view between the objects `n` leads to.
+  let owner = trackedOwner(c, n)
+  if owner == NoSymId: return
+  var affected: seq[BorrowInfo] = @[]
+  for b in c.p.flow.borrows.carriedBy(owner):
+    if b.slots.len > 0: affected.add b
+  for b in affected: includeSharedBorrow(c, owner, b)
+
+proc varResultArgument(c: var FirContext; dest: Cursor): Cursor =
+  ## In pick(pick(x[i])).field, the first argument of the innermost
+  ## var result is the smallest location known to contain the store.
+  ## A mutable iterator binder behaves like the iterator's var result.
+  result = default(Cursor)
+  var r = dest
+  while not cursorIsNil(r):
+    if r.exprKind in CallKinds:
+      if getType(c.typeCache, r).typeKind != MutT: break
+      r = locInner(c, r, false)
+    elif r.isSymbol and r.symId in c.p.mutableBinders:
+      r = c.p.mutableBinders.getOrQuit(r.symId)
+    elif r.isSymbol or r.exprKind in {DotX, TupatX, ArratX, HderefX, BaseobjX, DconvX}:
+      r = locInner(c, r, false)
+      continue
+    else:
+      break
+    if cursorIsNil(r) or not r.hasMore: break
+    if r.exprKind == HaddrX: r = r.childCursor
+    result = r
+    if isMutOpenArray(skipModifier(getType(c.typeCache, r))): break
+
+proc ownsViewStorage(typ: Cursor): bool =
+  ## A holder or a seq can own the field or element written through a
+  ## var result. A view descriptor only points to that storage.
+  carriesViews(typ) and not varIsTheView(typ)
+
+proc fixedArrayElement(c: var FirContext; view, key: Cursor;
+                       storage: var Cursor; offset: var int64; reading = false;
+                       includeSeq = false; sliceBound = false): bool =
+  ## Walk constant indices back through unchanged views. A slice names
+  ## elements in its input's index space. A whole view starts at zero.
+  var index = key
+  var backwards = index.exprKind == DconvX and index.childCursor.isSymbol and
+    pool.symString(index.childCursor.symId) == "BackwardsIndex.0." & SystemModuleSuffix
+  if backwards: index = locInner(c, index, true)
+  if index.kind notin {IntLit, UIntLit}: return false
+  var value = zero()
+  if not arrayBound(c, index, value): return false
+  var indexed = sliceBound
+  var a = view
+  for depth in 0 ..< MaxViewSlots:
+    if a.isSymbol:
+      let init = unchangedDescriptor(c, a, includeSeq)
+      if cursorIsNil(init): break
+      a = init
+    elif a.exprKind in CallKinds:
+      var arg = a.childCursor
+      let decl = getType(c.typeCache, arg)
+      if not systemInstance(decl, "toMutOpenArray") and
+          not (reading and systemInstance(decl, "toOpenArray")): return false
+      skip arg
+      a = arg
+      skip arg
+      if a.exprKind == HaddrX: a = a.childCursor
+      indexed = arg.hasMore
+      if indexed:
+        var lo, hi = zero()
+        if not arrayBound(c, arg, lo): return false
+        skip arg
+        if not arg.hasMore or not arrayBound(c, arg, hi): return false
+        if backwards: value = hi - value + createXint(1'i64)
+        else: value = lo + value
+        if value < lo or value > hi: return false
+        backwards = false
+    else: break
+  let baseType = skipModifier(getType(c.typeCache, a))
+  if includeSeq and isSeqContainer(baseType):
+    if backwards:
+      let count = initialSeqLength(c, a)
+      if count < 0: return false
+      value = createXint(count) - value
+    var err = false
+    offset = asSigned(value, err)
+    if err or offset < 0: return false
+    storage = a
+    return true
+  var typ = default(Cursor)
+  if not typeBody(c, baseType, typ) or typ.typeKind != ArrayT:
+    return false
+  let count = getArrayLen(typ)
+  if indexed:
+    var bound = typ.childCursor
+    skip bound # array element type
+    if bound.typeKind != RangetypeT: return false
+    bound = bound.childCursor
+    skip bound # ordinal base type
+    var low = zero()
+    if not arrayBound(c, bound, low): return false
+    value = value - low
+  elif backwards:
+    value = count - value
+  var err = false
+  offset = asSigned(value, err)
+  if err or offset < 0 or not (value < count): return false
+  storage = a
+  result = true
+
+proc storeArrayElement(c: var FirContext; view, key: Cursor; slots: var seq[BorrowSlot];
+                       carried: openArray[BorrowInfo]): bool =
+  var storage = default(Cursor)
+  var offset = 0'i64
+  if not fixedArrayElement(c, view, key, storage, offset): return false
+  slots.add BorrowSlot(index: offset)
+  let holder = borrowHolder(c, storage, slots)
+  if holder == NoSymId or outlivesProc(c, holder): return false
+  for b in carried:
+    if locRootSym(c, b.loc) == holder: return false
+  endStoredField(c, holder, slots)
+  for b in carried:
+    if borrowMode(c, b.loc).isTracked:
+      var extra = b
+      extra.borrower = holder
+      for slot in slots: extra.slots.add slot
+      includeStoredBorrow(c, extra)
+  c.p.writes.add (storage, ElementStore)
+  result = true
+
+proc indexedLocation(c: var FirContext; n: Cursor; view, key: var Cursor;
+                     slots: var seq[BorrowSlot]; writing: bool): bool =
+  ## `v[i].field` first obtains an element, often in a hidden temp.
+  ## Preserve the path below that element, but only for the system indexer.
+  var d = n
+  for depth in 0 ..< MaxViewSlots:
+    if d.exprKind in {DotX, TupatX, ArratX}:
+      slots.add borrowSlot(c, d)
+      d = d.childCursor
+    elif d.exprKind == HderefX:
+      d = d.childCursor
+    elif d.isSymbol and d.symId in c.p.inlineVars:
+      d = c.p.inlineVars.getOrQuit(d.symId)
+    else: break
+  if d.exprKind notin CallKinds: return false
+  if writing and getType(c.typeCache, d).typeKind != MutT: return false
+  var arg = d.childCursor
+  if not systemInstance(getType(c.typeCache, arg), "[]"): return false
+  skip arg
+  if not arg.hasMore: return false
+  view = arg
+  skip arg
+  if not arg.hasMore: return false
+  key = arg
+  result = true
+
+proc storeIndexedField(c: var FirContext; n: Cursor; carried: openArray[BorrowInfo]): bool =
+  var view, key = default(Cursor)
+  var slots: seq[BorrowSlot] = @[]
+  if not indexedLocation(c, n, view, key, slots, writing = true): return false
+  result = storeArrayElement(c, view, key, slots, carried)
+
+proc readArrayElement(c: var FirContext; n: Cursor; dest: var seq[BorrowInfo]): bool =
+  ## Copying a descriptor out of a local array must keep the owner of
+  ## that descriptor alive. The array slot itself can be overwritten.
+  var view, key, storage = default(Cursor)
+  var slots: seq[BorrowSlot] = @[]
+  if not indexedLocation(c, n, view, key, slots, writing = false): return false
+  let typ = skipModifier(getType(c.typeCache, n))
+  if not isArrayView(typ) and not isSeqOfViews(typ): return false
+  var offset = 0'i64
+  if not fixedArrayElement(c, view, key, storage, offset, reading = true): return false
+  slots.add BorrowSlot(index: offset)
+  let holder = borrowHolder(c, storage, slots)
+  if holder == NoSymId or outlivesProc(c, holder) or
+      getLocalInfo(c.typeCache, holder).kind notin {LetY, VarY}: return false
+  let first = dest.len
+  for b in c.p.flow.borrows.carriedBy(holder): dest.add b
+  if dest.len == first: return false
+  projectBorrows(dest, first, slots)
+  for i in first ..< dest.len: dest[i].info = n.info
+  result = true
+
+proc storeThroughVarResult(c: var FirContext; arg: Cursor; carried: openArray[BorrowInfo]) =
+  ## A var result does not tell us which field it designates. Add the
+  ## new possible borrows to the caller's storage and retain the old ones.
+  var path: seq[BorrowSlot] = @[]
+  let holder = borrowHolder(c, arg, path)
+  if holder == NoSymId or (holder != c.p.resultSym and outlivesProc(c, holder)): return
+  var affected: seq[BorrowInfo] = @[]
+  for b in carried:
+    if borrowMode(c, b.loc).isTracked:
+      var extra = b
+      extra.borrower = holder
+      extra.slots = path
+      affected.add extra
+  includeViewFields(c, arg, path.len, affected)
+  if affected.len > 0:
+    # A finally must propagate the change to the underlying storage
+    # even if only a descriptor or iterator binder names it here.
+    c.p.writes.add (arg, ElementStore)
+
+proc storeThroughElements(c: var FirContext; view, value: Cursor;
+                          carried: openArray[BorrowInfo]) =
+  ## A write to v[i].data changes the elements, not the descriptor v.
+  ## A local descriptor can die while the original array still holds
+  ## the new view. A slice or a branch can have several possible owners.
+  if carried.len == 0: return
+  if isSeqOfViews(skipModifier(getType(c.typeCache, view))):
+    # A seq owns its elements. Keep all possible borrows until the
+    # whole sequence is replaced, including across a copy of the seq.
+    # A nested seq can be a var result or a mutable iterator binder.
+    # Its temporary disappears before the stored descriptor does.
+    let arg = varResultArgument(c, view)
+    if not cursorIsNil(arg) and isMutOpenArray(skipModifier(getType(c.typeCache, arg))):
+      storeThroughElements(c, arg, value, carried)
+      return
+    let storage = if cursorIsNil(arg): view else: arg
+    let root = escapingStoreRoot(c, storage)
+    if root != NoSymId:
+      checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
+      if root == c.p.resultSym: checkResultBorrow(c, value, carried)
+    storeThroughVarResult(c, storage, carried)
+    return
+  for b in borrowsCarriedBy(c, view):
+    if not borrowMode(c, b.loc).isTracked: continue
+    let storage = nextSelector(c, b.loc, true)
+    let root = locRootSym(c, storage)
+    if root == NoSymId: continue
+    if outlivesProc(c, root) or isParamLike(localInfoOf(c, root).kind):
+      checkBorrowOutlivesProc(c, value, carried, root, rawStore = true)
+      if root == c.p.resultSym: checkResultBorrow(c, value, carried)
+    let typ = skipModifier(getType(c.typeCache, storage))
+    if ownsViewStorage(typ):
+      storeThroughVarResult(c, storage, carried)
+
+proc storeBorrows(c: var FirContext; n, value: Cursor; carried: openArray[BorrowInfo];
+                  call: var CallContext) =
+  if n.exprKind == TupconstrX:
+    # All the right-hand borrows were captured before the first write.
+    # In particular (v, w) = (w, v) must see the original v and w.
+    var e = n.childCursor
+    skip e # tuple type
+    var index = 0'i64
+    while e.hasMore:
+      if canCarryBorrow(c, e):
+        var part = @carried
+        projectBorrows(part, 0, [BorrowSlot(index: index)])
+        storeBorrows(c, e, value, part, call)
+      inc index
+      skip e
+    return
+  let root = if carried.len > 0: escapingStoreRoot(c, n) else: NoSymId
+  if root != NoSymId:
+    checkBorrowOutlivesProc(c, value, carried, root, throughPointer(c, n, {PtrT}))
+    if root == c.p.resultSym: checkResultBorrow(c, value, carried)
+
+  var origins: seq[Cursor] = @[]
+  if sharesViews(getType(c.typeCache, n)):
+    origins = refOrigins(c, value)
+    if not n.isSymbol: shareRefs(c, n, origins)
+
+  let arg = varResultArgument(c, n)
+  if not cursorIsNil(arg):
+    if storeIndexedField(c, n, carried): return
+    let typ = skipModifier(getType(c.typeCache, arg))
+    if isMutOpenArray(typ):
+      storeThroughElements(c, arg, value, carried)
+      return
+    elif ownsViewStorage(typ):
+      let owner = escapingStoreRoot(c, arg)
+      if owner != NoSymId and owner != root:
+        checkBorrowOutlivesProc(c, value, carried, owner)
+        if owner == c.p.resultSym: checkResultBorrow(c, value, carried)
+      storeThroughVarResult(c, arg, carried)
+      return
+
+  # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
+  # `let outer = toOpenArray(a)` form does in `traverseLocal`. `result` is
+  # included: it is never `kill`ed, so the scope-exit check below cannot judge
+  # it (the escape checks above have the final say on that), but the borrow
+  # it holds lasts until the proc returns, and `result = toOpenArray(s); s.add x`
+  # would hand the caller a view into reallocated storage. Globals and `var`
+  # parameters stay out: a global is shared storage this analysis does not
+  # follow, and a `var openArray` parameter cannot be replaced at all.
+  var slots: seq[BorrowSlot] = @[]
+  let holder = borrowHolder(c, n, slots)
+  if holder != NoSymId and (holder == c.p.resultSym or not outlivesProc(c, holder)):
+    # What the value carries is asked *before* the destination's own borrow
+    # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
+    # what it borrowed instead of ending up borrowing from itself.
+    var fromItself = false
+    for b in carried:
+      if overlaps(c, n, true, b.loc, true): fromItself = true
+    if not fromItself:
+      call.borrower = holder
+      var target = n
+      while target.exprKind == DconvX: target = locInner(c, target, true)
+      if target.exprKind == BaseobjX:
+        # `Base(x) = value` leaves the derived part of x intact.
+        var fields: seq[ViewField] = @[]
+        if viewFields(c, target.childCursor, fields):
+          for field in fields:
+            var path = @[field.slot]
+            for slot in slots: path.add slot
+            endStoredField(c, holder, path)
+      else:
+        endStoredField(c, holder, slots)
+    # A constructor can both reuse an old view and borrow a new source.
+    # Do not drop its other fields just because one came from the holder.
+    for b in carried:
+      if fromItself and overlaps(c, n, true, b.loc, true): continue
+      if borrowMode(c, b.loc).isTracked:
+        var b = b
+        b.borrower = holder
+        for slot in slots: b.slots.add slot
+        includeStoredBorrow(c, b)
+    if n.isSymbol: rememberRef(c, holder, origins)
+  elif holder == NoSymId and throughPointer(c, n, {RefT}) and not throughPointer(c, n, {PtrT}):
+    # `w.r.data = v` changes an object that `w` merely leads to.
+    let owner = trackedOwner(c, n)
+    if owner != NoSymId and borrowsByValue(getLocalInfo(c.typeCache, owner).typ):
+      for b in carried:
+        if borrowMode(c, b.loc).isTracked: includeSharedBorrow(c, owner, b)
+
+proc exchangeViewBorrows(c: var FirContext; a, b: Cursor; exact: bool) =
+  let x = if a.exprKind == HaddrX: a.childCursor else: a
+  let y = if b.exprKind == HaddrX: b.childCursor else: b
+  let typ = skipModifier(getType(c.typeCache, x))
+  if not borrowsByValue(typ) or varIsTheView(typ): return
+  if not exact and not sameTrees(typ, skipModifier(getType(c.typeCache, y))): return
+  var left = borrowsCarriedBy(c, x)
+  var right = borrowsCarriedBy(c, y)
+  var origins = refOrigins(c, x)
+  for site in refOrigins(c, y): origins.add site
+  if not exact:
+    # A proc value can be system.swap or leave both arguments as they are.
+    for path in left: right.add path
+    left = right
+  var call = freshCall()
+  storeBorrows(c, x, y, right, call)
+  storeBorrows(c, y, x, left, call)
+  shareRefs(c, x, origins)
+  shareRefs(c, y, origins)
+
+proc isReturnedView(c: var FirContext; dest: Cursor): bool =
+  ## Unlike an ordinary var result, a var view is itself a descriptor.
+  ## Replacing the inline temp would leave the caller's value unchanged.
+  if not dest.isSymbol or dest.symId notin c.p.inlineVars: return false
+  let init = c.p.inlineVars.getOrQuit(dest.symId)
+  if init.exprKind notin CallKinds: return false
+  let t = getType(c.typeCache, init)
+  result = t.typeKind == MutT and varIsTheView(t.childCursor)
+
+proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor;
+                              carried: openArray[BorrowInfo]) =
+  if isReturnedView(c, dest):
+    buildErr c, dest.info, "cannot replace a view returned by a call"
+  elif dest.isSymbol and dest.symId in c.p.mutableBinders and
+      varIsTheView(skipModifier(getType(c.typeCache, dest))):
+    # As for a var view result, assignment only changes a local descriptor.
+    buildErr c, dest.info, "cannot replace a view yielded by an iterator"
+  elif borrowMode(c, dest).isTracked:
+    # A store can destroy the very storage the RHS just borrowed, e.g.
+    # (s, view) = (other, toOpenArray(s)). Rebinding a view descriptor
+    # itself, as in v = v.toOpenArray(1, 2), leaves its storage in place.
+    for b in carried:
+      if keepsIncoming(c, dest, b): continue
+      if overlaps(c, dest, true, b.loc, true) and borrowMode(c, b.loc).isTracked and
+          not varIsTheView(getType(c.typeCache, nextSelector(c, b.loc, true))):
+        buildErr c, dest.info, "'" & asNimCode(locRootSym(c, dest)) &
+          "' is borrowed by the right-hand side and cannot be overwritten"
+        return
+    checkBorrowConflict(c, dest, dest.info)
+
+proc checkStoreDest(c: var FirContext; dest, rhs: Cursor;
+                    carried: openArray[BorrowInfo]) =
+  ## The borrow checks for a store to `dest`. A tuple destination
+  ## `(x, (y, o.f)) = v` writes each of its elements.
+  if dest.exprKind == TupconstrX:
+    var e = dest.childCursor
+    skip e # the tuple type
+    while e.hasMore:
+      checkStoreDest(c, e, rhs, carried)
+      skip e
+    return
+  checkStoreBorrowConflict(c, dest, carried)
+  if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
+    checkDestAliasesValue(c, dest, rhs)
+
+proc recordStoreDest(c: var FirContext; dest: Cursor) =
+  ## Records the locations that `checkStoreDest` checked as written. Separate,
+  ## because `(a[0], a[1]) = (a[1], a[0])` must not see its own writes.
+  if dest.exprKind == TupconstrX:
+    var e = dest.childCursor
+    skip e # the tuple type
+    while e.hasMore:
+      recordStoreDest(c, e)
+      skip e
+    return
+  c.p.writes.add (dest, DirectWrite)
+
+proc traverseStoreDest(c: var FirContext; n: var Cursor; call: var CallContext) =
+  ## The elements of a tuple destination are places that are written, not
+  ## values that a constructor reads.
+  if n.exprKind == TupconstrX:
+    n.into:
+      skip n # the tuple type
+      while n.hasMore: traverseStoreDest(c, n, call)
+  else:
+    traverseExpr c, n, call
+
 proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: Cursor;
                 call: var CallContext) =
   ## The store half of an assignment, after its value has been analysed: `n`
@@ -5561,13 +7796,34 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
       let v = peelExpr(c, valueFacts)
       if v.exprKind in {AddX, SubX} and not noWrap(c, v): c.brokenSteps.incl destLoc
 
-  # Check borrow conflicts for the destination
-  if borrowMode(c, n).isTracked:
-    checkBorrowConflict(c, n, n.info)
-  if not cursorIsNil(rhs) and not c.features.contains(LenientAliasingFeature):
-    checkDestAliasesValue(c, n, rhs)
-  c.p.writes.add n
-  checkEscapingBorrow(c, valueStart, locRootSym(c, n))
+  let canCarry = canCarryBorrow(c, valueStart)
+  var carried: seq[BorrowInfo] = @[]
+  if canCarry: carried = borrowsForStore(c, valueStart)
+  checkStoreDest(c, n, rhs, carried)
+  if (c.p.nested or c.p.closureWrites.len > 0) and c.p.branchDepth == 0 and
+      c.p.tr.live and n.isSymbol and valueStart.exprKind in CallKinds and
+      systemInstanceName(getType(c.typeCache, valueStart.childCursor)) in ["toOpenArray", "toMutOpenArray"]:
+    c.p.callbackViews[c.p.writes.len] = valueStart
+  recordStoreDest(c, n)
+  # Read callback fields too before rebinding any part of a holder:
+  # the RHS can be a copy of one of its other fields.
+  var callbacks: seq[BorrowInfo] = @[]
+  var target = NoSymId
+  var slots: seq[BorrowSlot] = @[]
+  if c.p.nested or c.p.closureWrites.len > 0:
+    target = borrowHolder(c, n, slots)
+    if target != NoSymId:
+      closureBindings(c, valueStart, callbacks)
+    else:
+      # A field below a var result of [] belongs to the indexed storage,
+      # even when the compiler first saved the element in a temporary.
+      var view, key = default(Cursor)
+      slots.setLen 0
+      if indexedLocation(c, n, view, key, slots, writing = true):
+        closureBindings(c, valueStart, callbacks)
+        bindCallbackElement(c, view, key, slots, callbacks)
+  if canCarry: storeBorrows(c, n, valueStart, carried, call)
+  if target != NoSymId: bindClosure(c, target, callbacks, slots)
   # A write to a shared variable or through a pointer is a barrier, once the
   # destination itself is accounted for.
   let written = writtenRootOf(c.typeCache, n, c.p.aliasInits)
@@ -5576,37 +7832,13 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
   # Now handle the destination (a Symbol; the NJVL `(v symId version)` form
   # is no longer produced, see the `VV` branch of `traverseStmt`)
   let destSymId = extractSymIdForStore(n)
-  # `outer = toOpenArray(a)` rebinds what `outer` aliases, exactly as the
-  # `let outer = toOpenArray(a)` form does in `traverseLocal`. `result` is
-  # included: it is never `kill`ed, so the scope-exit check below cannot judge
-  # it (`checkEscapingBorrow` above has the final say on that), but the borrow
-  # it holds lasts until the proc returns, and `result = toOpenArray(s); s.add x`
-  # would hand the caller a view into reallocated storage. Globals and `var`
-  # parameters stay out: a global is shared storage this analysis does not
-  # follow, and a `var openArray` parameter cannot be replaced at all.
-  if destSymId != NoSymId and
-     (destSymId == c.p.resultSym or not outlivesProc(c, destSymId)) and
-     canCarryBorrow(c, valueStart):
-    # What the value carries is asked *before* the destination's own borrow
-    # ends: `a = toOpenArray(a, 1, 2)` is derived from `a` itself, so `a` keeps
-    # what it borrowed instead of ending up borrowing from itself.
-    let carried = borrowsCarriedBy(c, valueStart)
-    var fromItself = false
-    for b in carried:
-      if locRootSym(c, b.loc) == destSymId: fromItself = true
-    if not fromItself:
-      call.borrower = destSymId
-      endBorrow(c, destSymId)
-      for b in carried:
-        if borrowMode(c, b.loc).isTracked:
-          var b = b
-          b.borrower = destSymId
-          c.p.flow.borrows.incl b
   if destSymId != NoSymId:
     let symId = destSymId
     if n.kind == Symbol: checkSharedAccess c, n
     checkLetStore(c, symId, n.info)
     let x = getLocalInfo(c.typeCache, symId)
+    # A write-only use still captures the address of a var parameter.
+    if x.crossedProc > 0: noteBorrowCapture(c, symId, x)
     if isParamLike(x.kind) and isElementView(c, x.typ):
       c.buildErr n.info, "a `var openArray` parameter cannot be replaced; only its elements can change"
 
@@ -5673,7 +7905,7 @@ proc storeValue(c: var FirContext; n: var Cursor; valueStart, valueFacts, rhs: C
       if hasRhs and fact.a != fact.b:
         addAsgnFact c, fact
     markTupleDestInit c, n
-    traverseExpr c, n, call
+    traverseStoreDest c, n, call
   # Last: the checks and facts above read the value, which was computed before
   # the store. `members(g).n = g.n + 1` relates the stored value to the old `g.n`.
   invalidateContainers(c, dest)
@@ -5690,7 +7922,10 @@ proc traverseAsgn(c: var FirContext; n: var Cursor; call: var CallContext) =
   traverseExpr c, value, call
   let temps = c.p.lentTemps
   checkMovedOut c, valueStart, "moved", temps, false
+  let dest = n
   storeValue c, n, valueStart, normalizedArith(c, valueStart), valueStart, call
+  # Include any view the same assignment just stored, e.g. (view(a), a).
+  preserveBorrowedOwner(c, valueStart, dest)
   n = asgnStart; skip n
 
 proc traverseIncDec(c: var FirContext; n: var Cursor; call: var CallContext) =
@@ -6457,35 +8692,73 @@ proc forIterFirstArg(c: var FirContext; iter: Cursor): Cursor =
     skip r # the callee
     if r.hasMore: result = r
 
-proc declareForVars(c: var FirContext; vars: Cursor; firstArg: Cursor;
-                    binders: var seq[SymId]) =
+proc borrowIteration(c: var FirContext; name: SymId; argument: Cursor;
+                     loopOnly: bool) =
+  ## In `for x in wrap(a).data`, the field of the temporary is only
+  ## the descriptor. The loop reads a's storage on every iteration.
+  let arg = if argument.exprKind == HaddrX: argument.childCursor else: argument
+  let typ = skipModifier(getType(c.typeCache, arg))
+  let view = carriesViews(typ)
+  if (loopOnly and not view) or borrowMode(c, argument) == HasAddr: return
+  var sources = @[BorrowInfo(loc: argument)]
+  if view:
+    borrowsCarriedBy(c, arg, sources)
+    # The iterator may reread the descriptor, but a copy of the yielded
+    # view depends only on the storage the descriptor points to.
+    if not loopOnly and sources.len > 1:
+      let item = skipModifier(getLocalInfo(c.typeCache, name).typ)
+      sources[0].loopOnly = isArrayView(typ) or copiesArrayDescriptor(typ, item)
+      if isArrayView(typ, viewElementsOnly = true) and carriesViews(item):
+        followArrayElements(c, item, sources, 1, inLoop = true)
+  for b in sources:
+    let mode = borrowMode(c, b.loc)
+    if mode != HasAddr and throughPointer(c, b.loc, {RefT}):
+      # A second alias of the ref could invalidate the loop's storage.
+      buildErr c, argument.info, "cannot iterate over a location reached " &
+        "through a `ref`: an alias of the `ref` could mutate it during the " &
+        "loop; iterate by index, or over `uncheckedBorrow(...)` to take that risk"
+      break
+    elif mode.isTracked:
+      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: b.loc, info: argument.info,
+                                      loopOnly: loopOnly or b.loopOnly)
+
+proc declareForVars(c: var FirContext; vars: Cursor; binders: var seq[SymId]) =
   ## Nothing in the Final IR assigns a `for`'s loop variables (the iterator is
-  ## inlined later), so they are declared and initialized here. A `var T` or
-  ## `lent T` binder borrows from the iterator's first argument.
+  ## inlined later), so they are declared and initialized here.
   var vars = vars
   if vars.substructureKind in {UnpackflatU, UnpacktupU}:
     vars = sub(vars) # peek only, never left
     while vars.hasMore:
-      declareForVars c, vars, firstArg, binders
+      declareForVars c, vars, binders
       skip vars
   elif isLocal(vars.symKind):
     let local = asLocal(vars)
     let name = local.name.symId
     c.typeCache.registerLocal(name, vars.symKind, local.typ)
+    for frame in c.p.tries.mitems: frame.locals.incl name
     markInit c, name
     c.forBinders.incl name
     binders.add name
-    if local.typ.typeKind in {MutT, LentT} and not cursorIsNil(firstArg):
-      let mode = borrowMode(c, firstArg)
-      if mode != HasAddr and throughPointer(c, firstArg, {RefT}):
-        # The borrow would be keyed to this location, but an alias of the `ref`
-        # mutates it under another one that does not overlap it:
-        # `for x in r.s: r2.s.add x` reallocates what the loop reads from.
-        buildErr c, firstArg.info, "cannot iterate over a location reached " &
-          "through a `ref`: an alias of the `ref` could mutate it during the " &
-          "loop; iterate by index, or over `uncheckedBorrow(...)` to take that risk"
-      elif mode.isTracked:
-        c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: firstArg, info: firstArg.info)
+
+proc borrowIterArgs(c: var FirContext; firstArg: Cursor; binders: openArray[SymId]) =
+  if cursorIsNil(firstArg) or binders.len == 0: return
+  # A `var T`, `lent T` or view binder borrows the first argument.
+  var bound = false
+  for name in binders:
+    let typ = getLocalInfo(c.typeCache, name).typ
+    if borrowsFrameParam(typ):
+      if typ.typeKind == MutT: c.p.mutableBinders[name] = firstArg
+      borrowIteration(c, name, firstArg, false)
+      if sharesViews(typ): rememberRef(c, name, refOrigins(c, firstArg))
+      bound = true
+  # Even an iterator yielding plain values can read any of its view
+  # arguments again after the loop body runs. These borrows end with
+  # the loop and are never carried by a copy of the yielded value.
+  var arg = firstArg
+  if bound: skip arg
+  while arg.hasMore:
+    borrowIteration(c, binders[0], arg, true)
+    skip arg
 
 proc traverseFor(c: var FirContext; n: var Cursor) =
   ## `(for iterCall vars body)`. The iterator's `.ensures` about the loop
@@ -6504,7 +8777,8 @@ proc traverseFor(c: var FirContext; n: var Cursor) =
       isBarrierCall(c.typeCache, iter, c.p.aliasInits, iterNamed)
     traverseExpr c, n, call
     var binders: seq[SymId] = @[]
-    declareForVars c, n, firstArg, binders
+    declareForVars c, n, binders
+    borrowIterArgs c, firstArg, binders
     skip n # the loop variables
     let liveBefore = c.p.tr.live
     analyseLoopBody c, n, iterBarrier, iterNamed
@@ -6609,8 +8883,10 @@ proc traverseRet(c: var FirContext; n: var Cursor; call: var CallContext) =
       if providesResult:
         # `return toOpenArray(a)` returns the value directly rather than storing
         # it into `result` first, so `traverseAsgn`'s escape check never sees it.
-        checkBorrowOutlivesProc(c, n)
-        checkResultBorrow(c, n)
+        if canCarryBorrow(c, n):
+          let carried = borrowsForStore(c, n)
+          checkBorrowOutlivesProc(c, n, carried)
+          checkResultBorrow(c, n, carried)
       let value = n
       traverseExpr c, n, call
       if providesResult:
@@ -6631,6 +8907,7 @@ proc traverseRaise(c: var FirContext; n: var Cursor; call: var CallContext) =
       inc n # bare re-raise
     else:
       traverseExpr c, n, call
+  recordRaiseBorrows(c)
   leaveToRaise(c)
 
 func addCaseFacts(c: var FirContext; selSym: SymId; ranges: Cursor) =
@@ -6715,7 +8992,7 @@ proc traverseCase(c: var FirContext; n: var Cursor) =
     c.p.flow.rollbackTo cp
 
 proc enterAfterRaise(c: var FirContext; cp: FlowCp; live: bool; w: LoopWrites;
-                     borrows: seq[BorrowInfo]) =
+                     borrows: seq[BorrowInfo]; knownEdges = true) =
   ## The state a raise in a `try` hands its `except` or `fin`. A raise can
   ## leave at any point of the code before the handler, at a call to a
   ## `.raises` routine as much as at a `raise`, and no edge of the Final IR
@@ -6725,7 +9002,25 @@ proc enterAfterRaise(c: var FirContext; cp: FlowCp; live: bool; w: LoopWrites;
   c.p.flow.rollbackTo cp
   c.p.tr.live = live
   forgetWrites(c, w)
-  c.p.flow.inclBorrows borrows
+  if knownEdges:
+    # The incoming edges already include everything that survived.
+    # Adding the pre-try set would revive overwritten holders.
+    c.p.flow.restoreBorrows borrows
+  else:
+    # A handler without any recorded raise retains the conservative
+    # pre-try state as well (tborrow_branch_errors).
+    c.p.flow.inclBorrows borrows
+
+proc writtenHolders(c: var FirContext; n: Cursor; dest: var seq[SymId]) =
+  if n.exprKind == TupconstrX:
+    var e = n.childCursor
+    skip e # tuple type
+    while e.hasMore:
+      writtenHolders(c, e, dest)
+      skip e
+  else:
+    let root = locRootSym(c, n)
+    if root != NoSymId: dest.add root
 
 proc traverseTry(c: var FirContext; n: var Cursor) =
   ## `(try body (except ...)* (fin ...)?)`. A handler is entered as
@@ -6748,14 +9043,27 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
   scanWrites(c, n, w)
   var fin = n
   skip fin
-  while fin.substructureKind == ExceptU: skip fin
+  var catchesAll = false
+  while fin.substructureKind == ExceptU:
+    if fin.childCursor.isDotToken: catchesAll = true
+    skip fin
+  c.p.tries.add TryBorrows(locals: initHashSet[SymId]())
   if fin.substructureKind == FinU: c.p.fins.add fin
 
   traverseStmt c, n, call # try body
-  # A handler may run after any point of the body, so it starts with what was
-  # borrowed before the `try` or is borrowed where the body ended.
+  # A store after the last possible raise reaches only normal return.
+  let bodyMayRaise = c.p.tries[^1].mayRaise
   var bodyBorrows: seq[BorrowInfo] = @[]
-  for b in c.p.flow.borrows: bodyBorrows.add b
+  if bodyMayRaise:
+    for b in c.p.tries[^1].raised: bodyBorrows.add b
+  else:
+    for b in c.p.flow.borrows:
+      if b.borrower notin c.p.tries[^1].locals: bodyBorrows.add b
+  # A catch-all consumes the raises seen so far. Raises from a handler
+  # bypass its siblings and still pass through the fin.
+  if catchesAll:
+    c.p.tries[^1].mayRaise = false
+    c.p.tries[^1].raised = default(Borrows)
 
   var merged = default(FlowSnap)   # join of the fall-through of body + handlers
   var haveMerged = false
@@ -6774,9 +9082,10 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
         if isLocal(n.symKind):
           let local = asLocal(n)
           c.typeCache.registerLocal(local.name.symId, n.symKind, local.typ)
+          for frame in c.p.tries.mitems: frame.locals.incl local.name.symId
           boundExc = local.name.symId
         skip n
-      enterAfterRaise(c, cp, baseLive, w, bodyBorrows)
+      enterAfterRaise(c, cp, baseLive, w, bodyBorrows, bodyMayRaise)
       # The bound exception value is initialized *in the handler* — mark it after
       # resetting to the pre-try state, which would otherwise discard the init.
       if boundExc != NoSymId:
@@ -6788,6 +9097,10 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
         merged = if haveMerged: joinSnap(merged, snapshot(c.p.flow)) else: snapshot(c.p.flow)
         haveMerged = true
 
+  let protected = c.p.tries.pop()
+  var propagates = protected.mayRaise
+  var pending: seq[BorrowInfo] = @[]
+  for b in protected.raised: pending.add b
   if n.substructureKind == FinU:
     discard c.p.fins.pop()
     var entry = merged
@@ -6802,23 +9115,42 @@ proc traverseTry(c: var FirContext; n: var Cursor) =
       forgetWritesOf(c, n)
       e[1] = snapshot(c.p.flow)
       c.p.flow.rollbackTo here
-    restoreExits(c.p.tr, taken)
-    enterAfterRaise(c, cp, baseLive, wAll, bodyBorrows)
-    if haveEntry: c.p.flow.inclInits entry
-    # An exit's borrows end with the scopes it leaves.
-    if haveMerged: c.p.flow.inclBorrows borrowsOf(merged)
+    enterAfterRaise(c, cp, baseLive, wAll, pending)
+    if haveEntry:
+      c.p.flow.inclInits entry
+      for b in borrowsOf(entry):
+        if b.borrower notin protected.locals: c.p.flow.borrows.incl b
+    let firstWrite = c.p.writes.len
     n.into:
       traverseStmt c, n, call # finally body
-    if not haveMerged: c.p.tr.live = false
-    elif c.p.tr.live:
-      # Past the `fin` only the fall-through goes on, with its own inits.
-      c.p.flow.inclInits merged
+    if c.p.tr.live:
+      var written: seq[SymId] = @[]
+      for i in firstWrite ..< c.p.writes.len:
+        let location = c.p.writes[i]
+        if location.kind in {DirectWrite, ElementStore}:
+          writtenHolders(c, location.loc, written)
+      for e in taken.mitems: passFinally(e[1], c.p.flow, written)
+      if propagates: passFinally(pending, c.p.flow, written)
+      if haveMerged:
+        # Past the fin only fall-through goes on, with its own inits.
+        c.p.flow.inclInits merged
+        passFinally(merged, c.p.flow, written)
+        c.p.flow.restoreBorrows merged
+      else:
+        c.p.tr.live = false
+    else:
+      propagates = false
+    restoreExits(c.p.tr, taken)
   elif haveMerged:
     c.p.tr.live = true
     setTo(c.p.flow, cp, merged)
   else:
     c.p.tr.live = false
     c.p.flow.rollbackTo cp
+  # Only now can an enclosing handler see what survived this fin.
+  if propagates and c.p.tries.len > 0:
+    c.p.tries[^1].mayRaise = true
+    for b in pending: recordRaiseBorrow(c, b)
   restoreExits(c.p.tr, outerExits)
   n = tryStart; skip n # close 'try'
 
@@ -6837,12 +9169,15 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   # default-value question below is not its to answer.
   let isForeignStorage = hasPragma(n, ImportcP) or hasPragma(n, ImportcppP)
   let isInline = hasPragma(n, InlineP)
+  if kind == CursorY or hasPragma(n, CursorP): c.p.cursorLocals.incl name
   skip n # pragmas
-  c.typeCache.registerLocal(name, kind, n)
   let localType = n
-  if destroyIsBarrier(c, kind, localType): c.p.destroysAtExit = true
   skip n # type
   let initStart = n
+  let keepInit = kind == LetY or (kind == VarY and initStart.isSymbol and isViewRef(localType))
+  c.typeCache.registerLocal(name, kind, localType, if keepInit: initStart else: default(Cursor))
+  for frame in c.p.tries.mitems: frame.locals.incl name
+  if destroyIsBarrier(c, kind, localType): c.p.destroysAtExit = true
   if not n.isDotToken or skipInitCheck:
     markInit(c, name)
   elif kind in {GvarY, GletY, TvarY, TletY} and not isForeignStorage:
@@ -6882,7 +9217,7 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     elif mode == NotBorrowable:
       buildErr c, n.info, "cannot borrow from '" & asNimCode(inner) &
         "': path is not borrowable; use 'addr' to override or a temporary move"
-  elif not isInline and derivesView(c, n):
+  elif not isInline and (canCarryBorrow(c, n) or establishesBorrow(c, n)):
     # `let v = toOpenArray(s)`: `v` keeps aliasing `s` until `v` is killed, so
     # `s` must not be mutated in between. Unlike the `(haddr X)` case a path we
     # cannot follow is not an error here — the argument may legitimately be a
@@ -6894,15 +9229,12 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
     # alive far past the statement that needed it. Their aliasing is covered
     # precisely, and only for the duration of the call, by the inline-var
     # look-through in `locInner`.
-    call.borrower = name
-    if borrowMode(c, n).isTracked:
-      c.p.flow.borrows.incl BorrowInfo(borrower: name, loc: n, info: n.info)
-  elif not isInline and canCarryBorrow(c, n):
+    if derivesView(c, n): call.borrower = name
     # `let a = b` for a view `b`: `a` aliases whatever `b` does, so it takes over
     # `b`'s borrow. Otherwise `b = toOpenArray(r)` would release the only borrow
     # on `b`'s old source while `a` still points into it. A constructor or a
     # conversion carries the borrows of the views it stores.
-    for b in borrowsCarriedBy(c, n):
+    for b in borrowsForStore(c, n):
       if borrowMode(c, b.loc).isTracked:
         var b = b
         b.borrower = name
@@ -6912,9 +9244,24 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
   if not n.isDotToken:
     checkRangeAssign c, localType, n
   traverseExpr c, n, call
+  if kind in {VarY, LetY} and not isInline and not initStart.isDotToken and sharesViews(localType):
+    rememberRef(c, name, refOrigins(c, initStart))
+  if kind in {VarY, LetY} and (c.p.nested or c.p.closureWrites.len > 0):
+    if isSeqContainer(localType):
+      noteInitialSeqLength(c, name, initStart)
+    elif kind == VarY and isArrayView(localType) and not initStart.isDotToken:
+      c.p.callbackViewInits[name] = initStart
+    var paths: seq[BorrowInfo] = @[]
+    closureBindings(c, initStart, paths)
+    if kind == LetY:
+      if paths.len > 0: c.p.closureWrites[name] = move paths
+    else:
+      bindClosure(c, name, paths)
   if not initStart.isDotToken:
     let temps = c.p.lentTemps
     checkMovedOut c, initStart, "moved", temps, false
+    if name notin c.p.cursorLocals and localType.typeKind notin {MutT, LentT, OutT}:
+      preserveBorrowedOwner(c, initStart)
   # `let last = x - 1` is a *fact*, and the Final IR states the bound of every
   # `for i in 0 ..< s.len` in exactly that shape: an `(inline)` temp equal to
   # `s.len`, and only as long as the facts say so — a loop body that shrinks `s`
@@ -6937,7 +9284,10 @@ proc traverseLocal(c: var FirContext; n: var Cursor; call: var CallContext) =
       addBoundFacts c, a, initStart
     elif not sumWithBoundedTerm(c, initStart, getVarId(c, name)):
       addBoundFacts c, getVarId(c, name), initStart
-  if isInline: c.p.tempStart[name] = c.p.writes.len
+  if isInline:
+    c.p.tempStart[name] = c.p.writes.len
+    if not c.p.hasViewTemp and carriesViews(skipModifier(localType)):
+      c.p.hasViewTemp = true
   n = localStart; skip n
   # The local now holds a value proven to be within its range (if any), so
   # record that for downstream obligations that reference this symbol.
@@ -7015,6 +9365,87 @@ proc traverseAssert(c: var FirContext; n: var Cursor) =
             buildErr c, info, "cannot prove assertion: " & asNimCode(cond)
         assumeCond(c, cond, rd)
 
+proc collectClosureUses(n: Cursor; routine: SymId;
+                        deps: var Table[SymId, seq[SymId]]; uses: var seq[Cursor]) =
+  ## A direct call does not retain its callee. A nested caller needs the
+  ## same environment, and a local let can name the very same closure.
+  if n.isSymbol:
+    uses.add n
+  elif n.isTagLit and n.finalIrKind notin {KillV, UnknownV}:
+    if n.stmtKind in {ProcS, FuncS, IteratorS, ConverterS, MethodS}:
+      let decl = asRoutine(n, SkipInclBody)
+      if not decl.isGeneric: collectClosureUses(decl.body, decl.name.symId, deps, uses)
+    elif n.symKind == LetY:
+      let local = asLocal(n)
+      if local.val.isSymbol and pool.symIsLocal(local.name.symId):
+        deps.mgetOrPut(local.val.symId, @[]).add local.name.symId
+      else:
+        collectClosureUses(local.val, routine, deps, uses)
+    elif n.stmtKind notin {TemplateS, MacroS, TypeS, CommentS, PragmasS}:
+      var child = sub(n)
+      # A delayed call retains its callee in the scheduled frame.
+      if n.exprKind in CallKinds - {DelayX} and child.isSymbol:
+        if routine != NoSymId: deps.mgetOrPut(child.symId, @[]).add routine
+        skip child
+      while child.hasMore:
+        collectClosureUses(child, routine, deps, uses)
+        skip child
+
+proc checkClosureCaptures(c: var FirContext; body: Cursor; outer: var seq[ViewCapture]) =
+  ## Check uses in the scope that owns the captured view. An escaping
+  ## closure keeps the descriptor alive, but cannot keep its referent
+  ## alive. The closure type does not communicate that borrow to callers.
+  var borrowed = initTable[SymId, SymId]()
+  var queue: seq[SymId] = @[]
+  for cap in c.p.captures:
+    if cap.levels > 0:
+      var parent = cap
+      dec parent.levels
+      outer.add parent
+    elif cap.routine notin borrowed:
+      borrowed[cap.routine] = cap.view
+      queue.add cap.routine
+  if queue.len == 0: return
+  var deps = initTable[SymId, seq[SymId]]()
+  var uses: seq[Cursor] = @[]
+  collectClosureUses(body, NoSymId, deps, uses)
+  # Independent of declaration order, including mutually recursive calls.
+  var i = 0
+  while i < queue.len:
+    let src = queue[i]
+    inc i
+    if src in deps:
+      let view = borrowed.getOrQuit(src)
+      for dest in deps.getOrQuit(src):
+        if dest notin borrowed:
+          borrowed[dest] = view
+          queue.add dest
+  for use in uses:
+    if use.symId in borrowed:
+      let sym = borrowed.getOrQuit(use.symId)
+      let kind = if borrowedParameter(getLocalInfo(c.typeCache, sym)): "parameter" else: "view"
+      buildErr c, use.info, "closure capturing borrowed " & kind & " '" &
+        asNimCode(sym) & "' may escape its scope"
+
+proc capturedWrites(c: var FirContext): seq[BorrowInfo] =
+  ## An enclosing routine can borrow a variable after declaring a
+  ## closure that writes to it. Check these writes when the closure runs.
+  result = c.p.capturedCalls
+  for i in 0 ..< c.p.writes.len:
+    let w = c.p.writes[i]
+    if w.kind notin {DirectWrite, SinkArgument}: continue
+    let root = locRoot(c, w.loc, true)
+    if not root.isSymbol or getLocalInfo(c.typeCache, root.symId).crossedProc == 0: continue
+    # Keep field and array paths, but never let the closure's own
+    # inline temps appear in a caller's type cache.
+    var path = nextSelector(c, w.loc, true)
+    var base = path
+    while isSelector(base): base = base.childCursor
+    if not base.isSymbol or base.symId != root.symId: path = root
+    addClosureWrite(result, BorrowInfo(loc: path, onCall: WritesOnCall))
+
+include borrowlastuse
+
 proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   var call = freshCall()
   let decl = n
@@ -7023,6 +9454,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   # cannot inherit a statement from whatever came before it.
   var p = ProcCon(flow: initFlowState(), tr: initFlowTracker(),
                   tempStart: initTable[SymId, int](),
+                  nested: nested, noDestroy: nested and c.p.noDestroy,
                   currentProcStart: decl, stmtContext: decl.info,
                   ownOlds: initTable[string, VarId]())
   # Seed with the enclosing init-set only for genuinely nested procs (closures),
@@ -7036,6 +9468,8 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     inheritInits(p.flow, c.p.flow)
     p.aliased = c.p.aliased
     p.aliasInits = c.p.aliasInits
+    p.closureWrites = c.p.closureWrites
+    p.closureDecls = c.p.closureDecls
   var outer = move c.p
   c.p = ensureMove p
   let procStart = n
@@ -7052,6 +9486,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
   for i in 0 ..< BodyPos:
     if i == ProcPragmasPos:
       c.p.procCanRaise = hasPragma(n, RaisesP)
+      c.p.noDestroy = c.p.noDestroy or hasPragma(n, NodestroyP)
       isExternProc = hasPragma(n, ImportcP) or hasPragma(n, ImportcppP) or
                      hasPragma(n, ImportjsP)
       isAsm = hasPragma(n, AssemblerP)
@@ -7101,6 +9536,7 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     snapshotOlds c, ownEnsures, entry
     c.p.ownOlds = entry.olds
 
+  let body = n
   # Analyze body. Generic procs are only checked once instantiated. Extern
   # (importc/importcpp) procs satisfy their contract at the C level and have no
   # meaningful Nim body — and the lowered body of an extern func with a doc /
@@ -7114,6 +9550,8 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
     block:
       var scan = n
       collectAliased(c.typeCache, scan, c.p.aliasInits, c.p.aliased)
+    if LastViewReadFeature in c.features and decl.symKind != IteratorY:
+      planLastViewReads(c, n)
     traverseStmt c, n, call
     # Falling off the end is an exit too.
     verifyEnsures c, (if c.p.resultSym != NoSymId: getVarId(c, c.p.resultSym) else: InvalidVarId), decl.info, c.p.resultSym
@@ -7140,6 +9578,13 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
           buildErr c, info, "cannot prove that " & asNimCode(sym) & " has been initialized"
   else:
     skip n
+  if nested and (c.p.writes.len > 0 or c.p.capturedCalls.len > 0):
+    var captured = capturedWrites(c)
+    if captured.len > 0:
+      outer.closureWrites[symId] = move captured
+  if nested:
+    outer.closureDecls[symId] = decl
+  if c.p.captures.len > 0: checkClosureCaptures(c, body, outer.captures)
   n = procStart; skip n
   c.p = ensureMove outer
 
@@ -7152,6 +9597,54 @@ proc traversePragmaBlock(c: var FirContext; n: var Cursor; call: var CallContext
       traverseStmt c, n, call
   c.assumeSync = oldAssumeSync
 
+proc usesTemp(n: Cursor; names: var seq[SymId]): bool =
+  ## Does `n` read one of `names`? A hoisted operand made from one is read
+  ## later, so it joins them.
+  if n.isSymbol: return n.symId in names
+  result = false
+  if n.isTagLit and n.finalIrKind != KillV:
+    var child = sub(n)
+    while child.hasMore:
+      if usesTemp(child, names): result = true
+      skip child
+    if result and isLocal(n.symKind):
+      let local = asLocal(n)
+      if hasPragma(local.pragmas, InlineP): names.add local.name.symId
+
+proc lastTempUse(n: Cursor; temp: SymId): int =
+  ## The statement of this list after which `temp` is not read again, or -1.
+  result = -1
+  var names = @[temp]
+  var stmt = n
+  skip stmt # its declaration
+  var last = -1
+  var inUse = false
+  while stmt.hasMore:
+    if stmt.finalIrKind == KillV:
+      # Without it, code outside of the list can still read the variable.
+      if mentions(stmt, temp): return last
+    # An `unknown` is judged as a part of the call before it.
+    inUse = usesTemp(stmt, names) or (inUse and stmt.finalIrKind == UnknownV)
+    if inUse: last = toUniqueId(stmt)
+    skip stmt
+
+proc selectedViewTemp(n: Cursor): SymId =
+  ## The hidden variable that takes the value of an `if`, `case`, `try` or
+  ## `block` expression, if that value can borrow.
+  result = NoSymId
+  if n.symKind == VarY:
+    let local = asLocal(n)
+    if local.val.isDotToken and pool.symString(local.name.symId).startsWith("`") and
+        borrowsByValue(local.typ):
+      result = local.name.symId
+
+proc endTemp(c: var FirContext; temp: SymId) =
+  ## Nobody can name such a variable, so what it borrowed is free again once
+  ## the statement with the expression is done.
+  for b in c.p.flow.borrows:
+    if not b.refOrigin and locRootSym(c, b.loc) == temp: return
+  endBorrow c, temp
+
 proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   ## `call` holds what the calls of the preceding statement established; an
   ## `(unknown …)` reads it and leaves it for the next one, every other
@@ -7159,11 +9652,15 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   if n.finalIrKind != UnknownV:
     call = freshCall()
   let start = n
+  if c.p.liveViews.len != 0 and toUniqueId(start) in c.p.liveViews:
+    c.p.flow.borrows.endDeadViews(c.p.readHolders, c.p.liveViews.getOrQuit(toUniqueId(start)))
   # See `stmtContext`: a statement from another file is expanded code, and
   # naming it would send the reader to a template body in the stdlib.
   if n.info.isValid and (cursorIsNil(c.p.currentProcStart) or
                          n.info.file == c.p.currentProcStart.info.file):
     c.p.stmtContext = n.info
+  let conditional = n.finalIrKind in {IteV, LoopV, LabV} or n.stmtKind in {CaseS, TryS, ForS}
+  if conditional: inc c.p.branchDepth
   case n.finalIrKind
   of IteV:
     traverseIte c, n
@@ -7207,10 +9704,16 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
         let s = extractSymId(m)
         if s != NoSymId: dying.add s
         skip m
-      var escaping: seq[BorrowInfo] = @[]
+      var escaping, closed, saved: seq[BorrowInfo] = @[]
       for b in c.p.flow.borrows:
-        if b.borrower notin dying and locRootSym(c, b.loc) in dying:
+        if b.borrower in dying or b.refOrigin: continue
+        if b.onCall == CallsOnCall and locRootSym(c, b.loc) in dying:
+          saveCapturedCalls(c, b, dying, saved)
+          closed.add b
+        elif b.onCall == NoCallEffect and locRootSym(c, b.loc) in dying:
           escaping.add b
+      for b in closed: c.p.flow.borrows.excl b
+      for b in saved: c.p.flow.borrows.incl b
       for b in escaping:
         buildErr c, b.info, "borrow of " & borrowedName(c, locRootSym(c, b.loc)) &
           " escapes its scope; it does not live long enough"
@@ -7265,8 +9768,14 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     case n.stmtKind
     of StmtsS, ScopeS, BlockS:
       n.into:
+        var temps: seq[tuple[name: SymId, last: int]] = @[]
         while n.hasMore:
+          let stmt = toUniqueId(n)
+          let temp = selectedViewTemp(n)
+          if temp != NoSymId: temps.add (temp, lastTempUse(n, temp))
           traverseStmt c, n, call
+          for t in temps:
+            if t.last == stmt: endTemp c, t.name
     of AsgnS:
       traverseAsgn c, n, call
     of ForS:
@@ -7283,7 +9792,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
       traverseLocal c, n, call
     of ProcS, FuncS, IteratorS, ConverterS, MethodS:
       # Nested routine - analyze and advance past it
-      c.typeCache.openScope()
+      c.typeCache.openScope(ProcScope)
       inc c.nestedProcs
       traverseProc c, n, true
       dec c.nestedProcs
@@ -7300,6 +9809,12 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
         let yieldType = c.p.yieldType
         if isYield and not cursorIsNil(yieldType):
           checkStoreNilMatch c, value, yieldType
+          # The loop body can save a yielded view. Its binder tracks the
+          # first argument, so check the same contract as a returned view.
+          if borrowsByValue(yieldType):
+            let carried = borrowsForStore(c, value)
+            checkBorrowOutlivesProc(c, value, carried)
+            checkResultBorrow(c, value, carried)
       # The caller's loop body runs here and may write any shared variable.
       if isYield: forgetShared(c)
     of EmitS, InclS, ExclS:
@@ -7323,7 +9838,9 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
     else:
       # Unknown statement - skip it wholesale
       skip n
+  if conditional: dec c.p.branchDepth
   if c.p.lentTemps.len > 0: readTemps c, start
+  if c.p.hiddenViews.len > 0: reportHiddenViews c
 
 proc traverseToplevel(c: var FirContext; n: var Cursor; call: var CallContext) =
   ## `call` as for `traverseStmt`.
@@ -7360,6 +9877,7 @@ type
   Verdicts = object
     ## What the analysis decided, keyed by token position in the lowered module.
     base: Cursor
+    dupReads: HashSet[int]
     dischargedIndexes: HashSet[int]
     provenCalls: HashSet[int]
 
@@ -7405,6 +9923,8 @@ proc copyArrat(dest: var TokenBuf; n: var Cursor; v: Verdicts;
 
 proc copyWithVerdicts(dest: var TokenBuf; n: var Cursor; v: Verdicts;
                       ren: Table[SymId, SymId]) =
+  let dup = v.dupReads.len > 0 and cursorToPosition(v.base, n) in v.dupReads
+  if dup: dest.addParLe DupX, n.info
   case n.kind
   of Symbol:
     var sym = n.symId
@@ -7445,6 +9965,7 @@ proc copyWithVerdicts(dest: var TokenBuf; n: var Cursor; v: Verdicts;
           copyWithVerdicts dest, n, v, ren
   else:
     dest.takeTree n
+  if dup: dest.addParRi()
 
 proc emitRequiresBody(dest: var TokenBuf; decl: Cursor; v: Verdicts) =
   ## The routine as written, named `bodyOfRequires` and with its `.requires`
@@ -7557,13 +10078,13 @@ proc applyVerdictsTopLevel(dest: var TokenBuf; n: var Cursor; v: Verdicts;
     var noRen = initTable[SymId, SymId]()
     copyWithVerdicts dest, n, v, noRen
 
-proc applyVerdicts(buf: var TokenBuf; dischargedIndexes, provenCalls: HashSet[int];
+proc applyVerdicts(buf: var TokenBuf; dischargedIndexes, provenCalls, dupReads: HashSet[int];
                    splits: HashSet[SymId]) =
   var res = createTokenBuf(buf.len)
   block:
     var n = beginRead(buf)
     let v = Verdicts(base: n, dischargedIndexes: dischargedIndexes,
-                     provenCalls: provenCalls)
+                     provenCalls: provenCalls, dupReads: dupReads)
     while n.hasMore:
       applyVerdictsTopLevel res, n, v, splits
     endRead(n)
@@ -7626,13 +10147,18 @@ proc analyzeFinalIr*(finalBuf: var TokenBuf; moduleSuffix: string; features: set
     c.root = fin
     var call = freshCall()
     traverseToplevel c, fin, call
+    if c.p.captures.len > 0:
+      var outer: seq[ViewCapture] = @[]
+      let body = c.root
+      checkClosureCaptures(c, body, outer)
     endRead(fin)
 
   c.typeCache.closeScope()
   # Only this module's routines are split here; imported ones were split by
   # their own module.
-  if c.dischargedIndexes.len > 0 or c.provenCalls.len > 0 or ownSplits.len > 0:
-    applyVerdicts(finalBuf, c.dischargedIndexes, c.provenCalls, ownSplits)
+  if c.dischargedIndexes.len > 0 or c.provenCalls.len > 0 or
+      c.dupReads.len > 0 or ownSplits.len > 0:
+    applyVerdicts(finalBuf, c.dischargedIndexes, c.provenCalls, c.dupReads, ownSplits)
   result = ensureMove c.errors
 
 proc analyzeContractsFinalIr*(input: var TokenBuf; moduleSuffix: string; features: set[Feature]; bits: int; verbose = false): TokenBuf =

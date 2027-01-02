@@ -1,0 +1,2 @@
+tests/nimony/cps/tdelay_capture_errors.nim(7, 17) Error: closure capturing borrowed view 'v' may escape its scope [pass --verbose for the Final IR]
+tests/nimony/cps/tdelay_capture_errors.nim(8, 17) Error: closure capturing borrowed parameter 'x' may escape its scope [pass --verbose for the Final IR]

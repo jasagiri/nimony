@@ -383,6 +383,10 @@ proc typeHasPragma*(n: Cursor; pragma: NimonyPragma; bodyKindRestriction = NoTyp
         break
   return false
 
+proc carriesViews*(n: Cursor): bool
+proc isViewRef*(n: Cursor): bool
+proc isSeqOfInlineViews*(n: Cursor): bool
+
 proc isViewType*(n: Cursor): bool =
   ## A type that borrows: a `.view` type, a nominal type that holds a view by
   ## value (`.hasView`), an alias of one, or a tuple or array that holds one by
@@ -395,10 +399,14 @@ proc isViewType*(n: Cursor): bool =
     result = false
     var f = sub(n)
     while f.hasMore and not result:
-      result = isViewType(getTupleFieldType(f))
+      # A lent or var field stores a reference to caller storage. Passing
+      # its owner by value would leave an inline element in the callee.
+      let field = getTupleFieldType(f)
+      result = field.typeKind in {LentT, MutT, OutT} or isViewType(field) or
+        isSeqOfInlineViews(field)
       skip f
   of ArrayT:
-    result = isViewType(n.childCursor)
+    result = isViewType(n.childCursor) or isSeqOfInlineViews(n.childCursor)
   else:
     result = false
     var counter = 20
@@ -459,28 +467,148 @@ proc holdsPointer*(n: Cursor): bool =
   var seen = initHashSet[SymId]()
   result = holdsPointer(n, seen)
 
-proc isMutOpenArray*(n: Cursor): bool =
-  ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable
-  ## storage: what it views can be written no matter what holds it, like the
-  ## target of a `ptr`.
+proc matchesContainer(n: Cursor; head: SymId; includeOpenArray: bool;
+                      elem: var Cursor): bool =
   result = false
   var counter = 20
   var n = n
-  while counter > 0 and not result:
+  while counter > 0:
     dec counter
     if n.typeKind == InvokeT:
       n = n.childCursor
+      elem = n
+      skip elem # head
     if not n.isSymbol: break
-    if n.symId == pool.symId(MutOpenArrayHeadName):
-      result = true
+    if n.symId == head or (includeOpenArray and n.symId == pool.symId(OpenArrayHeadName)):
+      return true
     else:
       let res = tryLoadSym(n.symId)
       if res.status != LacksNothing or res.decl.symKind != TypeY: break
       let decl = asTypeDecl(res.decl)
       if decl.typevars.typeKind == InvokeT:
-        n = decl.typevars.childCursor # the head of an instance
+        n = decl.typevars # keep the element type of an instance
       else:
         n = decl.body # an alias, if a symbol
+
+proc systemInstanceName*(decl: Cursor): string =
+  ## Recognize compiler instantiations by their original system declaration.
+  if not isRoutine(decl.symKind): return ""
+  let origin = asRoutine(decl, SkipInclBody).typevars
+  if origin.typeKind != AtT or not origin.childCursor.isSymbol: return ""
+  let s = origin.childCursor.symId
+  if pool.symModule(s) != SystemModuleSuffix: return ""
+  result = pool.symBasename(s)
+
+proc isArrayView*(n: Cursor; mutableOnly = false; viewElementsOnly = false): bool =
+  var elem = default(Cursor)
+  result = matchesContainer(n, pool.symId(MutOpenArrayHeadName), not mutableOnly, elem) and
+    (not viewElementsOnly or (not cursorIsNil(elem) and elem.hasMore and carriesViews(elem)))
+
+proc isSeqContainer*(n: Cursor): bool =
+  var elem = default(Cursor)
+  result = matchesContainer(n, pool.symId(SeqHeadName), false, elem)
+
+proc seqViewElement(n: Cursor): Cursor =
+  # Like tuples and arrays, the elements of an owning sequence may
+  # themselves be sequences holding view descriptors.
+  var elem = default(Cursor)
+  if matchesContainer(n, pool.symId(SeqHeadName), false, elem) and
+      not cursorIsNil(elem) and elem.hasMore and (carriesViews(elem) or isViewRef(elem)):
+    return elem
+  result = default(Cursor)
+
+proc isSeqOfViews*(n: Cursor): bool =
+  ## A seq owns its allocation even when its elements carry borrows.
+  ## Keep this separate from the view type and parameter passing rules.
+  result = not cursorIsNil(seqViewElement(n))
+
+proc isSeqOfInlineViews*(n: Cursor): bool =
+  ## Like `isSeqOfViews`, but does not follow a ref. The body of its object
+  ## need not be known yet when a type is declared.
+  var elem = default(Cursor)
+  result = matchesContainer(n, pool.symId(SeqHeadName), false, elem) and
+    not cursorIsNil(elem) and elem.hasMore and
+    (isViewType(elem) or isSeqOfInlineViews(elem))
+
+proc reachesView(n: Cursor; visited: var HashSet[SymId]; viaRef = false): bool =
+  ## Does a value of type `n` hold a view, or a ref that leads to one? The
+  ## elements of a seq count as part of the value. `viaRef`: only the latter.
+  if not viaRef and isViewType(n): return true
+  var elem = default(Cursor)
+  if matchesContainer(n, pool.symId(SeqHeadName), false, elem):
+    return not cursorIsNil(elem) and elem.hasMore and reachesView(elem, visited, viaRef)
+  result = false
+  if n.isSymbol:
+    if visited.containsOrIncl(n.symId): return false
+    let res = tryLoadSym(n.symId)
+    if res.status == LacksNothing and res.decl.symKind == TypeY:
+      let decl = asTypeDecl(res.decl)
+      result = not decl.isGeneric and reachesView(decl.body, visited, viaRef)
+  else:
+    case n.typeKind
+    of RefT:
+      result = if viaRef: isViewRef(n) else: reachesView(n.childCursor, visited)
+    of DistinctT, ArrayT:
+      result = reachesView(n.childCursor, visited, viaRef)
+    of TupleT:
+      var f = sub(n)
+      while f.hasMore and not result:
+        result = reachesView(getTupleFieldType(f), visited, viaRef)
+        skip f
+    of ObjectT:
+      var f = sub(n)
+      result = not f.isDotToken and reachesView(f, visited, viaRef) # the base object
+      skip f
+      var fields = initObjFieldIter()
+      while not result and nextField(fields, f):
+        result = reachesView(asLocal(f).typ, visited, viaRef)
+        skip f
+    else: discard
+
+proc carriesViews*(n: Cursor): bool =
+  ## A copy of such a value holds the same borrows. A tuple or array can
+  ## hold a seq of views just as an object can. The seq itself still owns its
+  ## allocation. For a ref see `isViewRef`.
+  result = isViewType(n)
+  if not result and n.typeKind != RefT:
+    var visited = initHashSet[SymId]()
+    result = reachesView(n, visited)
+
+proc isViewRef*(n: Cursor): bool =
+  ## Copying a ref to a holder keeps its descriptors alive, but does
+  ## not extend the lifetime of the storage those descriptors point to.
+  result = false
+  if n.typeKind == RefT:
+    var visited = initHashSet[SymId]()
+    result = reachesView(n.childCursor, visited)
+
+proc sharesViews*(typ: Cursor): bool =
+  ## Two copies of such a value lead to the same object, so a view stored
+  ## through one of them is seen through the other.
+  var visited = initHashSet[SymId]()
+  result = reachesView(skipModifier(typ), visited, viaRef = true)
+
+proc ownsViews*(n: Cursor): bool =
+  ## A value that owns what it consists of, such as a seq of views or an
+  ## object with a ref to a view holder. It is no view itself, so it is
+  ## passed and moved like any other value.
+  result = carriesViews(n) and not isViewType(n)
+
+proc borrowsByValue*(typ: Cursor): bool =
+  ## Copying a descriptor does not copy the referenced storage.
+  let value = skipModifier(typ)
+  typ.typeKind == VarargsT or carriesViews(value) or isViewRef(value)
+
+proc borrowsFrameParam*(typ: Cursor): bool =
+  ## A delayed call or an iterator value can retain a parameter after
+  ## its caller returns. Even a sink parameter can contain a view.
+  typ.typeKind in {MutT, OutT, LentT} or borrowsByValue(typ)
+
+proc isMutOpenArray*(n: Cursor): bool =
+  ## Is `n` a `MutOpenArray[T]`, or an alias of one? It points to writable
+  ## storage: what it views can be written no matter what holds it, like the
+  ## target of a `ptr`.
+  result = isArrayView(n, mutableOnly = true)
 
 proc varIsTheView*(n: Cursor): bool =
   ## Is `n` a `.view` type (or an alias of one), like `openArray[T]`? A `var`
@@ -500,6 +628,49 @@ proc varIsTheView*(n: Cursor): bool =
     if hasPragma(impl.pragmas, ViewP): return true
     n = impl.body # an alias, if a symbol
 
+proc toTypeImpl*(n: Cursor): Cursor
+
+proc descriptorElement(n: Cursor): Cursor =
+  ## An array or a seq can store a copy of a descriptor. Do not cross
+  ## objects or tuples: another field may own the storage it points to.
+  result = seqViewElement(n)
+  if cursorIsNil(result):
+    let t = toTypeImpl(n)
+    if t.typeKind == ArrayT: result = t.childCursor
+
+proc arrayDescriptor(n: Cursor): Cursor =
+  ## Stop at the descriptor, including when it views other descriptors.
+  result = n
+  while not cursorIsNil(result) and not isArrayView(result):
+    result = descriptorElement(result)
+
+proc copiesArrayDescriptor*(collection, elem: Cursor): bool =
+  ## Copying an openArray descriptor keeps its referent, not the slot
+  ## that held it. A view of the slots themselves has a different type.
+  let source = arrayDescriptor(descriptorElement(collection))
+  if cursorIsNil(source): return false
+  let target = arrayDescriptor(elem)
+  if cursorIsNil(target): return false
+  if sameTrees(source, target): return true
+  # A read-only conversion of a MutOpenArray still points into the
+  # same storage. A view of the slots has a different element type.
+  var src, dst = default(Cursor)
+  result = matchesContainer(source, pool.symId(MutOpenArrayHeadName), false, src) and
+    matchesContainer(target, pool.symId(OpenArrayHeadName), false, dst) and
+    not cursorIsNil(src) and not cursorIsNil(dst) and src.hasMore and dst.hasMore and
+    sameTrees(src, dst)
+
+proc canBackSeqViews*(param, ret: Cursor): bool =
+  ## An element of the returned seq can view storage inside the first
+  ## argument. A sink gives up that storage, a view only passes it on,
+  ## and a scalar like the size in newSeqOf(size, v) owns no elements.
+  if param.typeKind in {SinkT, StaticT}: return false
+  let t = skipModifier(param)
+  let elem = seqViewElement(ret)
+  if not cursorIsNil(elem) and copiesArrayDescriptor(t, elem): return false
+  result = (t.isSymbol or t.typeKind in {ArrayT, TupleT, ObjectT, DistinctT, InvokeT}) and
+    not varIsTheView(t)
+
 proc firstParamPassedByRef*(params: Cursor): bool =
   ## A routine whose result is a `var T`, a `lent T` or a view (`openArray`, a
   ## `.view` object) hands out a location derived from its first parameter
@@ -509,8 +680,10 @@ proc firstParamPassedByRef*(params: Cursor): bool =
   ## write through a `var T` would never reach the caller. So such a parameter
   ## is passed by reference, exactly as if it were `{.byref.}` (which
   ## `system.toOpenArray` spells out by hand). A first parameter of a view
-  ## type keeps the classical by-size passing all value parameters get (#3187);
-  ## so do the other exemptions below, which the view-result rule had first.
+  ## type keeps the classical by-size passing all value parameters get (#3187).
+  ## A holder can own storage alongside its views, e.g. an inline array.
+  ## Returning a view of that array needs the caller's holder. The same goes
+  ## for a view of an array of descriptors.
   ## `params` is the `(params …)` of a routine or proc type; its return type
   ## follows it. Every pass that decides how a parameter of a call is passed
   ## has to ask this, or the callee and its callers disagree on the calling
@@ -520,14 +693,17 @@ proc firstParamPassedByRef*(params: Cursor): bool =
   skip ret
   var p = params
   p = sub(p)
-  if (ret.typeKind in {MutT, LentT} or isViewType(ret)) and p.hasMore:
+  # A heap object can retain a descriptor into a by-value argument.
+  let returnsView = ret.typeKind in {MutT, LentT} or isViewType(ret) or isViewRef(ret)
+  if p.hasMore and (returnsView or ownsViews(ret)):
     let t = takeLocal(p, SkipFinalParRi).typ
+    if not returnsView and not canBackSeqViews(t, ret): return false
     # Nothing to fix for a parameter that already is an address (`var`,
     # `lent`, `ptr`, `ref`), that the callee owns (`sink`), that has no
     # runtime existence, or that is a view.
     result = t.typeKind notin {SinkT, MutT, OutT, LentT, PtrT, RefT, VarargsT,
                                TypekindT, UntypedT, TypedT, TypedescT, StaticT} and
-             not isViewType(t)
+             not varIsTheView(t)
   else:
     result = false
 

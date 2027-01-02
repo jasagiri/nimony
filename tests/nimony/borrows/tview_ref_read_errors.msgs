@@ -1,0 +1,5 @@
+tests/nimony/borrows/tview_ref_read_errors.nim(7, 13) Error: borrow of 'a' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_read_errors.nim(11, 40) Error: borrow of 'b' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_read_errors.nim(19, 10) Error: borrow of 'd' escapes its scope; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_read_errors.nim(23, 13) Error: borrow of 'r' escapes the proc; a returned view can only borrow from the first parameter [pass --verbose for the Final IR]
+tests/nimony/borrows/tview_ref_read_errors.nim(28, 15) Error: borrow of 'items' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
