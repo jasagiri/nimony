@@ -64,6 +64,16 @@ import nimony_model, programs, decls, typenav, sembasics, reporters,
 import ".." / hexer / lifter
 
 type
+  CheckStage* = enum
+    ModuleStart    ## `n` is the lowered module
+    BeforeStmt     ## `borrows` may be active when the statement `n` starts ...
+    AfterStmt      ## ... and after it
+    Refused        ## `n` is the location that must not change because of `borrows`;
+                   ## without a borrower, the same statement still reads the value
+    ModuleEnd      ## the module is checked, its errors are not reported yet
+
+  BorrowObserver* = proc (stage: CheckStage; n: Cursor; reachable: bool; borrows: Borrows) {.nimcall.}
+
   BorrowableCheck = enum
     IsBorrowable       ## rooted at a local or a parameter
     IsBorrowableFromConst
@@ -326,6 +336,26 @@ type
     verbose: bool                      # --verbose: dump final IR on init/contract
                                        # failures for easier debugging
     bits: int                          # target `int` width for compile-time folding
+
+proc ignoreBorrows(stage: CheckStage; n: Cursor; reachable: bool; borrows: Borrows) {.nimcall.} =
+  discard
+
+when defined(nimony):
+  {.feature: "assumeSync".}  # `borrowObserver` is set once by the single-threaded CLI
+
+var borrowObserver*: BorrowObserver = ignoreBorrows
+  ## For a tool that explains borrows: it is told what the check knows. It has no
+  ## way to change a verdict. A loop body can be checked twice; the last visit of a
+  ## statement counts.
+
+proc observe(c: FirContext; stage: CheckStage; n: Cursor) {.inline.} =
+  borrowObserver(stage, n, c.p.tr.live, c.p.flow.borrows)
+
+proc observeRefusal(c: FirContext; n: Cursor; b: BorrowInfo) =
+  if c.rereading: return # see `buildErr`
+  var blocking = Borrows()
+  blocking.incl b
+  borrowObserver(Refused, n, c.p.tr.live, blocking)
 
 # `c.facts` reads/writes the fact set inside the journaled `FlowState`; the bulk
 # of the pass mutates facts through this alias, so it stays spelled `c.facts`.
@@ -812,12 +842,14 @@ proc checkBorrowConflict(c: var FirContext; mut: Cursor; info: NifLineInfo;
       if keepsIncoming(c, mut, b): continue
       if (justBorrowed == NoSymId or b.borrower != justBorrowed) and
           overlaps(c, mut, true, b.loc, true):
+        observeRefusal(c, mut, b)
         conflict = true
         break
   if not readsInlineTemp(c, mut):
     for t in lentTemps:
       let init = c.p.inlineVars.getOrQuit(t)
       if overlaps(c, mut, true, init, true):
+        observeRefusal(c, mut, BorrowInfo(borrower: t, loc: init, info: init.info))
         conflict = true
         break
   if conflict:
@@ -5307,6 +5339,7 @@ proc invalidatedView(c: var FirContext; carried: openArray[BorrowInfo]): bool =
             c.dupReads.incl cursorToPosition(c.root, w.loc)
             continue
           let action = if w.kind == SinkArgument: "passed to a 'sink' parameter" else: "mutated"
+          observeRefusal(c, w.loc, b)
           buildErr c, w.loc.info, "'" & asNimCode(locRootSym(c, w.loc)) &
             "' is borrowed and cannot be " & action
           return true
@@ -5359,6 +5392,7 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor; copiesViews = false) =
         if not stale and not keepsIncoming(c, w, b):
           stale = overlaps(c, w, true, b.loc, true)
       if stale:
+        observeRefusal(c, w, BorrowInfo(borrower: NoSymId, loc: r, info: r.info))
         buildErr c, w.info, "'" & asNimCode(locRootSym(c, w)) &
           "' is borrowed and cannot be mutated"
 
@@ -7738,6 +7772,7 @@ proc checkStoreBorrowConflict(c: var FirContext; dest: Cursor;
       if keepsIncoming(c, dest, b): continue
       if overlaps(c, dest, true, b.loc, true) and borrowMode(c, b.loc).isTracked and
           not varIsTheView(getType(c.typeCache, nextSelector(c, b.loc, true))):
+        observeRefusal(c, dest, b)
         buildErr c, dest.info, "'" & asNimCode(locRootSym(c, dest)) &
           "' is borrowed by the right-hand side and cannot be overwritten"
         return
@@ -9654,6 +9689,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   let start = n
   if c.p.liveViews.len != 0 and toUniqueId(start) in c.p.liveViews:
     c.p.flow.borrows.endDeadViews(c.p.readHolders, c.p.liveViews.getOrQuit(toUniqueId(start)))
+  observe(c, BeforeStmt, start)
   # See `stmtContext`: a statement from another file is expanded code, and
   # naming it would send the reader to a template body in the stdlib.
   if n.info.isValid and (cursorIsNil(c.p.currentProcStart) or
@@ -9841,6 +9877,7 @@ proc traverseStmt(c: var FirContext; n: var Cursor; call: var CallContext) =
   if conditional: dec c.p.branchDepth
   if c.p.lentTemps.len > 0: readTemps c, start
   if c.p.hiddenViews.len > 0: reportHiddenViews c
+  observe(c, AfterStmt, start)
 
 proc traverseToplevel(c: var FirContext; n: var Cursor; call: var CallContext) =
   ## `call` as for `traverseStmt`.
@@ -10145,12 +10182,14 @@ proc analyzeFinalIr*(finalBuf: var TokenBuf; moduleSuffix: string; features: set
   block:
     var fin = beginRead(finalBuf)
     c.root = fin
+    observe(c, ModuleStart, c.root)
     var call = freshCall()
     traverseToplevel c, fin, call
     if c.p.captures.len > 0:
       var outer: seq[ViewCapture] = @[]
       let body = c.root
       checkClosureCaptures(c, body, outer)
+    observe(c, ModuleEnd, c.root)
     endRead(fin)
 
   c.typeCache.closeScope()
