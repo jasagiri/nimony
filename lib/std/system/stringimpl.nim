@@ -16,11 +16,11 @@ const
 
 const LongStringDataOffset = 3 * sizeof(int)  ## byte offset of LongString.data from start
 
-# OOM cookie: "\nD^OOM\0" packed inline (slen=7). Detect with `isOom(s)`.
+# OOM cookie: a short string, "\nD^OOM\0" (slen=7; "\nD\0", slen=3, on 32-bit) in `bytes`, `more` nil. See `isOom`.
 when defined(bigEndian):
-  const OomBytes*: uint = 0x070A445E4F4F4D00'u
+  const OomBytes*: uint = when sizeof(uint) == 8: 0x070A445E4F4F4D00'u else: 0x030A4400'u
 else:
-  const OomBytes*: uint = 0x004D4F4F5E440A07'u
+  const OomBytes*: uint = when sizeof(uint) == 8: 0x004D4F4F5E440A07'u else: 0x00440A03'u
 
 template strOom(s: var string; failedLen: int) =
   {.cast(noSideEffect).}: oomHandler failedLen
@@ -76,13 +76,15 @@ func rawData(s {.byref.}: string): ptr UncheckedArray[char] {.inline.} =
 
 # ---- length ----
 
-func len*(s: string): int {.alwaysInline, semantics: "string.len", ensures: (0 <= result).} =
+func len*(s: string): int {.alwaysInline, semantics: "string.len",
+    ensures: (0 <= result and result <= MaxContainerLen).} =
   result = ssLen(s)
   if result > PayloadSize:
     result = s.more.fullLen
   # A length is never negative: `ssLen` is one byte of the header, and `fullLen`
-  # is only ever set from a non-negative length.
-  {.assume: 0 <= result.}
+  # is only ever set from a non-negative length within the capacity. Nor is it
+  # past `MaxContainerLen`: `allocLong` refuses such a capacity.
+  {.assume: 0 <= result and result <= MaxContainerLen.}
 
 func high*(s: string): int {.alwaysInline.} = len(s) - 1
 func low*(s: string): int {.inline.} = 0
@@ -100,8 +102,8 @@ func isOom*(s: string): bool {.inline.} =
 # ---- hashing ----
 #
 # `std/hashes` cannot see this representation and `system` cannot import
-# `std/hashes`, so the mixing steps are restated here. THEY MUST STAY IN LOCK-STEP
-# WITH `hashes.!&` AND `hashes.!$` — `hash(string)` is just an inline shim for
+# `std/hashes`, so the mixing steps are restated here. They must stay in lock-step
+# with `hashes.!&` and `hashes.!$` — `hash(string)` is just an inline shim for
 # `hashStr`, and two different mixes would silently split every table.
 
 template hashMix(h: uint; val: uint): uint =
@@ -212,7 +214,7 @@ func hashStrLong(v: uint; sl: int; more: ptr LongString): uint {.noinline.} =
         inc i
 
 func hashStr*(s: string): uint {.alwaysInline, noSideEffect, raises: [], tags: [].} =
-  ## Hash of `s`'s bytes. The VALUE is mixing the chars one at a time (`!&`/`!$`);
+  ## Hash of `s`'s bytes. The value is mixing the chars one at a time (`!&`/`!$`);
   ## the fetch is the prefix word the ABI already has. Short strings stay in this
   ## wrapper (`charAt` of `bytes`). Longer ones call `hashStrLong` for the tail.
   ## By-value and `{.alwaysInline.}` so intern does not call out or take an
@@ -247,7 +249,7 @@ iterator items*(s: string): char {.inline.} =
   ## implicit `string`→`openArray` conversion, and then pays a bounds-checked
   ## `a[i]` per byte — a call the native backend does not inline, ~34
   ## instructions each, millions of them per emitted module. Resolving the
-  ## payload pointer ONCE and indexing it raw is the whole win; the bound is
+  ## payload pointer once and indexing it raw is the whole win; the bound is
   ## `0 ..< len(s)` either way, so no check is being skipped, only hoisted.
   ##
   ## As with `readRawData`, the pointer is captured up front: growing `s` from
@@ -271,13 +273,31 @@ iterator pairs*(s: string): (int, char) {.inline.} =
       yield (i, p[i])
       inc i
 
+iterator mitems*(s: var string): var char {.inline.} =
+  ## Walks `s`'s bytes, writable in place.
+  ##
+  ## A string cannot be a `var openArray` (#2924): its buffer is copy-on-write
+  ## and a long string caches its first `AlwaysAvail` chars inline. So this
+  ## makes the buffer unique before the walk and syncs the cache when it ends,
+  ## also when the body leaves the loop early.
+  let n = len(s)
+  if n > 0 and makeUnique(s):
+    let p = rawData(s)
+    try:
+      var i = 0
+      while i < n:
+        yield p[i]
+        inc i
+    finally:
+      endStore(s)
+
 # ---- lifecycle hooks ----
 
 func `=wasMoved`*(s: var string) {.exportc: "nimStrWasMoved", inline.} =
   s.bytes = 0
 
 func destroyHeapStr(more: ptr LongString) {.noinline.} =
-  ## The cold half of `=destroy`. Only a HEAP string reaches here, and on the
+  ## The cold half of `=destroy`. Only a heap string reaches here, and on the
   ## compiler's own workload that is 0.17% of destroys — so this is the same
   ## split, for the same reason, as `hashStr`/`hashStrLong` above.
   ##
@@ -306,22 +326,32 @@ func `=destroy`*(s: string) {.exportc: "nimStrDestroy", alwaysInline.} =
   if ssLen(s) == HeapSlen:
     destroyHeapStr(s.more)
 
+# A `func` may write the own storage of its `var` parameter, not what the
+# parameter points to. The heap block of a long string is part of the string's
+# value, which is what the `{.cast(noSideEffect).}` in the routines below state.
+func isUniqueHeap(s: string): bool {.inline.} =
+  ## Is the heap block of the long string `s` unshared?
+  {.cast(noSideEffect).}:
+    result = arcIsUnique(s.more.rc)
+
 func `=copy`*(dest: var string; src: string) {.exportc: "nimStrCopy", nodestroy.} =
   let ssrc = ssLen(src)
   if ssrc <= PayloadSize:
     # short/medium: destroy dest heap block if any, then bitcopy
     let sdest = ssLen(dest)
     if sdest == HeapSlen:
-      if arcDec(dest.more.rc):
-        dealloc(dest.more)
+      {.cast(noSideEffect).}:
+        if arcDec(dest.more.rc):
+          dealloc(dest.more)
     copyMem(addr dest.bytes, addr src.bytes, sizeof(string))
   else:
     # long or static: COW share
     if addr(dest) == addr(src): return
     let sdest = ssLen(dest)
     if sdest == HeapSlen:
-      if arcDec(dest.more.rc):
-        dealloc(dest.more)
+      {.cast(noSideEffect).}:
+        if arcDec(dest.more.rc):
+          dealloc(dest.more)
     if ssrc == HeapSlen:
       {.cast(noSideEffect).}:
         arcInc(src.more.rc)
@@ -335,21 +365,32 @@ func `=dup`*(s: string): string {.exportc: "nimStrDup", inline, nodestroy.} =
 
 # ---- cstring length ----
 
-when defined(nimNativeIo):
-  func strlen(a: cstring): csize_t =
-    ## Freestanding (`nimony n`, libc-free): scan for the NUL terminator directly.
-    var i = 0
-    while a[i] != '\0': inc i
-    result = csize_t(i)
-else:
-  func strlen(a: cstring): csize_t {.importc: "strlen", header: "<string.h>".}
+func strlen(a: cstring): csize_t =
+  ## Freestanding (`nimony n`, libc-free): scan for the NUL terminator directly.
+  var i = 0
+  while a[i] != '\0': inc i
+  result = csize_t(i)
 
-func len*(a: cstring): int {.inline, ensures: (0 <= result).} =
+func len*(a: cstring): int {.inline, ensures: (0 <= result and result <= MaxContainerLen).} =
   if a == nil: result = 0
   else:
     result = a.strlen.int
-    # `strlen` counts bytes; no C string is longer than `high(int)`.
-    {.assume: 0 <= result.}
+    # `strlen` counts bytes of one block in the address space, which holds
+    # less than `MaxContainerLen` of them.
+    {.assume: 0 <= result and result <= MaxContainerLen.}
+
+func allocLong(cap: int): ptr LongString {.inline.} =
+  ## A block for a long string of capacity `cap`, nil on failure. There is always
+  ## room for the inline prefix, which `endStore`, `add` and `setLen` copy whole.
+  ## A `cap` past `MaxContainerLen` fails like an exhausted heap: that bounds `len`.
+  if cap > MaxContainerLen: result = nil
+  else: result = cast[ptr LongString](alloc(LongStringDataOffset + max(cap, AlwaysAvail)))
+
+func growCap(newLen, grown: int): int {.inline.} =
+  ## `grown` (a growth policy's answer, at least `newLen`) without letting the
+  ## policy alone push a valid length past `MaxContainerLen`.
+  result = grown
+  if result > MaxContainerLen and newLen <= MaxContainerLen: result = MaxContainerLen
 
 func initLongString(p: ptr LongString; len, cap: int) {.inline.} =
   ## Sets up the header of a freshly allocated, not yet shared block.
@@ -370,15 +411,15 @@ func ensureUniqueLong(s: var string; oldLen, newLen: int) =
   let sl = ssLen(s)
   let isHeap = sl == HeapSlen
   let cap = if isHeap: s.more.capImpl else: 0
-  if isHeap and arcIsUnique(s.more.rc) and newLen <= cap:
-    s.more.fullLen = newLen
+  if isHeap and isUniqueHeap(s) and newLen <= cap:
+    {.cast(noSideEffect).}: s.more.fullLen = newLen
     # Prefix already matches the heap once the string is long; recopying it on
     # every append (via `copyMem` of a runtime 0..7) dominated bif.
     if oldLen < AlwaysAvail:
       copyMem(inlinePtrV(s), addr s.more.data[0], oldLen)
   else:
-    let newCap = if newLen > cap: max(newLen, ssResize(cap)) else: cap
-    let p = cast[ptr LongString](alloc(LongStringDataOffset + newCap))
+    let newCap = if newLen > cap: growCap(newLen, max(newLen, ssResize(cap))) else: cap
+    let p = allocLong(newCap)
     if p != nil:
       initLongString(p, newLen, newCap)
       if isHeap:
@@ -411,8 +452,8 @@ func ensureUniqueLong(s: var string; oldLen, newLen: int) =
       strOom s, LongStringDataOffset + newCap
 
 func transitionToLong(s: var string; sl: int; newLen: int) =
-  let newCap = max(newLen, ssResize(newLen))
-  let p = cast[ptr LongString](alloc(LongStringDataOffset + newCap))
+  let newCap = growCap(newLen, max(newLen, ssResize(newLen)))
+  let p = allocLong(newCap)
   if p != nil:
     initLongString(p, newLen, newCap)
     copyMem(addr p.data[0], inlinePtrV(s), sl)
@@ -439,56 +480,98 @@ func readRawDataStable*(s: var string; start = 0): ptr UncheckedArray[char] =
 
 # ---- mutation helpers ----
 
-func prepareMutation*(s: var string) =
-  ## Ensures s's data is uniquely owned (not shared with another string or static).
+func makeUnique(s: var string): bool =
+  ## `prepareMutation`, telling whether `s` may now be written in place:
+  ## `false` when the private copy was refused and `s` is the OOM marker.
+  result = true
   let sl = ssLen(s)
-  if sl == StaticSlen or (sl == HeapSlen and not arcIsUnique(s.more.rc)):
-    if sl == HeapSlen:
-      # Reached only when `not arcIsUnique`, i.e. the count is non-zero and
-      # another owner remains to free the block. That guard is what makes
-      # discarding the result safe: `arcDec` may answer "you are the last one"
-      # without writing the decrement back, and here nobody would act on it.
-      discard arcDec(s.more.rc)
+  if sl == StaticSlen or (sl == HeapSlen and not isUniqueHeap(s)):
     let old = s.more
     let oldLen = old.fullLen
-    let p = cast[ptr LongString](alloc(LongStringDataOffset + oldLen))
+    let p = allocLong(oldLen)
     if p != nil:
       initLongString(p, oldLen, oldLen)
       copyMem(addr p.data[0], addr old.data[0], oldLen)
+      if sl == HeapSlen:
+        {.cast(noSideEffect).}:
+          if arcDec(old.rc):
+            dealloc(old)
       s.more = p
       setSSLen(s, HeapSlen)
     else:
+      if sl == HeapSlen:
+        {.cast(noSideEffect).}:
+          if arcDec(old.rc):
+            dealloc(old)
       strOom s, LongStringDataOffset + oldLen
+      result = false
+
+func prepareMutation*(s: var string) =
+  ## Ensures s's data is uniquely owned (not shared with another string or static).
+  ## On allocation failure `s` becomes the OOM marker (see `isOom`).
+  discard makeUnique(s)
 
 # ---- beginStore / endStore for bulk writes ----
 
-func beginStore*(s: var string; newLen: int; start = 0): ptr UncheckedArray[char]
-    {.noSideEffect, raises: [], tags: [].} =
-  ## Sets s.len to `newLen` (new bytes are uninitialized), ensures unique
-  ## ownership, and returns a pointer to s[start] for bulk writing.
-  ## Call endStore(s) after writing to sync the inline cache.
-  ## To keep the current length, pass `s.len`.
-  let sl = ssLen(s)
-  let curLen = if sl > PayloadSize: s.more.fullLen else: sl
-  if newLen <= PayloadSize and sl <= PayloadSize:
-    # Stay inline/medium.
-    if newLen != curLen:
-      setSSLen(s, newLen)
-    result = cast[ptr UncheckedArray[char]](cast[uint](inlinePtrV(s)) + uint(start))
-  elif sl <= PayloadSize:
+func beginStoreLong(s: var string; sl, newLen, start: int): ptr UncheckedArray[char]
+    {.noinline, noSideEffect, raises: [], tags: [].} =
+  ## `beginStore` for a string that is long or has to become long. Everything
+  ## that can allocate lives here, so that `beginStore` itself calls nothing on
+  ## its way through the inline case.
+  if sl <= PayloadSize:
     # Inline/medium → long.
-    transitionToLong(s, curLen, newLen)
-    result = cast[ptr UncheckedArray[char]](cast[uint](addr s.more.data[0]) + uint(start))
+    transitionToLong(s, sl, newLen)
   else:
     # Already long: resize within heap (no transition back to inline).
-    ensureUniqueLong(s, curLen, newLen)
-    result = cast[ptr UncheckedArray[char]](cast[uint](addr s.more.data[0]) + uint(start))
+    ensureUniqueLong(s, s.more.fullLen, newLen)
+  # Both leave `s` long with a block, or -- refused -- the inline OOM marker
+  # with `more` set to nil, and an address computed from that would point at
+  # nothing.
+  let m = s.more
+  if m != nil:
+    result = cast[ptr UncheckedArray[char]](addr m.data[start])
+  else:
+    result = nil
+
+func beginStore*(s: var string; newLen: int; start = 0): ptr UncheckedArray[char]
+    {.inline, noSideEffect, raises: [], tags: [].} =
+  ## Sets s.len to `newLen` (new bytes are uninitialized), ensures unique
+  ## ownership, and returns a pointer to s[start] for bulk writing.
+  ## Call endStore(s) (or endStore(s, start)) after writing to sync the inline cache.
+  ## To keep the current length, pass `s.len`.
+  ##
+  ## Returns `nil` when the storage could not be allocated: `s` is then the
+  ## OOM marker (see `isOom`) and nothing may be written.
+  let newLen = max(newLen, 0)
+  let start = min(max(start, 0), newLen)
+  let sl = ssLen(s)
+  if newLen <= PayloadSize and sl <= PayloadSize:
+    # Stay inline/medium: the common case, and the one that calls nothing.
+    if newLen != sl:
+      if newLen < sl and newLen <= AlwaysAvail:
+        zeroSwarPad(s, newLen)
+      else:
+        setSSLen(s, newLen)
+    result = cast[ptr UncheckedArray[char]](cast[uint](inlinePtrV(s)) + uint(start))
+  else:
+    result = beginStoreLong(s, sl, newLen, start)
 
 func endStore*(s: var string) {.inline, noSideEffect, raises: [], tags: [].} =
   ## Syncs the hot prefix cache after a bulk write via beginStore.
   ## No-op for short/medium strings.
   if ssLen(s) > PayloadSize:
     copyMem(inlinePtrV(s), addr s.more.data[0], AlwaysAvail)
+
+func endStore*(s: var string; start: int) {.inline, noSideEffect, raises: [], tags: [].} =
+  ## Syncs the hot prefix cache after a bulk write starting at `start`.
+  ## No-op when `start >= AlwaysAvail` (the inline prefix was not touched)
+  ## or for short/medium strings.
+  ##
+  ## Only pass a non-zero `start` when `start <= oldLen` (all bytes before
+  ## `start` were already initialized and in sync) and nothing before `start`
+  ## was modified; across multiple `beginStore` calls pass the minimum `start`.
+  if start < AlwaysAvail:
+    endStore(s)
 
 # ---- add char / string ----
 
@@ -500,23 +583,23 @@ func add*(s: var string; c: char) =
     setSSLen(s, newLen)
   elif sl > PayloadSize:
     let l = s.more.fullLen
-    if sl == HeapSlen and arcIsUnique(s.more.rc) and l < s.more.capImpl:
-      s.more.data[l] = c
-      s.more.fullLen = l + 1
+    if sl == HeapSlen and isUniqueHeap(s) and l < s.more.capImpl:
+      {.cast(noSideEffect).}: s.more.data[l] = c
+      {.cast(noSideEffect).}: s.more.fullLen = l + 1
       if l < AlwaysAvail:
         setInline(s, l, c)
     else:
       let oldLen = s.more.fullLen
       ensureUniqueLong(s, oldLen, oldLen + 1)
       if ssLen(s) == HeapSlen:
-        s.more.data[oldLen] = c
+        {.cast(noSideEffect).}: s.more.data[oldLen] = c
         if oldLen < AlwaysAvail:
           setInline(s, oldLen, c)
   else:
     # sl == PayloadSize → transition to long
     transitionToLong(s, sl, sl + 1)
     if ssLen(s) == HeapSlen:
-      s.more.data[sl] = c
+      {.cast(noSideEffect).}: s.more.data[sl] = c
 
 func add*(s: var string; part: string) =
   let partLen = part.len
@@ -569,6 +652,7 @@ template zeroSwarPad(s: var string; newLen: int) =
 # ---- setLen / shrink ----
 
 func shrink*(s: var string; newLen: int) =
+  let newLen = max(newLen, 0)
   if newLen <= s.len:
     let sl = ssLen(s)
     if sl <= PayloadSize:
@@ -580,13 +664,15 @@ func shrink*(s: var string; newLen: int) =
     else:
       # Heap or static: keep the buffer allocated, just update fullLen.
       # Avoids alloc/dealloc flip-flops when callers shrink and then grow.
-      # `prepareMutation` promotes a static literal into a heap copy if we
-      # are about to mutate, so `s.more.fullLen = newLen` is safe afterwards.
-      prepareMutation(s)
-      s.more.fullLen = newLen
-      copyMem(inlinePtrV(s), addr s.more.data[0], min(newLen, AlwaysAvail))
+      # `makeUnique` promotes a static literal into a heap copy if we are
+      # about to mutate, so `s.more.fullLen = newLen` is safe afterwards. On
+      # refusal `s` is already the (shorter) OOM marker, with no `more`.
+      if makeUnique(s):
+        {.cast(noSideEffect).}: s.more.fullLen = newLen
+        copyMem(inlinePtrV(s), addr s.more.data[0], min(newLen, AlwaysAvail))
 
 func setLen*(s: var string; newLen: int) =
+  let newLen = max(newLen, 0)
   if newLen <= s.len:
     shrink(s, newLen)
     return
@@ -594,7 +680,6 @@ func setLen*(s: var string; newLen: int) =
   if sl <= PayloadSize:
     let curLen = s.len
     if newLen <= PayloadSize:
-      let inl = inlinePtrV(s)
       if newLen > curLen:
         zeroMem(inlinePtrAt(s, curLen), newLen - curLen)
         setSSLen(s, newLen)
@@ -626,14 +711,15 @@ func `[]`*(s: string; i: int): char {.requires: (i < len(s) and i >= 0), alwaysI
 
 func `[]=`*(s: var string; i: int; c: char) {.requires: (i < len(s) and i >= 0),
     ensures: len(s) == old(len(s)), inline.} =
-  prepareMutation(s)
-  if ssLen(s) > PayloadSize:
-    s.more.data[i] = c
-    if i < AlwaysAvail: setInline(s, i, c)
-  else:
-    setInline(s, i, c)
+  # A refused copy leaves the 7-char OOM marker, which `i` may lie past.
+  if makeUnique(s):
+    if ssLen(s) > PayloadSize:
+      {.cast(noSideEffect).}: s.more.data[i] = c
+      if i < AlwaysAvail: setInline(s, i, c)
+    else:
+      setInline(s, i, c)
   # A character is written into the payload; the length lives in the header
-  # byte and in `fullLen`, which neither write reaches, and `prepareMutation`
+  # byte and in `fullLen`, which neither write reaches, and `makeUnique`
   # copies a shared payload without changing its length.
   {.assume: len(s) == old(len(s)).}
 
@@ -656,7 +742,7 @@ func substr*(s: string; first, last: int): string =
     setSSLen(result, newLen)
     copyMem(inlinePtrV(result), cast[pointer](cast[uint](src) + uint(f)), newLen)
   else:
-    let p = cast[ptr LongString](alloc(LongStringDataOffset + newLen))
+    let p = allocLong(newLen)
     if p != nil:
       initLongString(p, newLen, newLen)
       copyMem(addr p.data[0], cast[pointer](cast[uint](src) + uint(f)), newLen)
@@ -672,9 +758,9 @@ func substr*(s: string; first = 0): string =
 
 # ---- SWAR / comparison helpers ----
 
-proc bswap64(x: uint64): uint64 {.intrinsic: "Bswap", noSideEffect.}
-proc ctz64(x: uint64): int32    {.intrinsic: "Ctz", noSideEffect.}
-proc clz64(x: uint64): int32    {.intrinsic: "Clz", noSideEffect.}
+func bswap64(x: uint64): uint64 {.intrinsic: "Bswap", noSideEffect.}
+func ctz64(x: uint64): int32    {.intrinsic: "Ctz", noSideEffect.}
+func clz64(x: uint64): int32    {.intrinsic: "Clz", noSideEffect.}
 
 func bswap(x: uint): uint {.inline.} = uint(bswap64(uint64(x)))
 func ctzImpl(x: uint): int {.inline.} = int(ctz64(uint64(x)))
@@ -765,7 +851,7 @@ func cmpStringPtrs(a, b: ptr string): int =
     if result == 0: result = aslen - bslen
     return
   # At least one long. Hot prefix (bytes 1..AlwaysAvail) mirrors heap data,
-  # but ONLY for the first fullLen bytes — `shrink` leaves stale bytes in the
+  # but only for the first fullLen bytes — `shrink` leaves stale bytes in the
   # cache past fullLen. Cap pfxLen at the logical length so we don't compare
   # garbage when a heap string was shrunk below AlwaysAvail.
   let la = if aslen > PayloadSize: a.more.fullLen else: aslen
@@ -804,7 +890,7 @@ func prefixMask(n: int): uint {.inline.} =
   else: prefixMaskImplLE(n)
 
 func equalStringsLong(a, b: string): bool {.noinline.} =
-  ## Length, then prefix, then tail. The prefix compare is MASKED to the logical
+  ## Length, then prefix, then tail. The prefix compare is masked to the logical
   ## length, and that is load-bearing: the prefix cache in `bytes` is only valid
   ## up to `fullLen` (`hashStrLong` says so in as many words — a shrink or an
   ## in-place reuse leaves the older content's bytes above the length). Comparing
@@ -857,8 +943,8 @@ func equalStrings(a, b: string): bool {.alwaysInline.} =
   ## `{.alwaysInline.}` so intern / string-case see the short compare, not a call.
   ## Heap / medium / mixed go to `equalStringsLong`.
   ##
-  ## The reject CANNOT lead with the bare `dropSlen` word: that is only the
-  ## logical value for a SHORT string, where `zeroSwarPad` keeps the pad
+  ## The reject cannot lead with the bare `dropSlen` word: that is only the
+  ## logical value for a short string, where `zeroSwarPad` keeps the pad
   ## canonical. Once a string is medium or heap, `bytes` is a *cache* that may
   ## hold bytes above the length — see `equalStringsLong`.
   let abytes = a.bytes
@@ -901,22 +987,24 @@ func `<`*(a, b: string): bool {.inline.} = cmp(a, b) < 0
 func startsWithImpl*(s, prefix: string): bool =
   ## Returns true if `s` begins with `prefix`.
   ##
-  ## Always opens with a register-only masked comparison of the first
-  ## min(prefix.len, AlwaysAvail) chars — no branch needed to decide whether
-  ## the prefix fits in registers, because by SWAR design the `bytes` word
-  ## always carries valid (zero-padded) chars for all three tiers.
+  ## Opens with a masked comparison of the first min(prefix.len, AlwaysAvail)
+  ## chars inside the `bytes` words. The mask must use the prefix's logical
+  ## length, not its slen byte: for a heap or static string slen is a tier
+  ## marker (255/254), and its `bytes` cache is valid only up to `fullLen` —
+  ## a shrink or an in-place reuse leaves stale chars above it (see
+  ## `equalStringsLong`). Masking to 7 chars made a heap "name" carrying a
+  ## stale "exa" fail to prefix "name.0".
   let pbytes = prefix.bytes
   let pslen = ssLenOf(pbytes)
   let sbytes = s.bytes
   let sslen = ssLenOf(sbytes)
 
-  # Mask to min(pslen, AlwaysAvail) char-bytes inside the `bytes` word (see swarCharMask).
-  let charMask = swarCharMask(min(pslen, AlwaysAvail))
+  # Resolve actual lengths (register for short/medium; one load for heap/static).
+  let pLen = if pslen > PayloadSize: prefix.more.fullLen else: pslen
+  let charMask = swarCharMask(min(pLen, AlwaysAvail))
   if (sbytes and charMask) != (pbytes and charMask): return false
 
-  # Resolve actual lengths (register for short/medium; one load for long).
   let sLen = if sslen > PayloadSize: s.more.fullLen else: sslen
-  let pLen = if pslen > PayloadSize: prefix.more.fullLen else: pslen
   if sLen < pLen: return false
   if pLen <= AlwaysAvail: return true  # short prefix fully covered above
 
@@ -942,7 +1030,7 @@ func newString*(len: int): string =
     setSSLen(result, len)
     zeroMem(inlinePtrV(result), len)
   else:
-    let p = cast[ptr LongString](alloc(LongStringDataOffset + len))
+    let p = allocLong(len)
     if p != nil:
       zeroMem(p, LongStringDataOffset + len)
       initLongString(p, len, len)
@@ -957,7 +1045,7 @@ func newStringOfCap*(len: int): string =
   ## (`newString` zeros because its length is `len` and callers see those bytes.)
   result = string(bytes: 0'u, more: nil)
   if len <= PayloadSize: return  # inline capacity always available
-  let p = cast[ptr LongString](alloc(LongStringDataOffset + len))
+  let p = allocLong(len)
   if p != nil:
     initLongString(p, 0, len)
     result.more = p
@@ -977,7 +1065,7 @@ func `&`*(a, b: string): string {.semantics: "string.&".} =
     if al > 0: copyMem(inlinePtrV(result), rawData(a), al)
     if b.len > 0: copyMem(inlinePtrAt(result, al), rawData(b), b.len)
   else:
-    let p = cast[ptr LongString](alloc(LongStringDataOffset + rlen))
+    let p = allocLong(rlen)
     if p != nil:
       initLongString(p, rlen, rlen)
       let al = a.len
@@ -998,6 +1086,16 @@ func charToString(c: char): string =
 func `&`*(x: string; y: char): string {.inline.} = result = x & charToString(y)
 func `&`*(x: char; y: string): string {.inline.} = result = charToString(x) & y
 
+func add*(s: var string; chars: openArray[char]) {.inline.} =
+  ## Concatenates `s` and `chars` in place. `chars` must not overlap with `s`.
+  if chars.len > 0:
+    let start = s.len
+    let p = beginStore(s, start + chars.len, start)
+    # nil: out of memory, and `s` is the OOM marker
+    if p != nil:
+      copyMem(p, addr chars[0], chars.len)
+      endStore(s, start)
+
 func `&=`*(x: var string; y: string) {.inline.} = x.add y
 func `&=`*(x: var string; y: char) {.inline.} = x.add y
 
@@ -1007,15 +1105,16 @@ func terminatingZero*(s: string): string {.inline.} =
 
 # ---- cstring conversions ----
 
-func borrowCStringUnsafe*(s: cstring; l: int): string =
-  ## Creates a Nim string from a cstring by copying up to `l` chars.
+func fromCString*(s: cstring; l: int): string =
+  ## Creates a Nim string from the first `l` chars of `s` by copying them;
+  ## `s` need not be zero-terminated.
   result = string(bytes: 0'u, more: nil)
   if l <= 0: return
   if l <= PayloadSize:
     setSSLen(result, l)
     copyMem(inlinePtrV(result), s, l)
   else:
-    let p = cast[ptr LongString](alloc(LongStringDataOffset + l))
+    let p = allocLong(l)
     if p != nil:
       initLongString(p, l, l)
       copyMem(addr p.data[0], s, l)
@@ -1025,8 +1124,9 @@ func borrowCStringUnsafe*(s: cstring; l: int): string =
     else:
       strOom result, LongStringDataOffset + l
 
-func borrowCStringUnsafe*(s: cstring): string {.exportc: "nimBorrowCStringUnsafe".} =
-  borrowCStringUnsafe(s, len(s))
+func fromCString*(s: cstring): string =
+  ## Creates a Nim string from a `cstring` by copying the underlying storage.
+  fromCString(s, len(s))
 
 func ensureTerminatingZero*(s: var string) =
   ## Appends '\0' at position s.len then shrinks back, so the null sits just
@@ -1041,23 +1141,51 @@ func toCString*(s: var string): cstring not nil =
   ensureTerminatingZero(s)
   result = cast[cstring not nil](rawData(s))
 
-func fromCString*(s: cstring): string =
-  ## Creates a Nim string from a `cstring` by copying the underlying storage.
-  result = string(bytes: 0'u, more: nil)
-  let l = len(s)
-  if l == 0: return
-  if l <= PayloadSize:
-    setSSLen(result, l)
-    copyMem(inlinePtrV(result), s, l)
-  else:
-    let p = cast[ptr LongString](alloc(LongStringDataOffset + l))
-    if p != nil:
-      initLongString(p, l, l)
-      copyMem(addr p.data[0], s, l)
-      result.more = p
-      setSSLen(result, HeapSlen)
-      copyMem(inlinePtrV(result), addr p.data[0], AlwaysAvail)
-    else:
-      strOom result, LongStringDataOffset + l
+iterator items*(a: cstring): char {.inline.} =
+  ## Walks `a`'s chars up to its NUL terminator; a `nil` `a` has none.
+  if a != nil:
+    var i = 0
+    while a[i] != '\0':
+      yield a[i]
+      inc i
 
 template `$`*(x: string): string = x
+
+when defined(wasm32) and defined(standalone):
+  # The JS back end's `importjs` string bridge reaches strings only through these (none overloaded).
+  func nimStrBeginStore(s: var string; newLen: int): ptr UncheckedArray[char]
+      {.exportc: "nimStrBeginStore", noSideEffect, raises: [], tags: [].} =
+    ## JS bridge entry point: makes the uninitialized slot `s` (never read) a
+    ## string of `newLen` bytes and returns where to write them; call
+    ## `nimStrEndStore` afterwards. `nil` if the allocation failed, and `s` is
+    ## then the OOM marker.
+    `=wasMoved`(s)
+    result = beginStore(s, newLen)
+    if isOom(s): result = nil
+
+  func nimStrEndStore(s: var string)
+      {.exportc: "nimStrEndStore", noSideEffect, raises: [], tags: [].} =
+    ## JS bridge entry point: ends a `nimStrBeginStore` write.
+    endStore(s)
+
+  func nimStrBridgeDestroy(s: var string)
+      {.exportc: "nimStrBridgeDestroy", noSideEffect, raises: [], tags: [].} =
+    ## JS bridge entry point: runs `=destroy` on `s`.
+    `=destroy`(s)
+
+  func nimStrBridgeCstr(s: var string): cstring
+      {.exportc: "nimStrBridgeCstr", noSideEffect, raises: [], tags: [].} =
+    ## JS bridge entry point: `s`'s bytes followed by a NUL, valid while `s`
+    ## lives and is not modified (see `toCString`).
+    result = toCString(s)
+
+  func nimStrBridgeData(s {.byref.}: string): pointer
+      {.exportc: "nimStrBridgeData", noSideEffect, raises: [], tags: [].} =
+    ## JS bridge entry point: the address of `s`'s first byte; read
+    ## `nimStrBridgeLen(s)` bytes from it.
+    result = rawData(s)
+
+  func nimStrBridgeLen(s: string): int
+      {.exportc: "nimStrBridgeLen", noSideEffect, raises: [], tags: [].} =
+    ## JS bridge entry point: the number of bytes in `s`.
+    result = len(s)

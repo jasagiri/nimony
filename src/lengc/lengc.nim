@@ -86,7 +86,7 @@ proc handleCmdLine() =
   var actionTable = initActionTable()
 
   var s = State(config: ConfigRef(), bits: sizeof(int)*8)
-  when defined(macos): # TODO: switches to default config for platforms
+  when defined(macosx): # TODO: switches to default config for platforms
     s.config.cCompiler = ccCLang
   else:
     s.config.cCompiler = ccGcc
@@ -133,6 +133,9 @@ proc handleCmdLine() =
         of "32": s.bits = 32
         of "16": s.bits = 16
         else: quit "invalid value for --bits"
+      of "os", "cpu", "plat":
+        # platform facts for `(defined "a" ...)`: `--os:x`/`--cpu:x` imply `x`
+        s.facts.add val
       of "help", "h": writeHelp()
       of "version", "v": writeVersion()
       of "run", "r": toRun = true

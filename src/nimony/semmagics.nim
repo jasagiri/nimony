@@ -25,7 +25,7 @@ include ".." / lib / compat2
 import ".." / lib / symparser
 import nimony_model, builtintypes, decls, asthelpers, programs, sigmatch,
   nifconfig, typeprops, semdata, sembasics, semchecks, derefs,
-  renderer, langmodes
+  renderer, langmodes, semimport, typeallowed, semos
 
 # --- thin shims forwarding into the sem core via SemContext callbacks ---
 
@@ -58,8 +58,9 @@ proc getDottedIdentAux(n: var Cursor): string =
         result.add(".")
         result.add(pool.strings[s])
   else:
-    # treat as atom
-    let s = takeIdent(n)
+    # treat as atom; consume the operand even when it is not a name
+    let s = getIdent(n)
+    skip n
     if s == StrId(0):
       result = ""
     else:
@@ -73,6 +74,16 @@ proc getDottedIdent(n: var Cursor): string =
     result = getDottedIdentAux(n)
 
 proc semDefined*(c: var SemContext; dest: var TokenBuf; it: var Item) =
+  if sub(it.n).isStringLit:
+    # `(defined "linux" "bsd")`, as `.feature: "totalWhens"` emits it (and a
+    # generic body brings it back here): a platform test that stays opaque
+    # until the backend folds it from its platform facts. It is a `bool`.
+    let beforeExpr = dest.len
+    takeTree dest, it.n
+    let expected = it.typ
+    it.typ = c.types.boolType
+    commonType c, dest, it, beforeExpr, expected
+    return
   var info = NoLineInfo
   var orig = default(Cursor)
   var name = ""
@@ -91,10 +102,44 @@ proc semDefined*(c: var SemContext; dest: var TokenBuf; it: var Item) =
     it.typ = c.types.boolType
     commonType c, dest, it, beforeExpr, expected
 
+proc isDeclaredInModule(c: var SemContext; dot: Cursor; found: var bool): bool =
+  ## `declared(module.name)`. Returns false if the lhs of `dot` is not a
+  ## module; an undeclared lhs counts as a module that lacks `name`.
+  var n = dot
+  var lhsBuf = createTokenBuf(4)
+  var fieldName = StrId(0)
+  var lhs = default(Item)
+  n.into:
+    lhs = Item(n: n, typ: c.types.autoType)
+    semExpr c, lhsBuf, lhs, {AllowModuleSym}
+    n = lhs.n
+    fieldName = takeIdent(n)
+    while n.hasMore: skip n
+  lhs.n = cursorAt(lhsBuf, 0)
+  let moduleSym = dotLhsModuleSym(lhs)
+  if fieldName == StrId(0):
+    result = false
+  elif moduleSym != SymId(0):
+    var scratch = createTokenBuf(4)
+    let count =
+      if moduleSym == c.selfModuleSym:
+        buildSymChoiceForSelfModule(c, scratch, fieldName, lhs.n.info)
+      else:
+        buildSymChoiceForForeignModule(c, scratch, moduleSym, fieldName, lhs.n.info)
+    found = count > 0
+    result = true
+  elif lhs.n.isTagLit and lhs.n.cursorTagId == nifpools.ErrT:
+    found = false
+    result = true
+  else:
+    result = false
+
 proc semDeclared*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   var info = NoLineInfo
   var orig = default(Cursor)
   var nameId = StrId(0)
+  var found = false
+  var valid = false
   it.n.into:
     info = it.n.info
     orig = it.n
@@ -104,14 +149,21 @@ proc semDeclared*(c: var SemContext; dest: var TokenBuf; it: var Item) =
       # does not consider module quoted symbols for now
       it.n.peekInto:
         nameId = takeIdent(it.n)
+      skip it.n
+    elif it.n.isTagLit and it.n.exprKind == DotX:
+      valid = isDeclaredInModule(c, it.n, found)
+      skip it.n
     else:
       nameId = takeIdent(it.n)
-  if nameId == StrId(0):
+    while it.n.hasMore: skip it.n
+  if nameId != StrId(0):
+    found = isDeclared(c, nameId)
+    valid = true
+  if not valid:
     c.buildErr dest, info, "invalid expression for declared: " & asNimCode(orig), orig
   else:
-    let isDeclared = isDeclared(c, nameId)
     let beforeExpr = dest.len
-    dest.addParLe(if isDeclared: TrueX else: FalseX, info)
+    dest.addParLe(if found: TrueX else: FalseX, info)
     dest.addParRi()
     let expected = it.typ
     it.typ = c.types.boolType
@@ -143,8 +195,8 @@ proc semCompiles*(c: var SemContext; dest: var TokenBuf; it: var Item) =
     let oldTemplateInstCounter = c.templateInstCounter
     let oldExpanded = c.expanded.len
     let oldIncludeStackLen = c.includeStack.len
-    let oldDebugAllowErrors = c.debugAllowErrors
-    c.debugAllowErrors = true
+    let oldDebugAllowErrors = DebugAllowErrors in c.flags
+    c.flags.incl DebugAllowErrors
 
     c.openScope()
     var arg = Item(n: it.n, typ: c.types.autoType)
@@ -163,7 +215,7 @@ proc semCompiles*(c: var SemContext; dest: var TokenBuf; it: var Item) =
     c.inWhen = oldInWhen
     c.templateInstCounter = oldTemplateInstCounter
     c.expanded.shrink(oldExpanded)
-    c.debugAllowErrors = oldDebugAllowErrors
+    if not oldDebugAllowErrors: c.flags.excl DebugAllowErrors
 
     skip it.n
 
@@ -209,10 +261,10 @@ proc readBindSymRule(arg: Cursor): string =
   else:
     result = ""
 
-proc addNifSymbol(dest: var string; s: string) =
+func addNifSymbol(dest: var string; s: string) =
   ## Append `s` to `dest` the way NIF spells a symbol.
   ##
-  ## `bindSym` round-trips the resolved symbol through TEXT (see below), and a
+  ## `bindSym` round-trips the resolved symbol through text (see below), and a
   ## symbol name is not text: `@` introduces line info, `(`/`)` nest, and so on.
   ## `@.0.sysvq0asl` — `bindSym "@"`, the `@[…]` sequence constructor — came
   ## back from the re-parse as an unbalanced tree and the plugin died on
@@ -222,7 +274,7 @@ proc addNifSymbol(dest: var string; s: string) =
   for i in 0 ..< s.len:
     let ch = s[i]
     let mustEscape =
-      if i == 0: ch in {'.', '0'..'9', '+', '-', '~'} or ch < ' ' or ch in ControlChars
+      if i == 0: ch in {' ', '.', '0'..'9', '+', '-', '~'} or ch < ' ' or ch in ControlChars
       else: ch == ' ' or ch < ' ' or ch in ControlChars
     if mustEscape:
       dest.add '\\'
@@ -301,6 +353,18 @@ proc semBindSymName*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   if resolved.len == 0:
     c.buildErr dest, info, "bindSym: cannot resolve '" & nameStr & "' to a symbol", orig
     return
+  if resolved.len > 1:
+    # The plugin's scope also holds what only the plugin imports, such as
+    # nifcore's `skip` next to parseutils' `skip`. The program can refer to
+    # none of it: its build never builds those modules. Keep only the
+    # candidates that join the program, when there are any.
+    let program = programModules(getFile(info), c.g.config)
+    let systemSuffix = moduleSuffix(stdlibFile("std/system.nim"), c.g.config)
+    var inProgram: seq[SymId] = @[]
+    for s in resolved:
+      let m = pool.symModule(s)
+      if m == systemSuffix or m in program: inProgram.add s
+    if inProgram.len > 0: resolved = inProgram
 
   let forceOpen = ruleName == "brForceOpen"
   var nifText = ""
@@ -421,12 +485,22 @@ proc semIsMainModule*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let info = it.n.info
   skip it.n
   let isMainModule = IsMain in c.moduleFlags
+  c.flags.incl QueriedIsMain
   let beforeExpr = dest.len
   dest.addParLe(if isMainModule: TrueX else: FalseX, info)
   dest.addParRi()
   let expected = it.typ
   it.typ = c.types.boolType
   commonType c, dest, it, beforeExpr, expected
+
+proc inTemplateBody(c: SemContext): bool =
+  ## Whether a template's own body is being checked, also when the code sits in
+  ## a routine that the template declares.
+  result = false
+  var r = c.routine
+  while r != nil:
+    if r.kind == TemplateY: return true
+    r = r.parent
 
 proc semInstantiationInfo*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   ## `(instantiationinfo)` folds to a named tuple literal. Inside a template
@@ -456,7 +530,7 @@ proc semInstantiationInfo*(c: var SemContext; dest: var TokenBuf; it: var Item) 
   buf.addIntLit(int64(info.col), info)
   buf.addParRi()
   buf.addParRi()
-  if c.routine.kind == TemplateY:
+  if inTemplateBody(c):
     # Semchecking a template's own body: the call site is not known yet, so
     # keep the magic in the body (typed as the tuple it will become) and
     # fold it when the expansion is semchecked.
@@ -472,35 +546,26 @@ proc semInstantiationInfo*(c: var SemContext; dest: var TokenBuf; it: var Item) 
     it.typ = x.typ
 
 proc semEnumToStr*(c: var SemContext; dest: var TokenBuf; it: var Item) =
+  ## `$` of an enum value stays `(enumtostr X)`: hexer's `desugar` turns it
+  ## into a call of the one `$` per enum type it generates, and `expreval`
+  ## folds it.
   let beforeExpr = dest.len
   let info = it.n.info
   copyInto dest, it.n:
     var x = Item(n: it.n, typ: c.types.autoType)
-
-    var exprTokenBuf = createTokenBuf()
-    semExpr c, exprTokenBuf, x
+    semExpr c, dest, x
     it.n = x.n
-    if containsGenericParams(x.typ):
-      discard
-    else:
-      # Only nominal enum types have a per-type `dollar`.TypeName compiler proc.
-      # If we don't have a nominal symbol (e.g. the operand is a type class like
-      # `ExprKind|StmtKind|TypeKind`), there is no single `$` to call — report
-      # instead of dereferencing a non-symbol token.
-      let typ = x.typ.skipModifier
+    if not containsGenericParams(x.typ):
+      # Only a nominal enum type has a `$`. A type class like
+      # `ExprKind|StmtKind|TypeKind` has no single one.
+      var typ = x.typ.skipModifier
+      if typ.typeKind == RangetypeT:
+        inc typ # a subrange is rendered by its base enum's `$`
       if typ.kind != Symbol:
         shrink dest, beforeExpr
         c.buildErr dest, info,
           "'$' is not available for type <" & typeToString(x.typ) & ">"
         return
-      let typeSymId = typ.symId
-      let typeName = pool.symString(typeSymId)
-      let dollorName = "dollar`." & typeName
-      let dollorSymId = pool.symId(dollorName)
-      shrink dest, beforeExpr
-      dest.addParLe(CallX, info)
-      dest.addSymUse(dollorSymId, info)
-    dest.add exprTokenBuf
   let expected = it.typ
   it.typ = c.types.stringType
   commonType c, dest, it, beforeExpr, expected
@@ -528,9 +593,17 @@ proc buildLowValue(c: var SemContext; dest: var TokenBuf; typ: Cursor; info: Nif
     of NoType, ErrT, AtT, AndT, OrT, NotT, ProcT, FuncT, IteratorT, ConverterT, MethodT, MacroT,
        TemplateT, ObjectT, ProctypeT, IT, UT, FT, CT, BoolT, VoidT, PtrT, ArrayT, VarargsT,
        StaticT, TupleT, ClosureTupleT, RefT, MutT, OutT, LentT, SinkT, OwnedT, NiltT, ConceptT,
-       DistinctT, ItertypeT, RangetypeT, UarrayT, SetT, AutoT, SymkindT, TypekindT, TypedescT,
+       ItertypeT, RangetypeT, UarrayT, SetT, AutoT, SymkindT, TypekindT, TypedescT,
        UntypedT, TypedT, CstringT, PointerT, OrdinalT, PluginCallT:
       c.buildErr dest, info, "invalid type for low: " & typeToString(typ)
+    of DistinctT:
+      # the base type's bound, converted: `high(Day)` is `Day(high(int))`
+      var base = decl.body
+      inc base # skip distinct tag
+      dest.addParLe(ConvX, info)
+      dest.addSymUse(typ.symId, info)
+      buildLowValue(c, dest, base, info)
+      dest.addParRi()
   of TagLit:
     case typ.typeKind
     of IntT:
@@ -576,7 +649,11 @@ proc buildLowValue(c: var SemContext; dest: var TokenBuf; typ: Cursor; info: Nif
       dest.addParLe(FalseX, info)
       dest.addParRi()
     of FloatT:
+      # `(inf)` is typed as `float`; convert so `high(float32)` is a `float32`
+      dest.addParLe(ConvX, info)
+      dest.addSubtree typ
       dest.addParLe(NeginfX, info)
+      dest.addParRi()
       dest.addParRi()
     of NoType, ErrT, AtT, AndT, OrT, NotT, ProcT, FuncT, IteratorT, ConverterT, MethodT, MacroT,
        TemplateT, ObjectT, EnumT, ProctypeT, VoidT, PtrT, VarargsT,
@@ -615,9 +692,17 @@ proc buildHighValue(c: var SemContext; dest: var TokenBuf; typ: Cursor; info: Ni
     of NoType, ErrT, AtT, AndT, OrT, NotT, ProcT, FuncT, IteratorT, ConverterT, MethodT, MacroT,
        TemplateT, ObjectT, ProctypeT, IT, UT, FT, CT, BoolT, VoidT, PtrT, ArrayT, VarargsT,
        StaticT, TupleT, ClosureTupleT, RefT, MutT, OutT, LentT, SinkT, OwnedT, NiltT, ConceptT,
-       DistinctT, ItertypeT, RangetypeT, UarrayT, SetT, AutoT, SymkindT, TypekindT, TypedescT,
+       ItertypeT, RangetypeT, UarrayT, SetT, AutoT, SymkindT, TypekindT, TypedescT,
        UntypedT, TypedT, CstringT, PointerT, OrdinalT, PluginCallT:
       c.buildErr dest, info, "invalid type for high: " & typeToString(typ)
+    of DistinctT:
+      # the base type's bound, converted: `high(Day)` is `Day(high(int))`
+      var base = decl.body
+      inc base # skip distinct tag
+      dest.addParLe(ConvX, info)
+      dest.addSymUse(typ.symId, info)
+      buildHighValue(c, dest, base, info)
+      dest.addParRi()
   of TagLit:
     case typ.typeKind
     of IntT:
@@ -669,7 +754,11 @@ proc buildHighValue(c: var SemContext; dest: var TokenBuf; typ: Cursor; info: Ni
       dest.addParLe(TrueX, info)
       dest.addParRi()
     of FloatT:
+      # `(inf)` is typed as `float`; convert so `high(float32)` is a `float32`
+      dest.addParLe(ConvX, info)
+      dest.addSubtree typ
       dest.addParLe(InfX, info)
+      dest.addParRi()
       dest.addParRi()
     of NoType, ErrT, AtT, AndT, OrT, NotT, ProcT, FuncT, IteratorT, ConverterT, MethodT, MacroT,
        TemplateT, ObjectT, EnumT, ProctypeT, VoidT, PtrT, VarargsT,
@@ -786,7 +875,6 @@ proc semAddr*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let expected = it.typ
   var arg = Item(typ: c.types.autoType)
   copyInto dest, it.n:
-    let info = it.n.info
     let beforeArg = dest.len
     arg.n = it.n
     semExpr c, dest, arg
@@ -801,19 +889,31 @@ proc semAddr*(c: var SemContext; dest: var TokenBuf; it: var Item) =
     if isAddressable(a) or arg.typ.typeKind in {MutT, LentT, UarrayT}:
       discard
     else:
-      let asStr = asNimCode(a)
-      dest.shrink beforeArg
-      c.buildErr dest, info, "invalid expression for `addr` operation: " & asStr
+      # the error keeps the operand: checking this `addr` again (a subscript
+      # does) finds the error inside and does not wrap it a second time
+      c.buildErrAt dest, beforeArg, "invalid expression for `addr` operation: " & asNimCode(a)
 
-  it.typ = ptrTypeOf(c, dest, skipModifier(arg.typ))
+  var base = skipModifier(arg.typ)
+  if base.typeKind in RoutineTypes - {ProctypeT, ItertypeT}:
+    var buf = createTokenBuf(16) # a proc literal's declaration: its proc type
+    base = semLocalType(c, buf, base)
+  it.typ = ptrTypeOf(c, dest, base)
   commonType c, dest, it, beforeExpr, expected
 
 proc semSizeof*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let beforeExpr = dest.len
   let expected = it.typ
+  let info = it.n.info
+  var err = default(TypeError)
   copyInto dest, it.n:
     # handle types
+    let typeStart = dest.len
     semLocalTypeImpl c, dest, it.n, InLocalDecl
+    err = checkTypeAllowed(cursorAt(dest, typeStart), PosSizeof, ProcY)
+  if not cursorIsNil(err.bad):
+    # a type class, `void`, `var T`, ...: no size (nimony-bugs-llms#750)
+    dest.shrink beforeExpr
+    c.buildErr dest, info, err.msg
   it.typ = c.types.intType
   commonType c, dest, it, beforeExpr, expected
 
@@ -824,6 +924,31 @@ proc semCanFormCycles*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let expected = it.typ
   copyInto dest, it.n:
     semLocalTypeImpl c, dest, it.n, InLocalDecl
+  it.typ = c.types.boolType
+  commonType c, dest, it, beforeExpr, expected
+
+proc semSupportsCopyMem*(c: var SemContext; dest: var TokenBuf; it: var Item) =
+  ## `(supportsCopyMem T)`: folded here, as soon as `T` is known, because its
+  ## use is `when not supportsCopyMem(T): {.error.}`. In a generic it stays a
+  ## node until the instance has a concrete `T`.
+  let beforeExpr = dest.len
+  let expected = it.typ
+  let info = it.n.info
+  copyInto dest, it.n:
+    semLocalTypeImpl c, dest, it.n, InLocalDecl
+  var known = false
+  var answer = false
+  var typ = cursorAt(dest, beforeExpr)
+  inc typ                                 # into `(supportsCopyMem`
+  if c.inGenericDefinition == 0 and not containsGenericParams(typ):
+    known = true
+    var walk = HookWalk(kind: CopyMemHooks)
+    answer = not walk.needsHooks(c, typ)
+  endRead(typ)
+  if known:
+    dest.shrink beforeExpr
+    dest.addParLe(if answer: TrueX else: FalseX, info)
+    dest.addParRi()
   it.typ = c.types.boolType
   commonType c, dest, it, beforeExpr, expected
 
@@ -842,6 +967,43 @@ proc semInclExcl*(c: var SemContext; dest: var TokenBuf; it: var Item) =
     semExpr c, dest, op
     it.n = op.n
   producesVoid c, dest, info, it.typ
+
+proc semIncDec*(c: var SemContext; dest: var TokenBuf; it: var Item) =
+  ## `(inc T x y?)` / `(dec T x y?)`: `x` is the location, of type `T`; the
+  ## optional step is any ordinal.
+  let info = it.n.info
+  copyInto dest, it.n:
+    let typeStart = dest.len
+    semLocalTypeImpl c, dest, it.n, InLocalDecl
+    let typ = typeToCursor(c, dest, typeStart)
+    var x = Item(n: it.n, typ: typ)
+    semExpr c, dest, x
+    if x.n.hasMore:
+      var y = Item(n: x.n, typ: c.types.autoType)
+      semExpr c, dest, y
+      x.n = y.n
+    it.n = x.n
+  producesVoid c, dest, info, it.typ
+
+proc semSuccPred*(c: var SemContext; dest: var TokenBuf; it: var Item) =
+  ## `(succ T x y?)` / `(pred T x y?)`: a value of type `T`, the optional step
+  ## is any ordinal.
+  let beforeExpr = dest.len
+  var typ = default(TypeCursor)
+  copyInto dest, it.n:
+    let typeStart = dest.len
+    semLocalTypeImpl c, dest, it.n, InLocalDecl
+    typ = typeToCursor(c, dest, typeStart)
+    var x = Item(n: it.n, typ: typ)
+    semExpr c, dest, x
+    if x.n.hasMore:
+      var y = Item(n: x.n, typ: c.types.autoType)
+      semExpr c, dest, y
+      x.n = y.n
+    it.n = x.n
+  let expected = it.typ
+  it.typ = typ
+  commonType c, dest, it, beforeExpr, expected
 
 proc semInSet*(c: var SemContext; dest: var TokenBuf; it: var Item) =
   let info = it.n.info
@@ -946,7 +1108,7 @@ proc semInternalTypeName*(c: var SemContext; dest: var TokenBuf; it: var Item) =
     else:
       typeName = pool.symString(typ.symId)
   if not isGeneric:
-    # only after `copyInto` closed its tag: shrinking away an OPEN tag would
+    # only after `copyInto` closed its tag: shrinking away an open tag would
     # leave the close unmatched (nifcore's closeTag asserts)
     dest.shrink beforeExpr
     dest.addStrLit typeName, info
@@ -973,9 +1135,9 @@ proc semIs*(c: var SemContext; dest: var TokenBuf; it: var Item) =
 
     if it.n.exprKind == TupconstrX:
       it.n.peekInto:
-        rhs = semLocalType(c, dest, it.n)
+        rhs = semLocalType(c, dest, it.n, InGenericConstraint)
     else:
-      rhs = semLocalType(c, dest, it.n)
+      rhs = semLocalType(c, dest, it.n, InGenericConstraint) # a type class, as a constraint
   dest.shrink beforeExpr # delete LHS and RHS
   if containsGenericParams(lhs.typ) or containsGenericParams(rhs):
     # Keep the unpreprocessed operand expressions so template/generic

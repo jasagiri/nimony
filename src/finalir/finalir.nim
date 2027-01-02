@@ -77,7 +77,7 @@ type
     hoistedConsts: TokenBuf ## the consts of routines and blocks, moved to
                             ## module level; see `toFinalIr`
 
-proc openScope(c: var Context) =
+func openScope(c: var Context) =
   c.typeCache.openScope()
 
 template emitKill(c: var Context; dest: var TokenBuf; info: NifLineInfo;
@@ -289,7 +289,7 @@ proc trAsgn(c: var Context; dest: var TokenBuf; n: var Cursor) =
     dest.addParRi(closeInfo)
     callIsOver(c, dest, callInfo)
 
-proc condIsComplex(n: Cursor): bool =
+func condIsComplex(n: Cursor): bool =
   ## A condition needs the two-target compiler (`Cx`) iff it contains a
   ## short-circuit `and`/`or`. A plain leaf (incl. a lone `not`) stays a single
   ## `ite` whose condition the tracker negates directly.
@@ -341,7 +341,7 @@ proc genLeaf(c: var Context; dest: var TokenBuf; n: var Cursor;
 proc genCond(c: var Context; dest: var TokenBuf; n: var Cursor;
              trueL, falseL, fallL: SymId) =
   ## The two-target condition compiler `Cx(cond)(trueL, falseL)` from
-  ## `doc/final_ir.md`. `and` chains on the FALSE target, `or` on the TRUE
+  ## `doc/final_ir.md`. `and` chains on the false target, `or` on the true
   ## target (exact duals), `not` swaps targets. Each `and`/`or` join is a fresh
   ## shared `(lab)` — so a deeply nested boolean is *flat* and analyses in one
   ## forward pass instead of an exponential path tree. `fallL` names the label
@@ -830,7 +830,7 @@ proc trStmt(c: var Context; dest: var TokenBuf; n: var Cursor) =
     trTry c, dest, n
   of CallKindsS:
     trStmtCall c, dest, n
-  of AssumeS, AssertS:
+  of AssumeS, AssertS, InvariantS:
     # A proposition, not code: `{.assume.}` and `{.assert.}` are never evaluated
     # at run time, so there is nothing to lower. A call in one (`s.len`) names a
     # location the prover resolves itself, and an `and` is logic rather than
@@ -844,7 +844,7 @@ proc trStmt(c: var Context; dest: var TokenBuf; n: var Cursor) =
      ExportexceptS, CommentS, PragmasS:
     # module bookkeeping, not code
     takeTree dest, n
-  of YldS, DiscardS, InclS, ExclS, EmitS:
+  of YldS, DiscardS, InclS, ExclS, IncS, DecS, EmitS:
     # children are plain expressions; `trExpr` handles a call operand (`s[i]`)
     trExpr c, dest, n
   else:

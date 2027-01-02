@@ -9,8 +9,8 @@
 # loopback, so the Windows arm (the IOCP proactor) is driven through the same
 # nine cases as the io_uring and epoll ones and has to answer them the same.
 
-import std / [httpserver, socket, ioring, threadpool, atomics, assertions,
-              syncio]
+import std / [httpserver, socket, streamio, ioring, threadpool, atomics,
+              assertions, syncio, strutils]
 
 let tags = newHttpTags()
 
@@ -46,6 +46,9 @@ proc handle(c: sink HttpConnection) {.passive.} =
         # Deliberately does NOT read the body. The driver has to drain it,
         # or the next request line is read out of the middle of it.
         c.respond(200, "ignored\n", "text/plain")
+      elif c.path == "/echo":
+        let body = c.readBody()
+        c.respond(200, "body " & $body.len & ": " & body & "\n", "text/plain")
       elif c.path == "/empty":
         c.respond(204, "")
       elif c.path == "/stream":
@@ -65,8 +68,13 @@ var gServer = 0
   ## ends it.
 
 proc serverChain() {.passive.} =
-  var s = listenHttp(0'u16, tags)     # port 0: the kernel picks, nothing collides
+  var s = try: listenHttp(0'u16, tags) except ErrorCode: quit "listen failed"  # port 0: the kernel picks, nothing collides
   s.serverName = "t"
+  # Server-wide because a connection takes it from its server at accept: on
+  # Windows closing a writer sends no FIN, so case11 ends only by this budget.
+  s.requestMs = 3000
+  # Low enough for case12 to reach; no other case sends more on one connection.
+  s.maxRequests = 5
   gPort = int(boundPort(s.fd))
   atomicStore(listening, 1, moRelease)
   var left = gServer
@@ -80,7 +88,7 @@ proc serverChain() {.passive.} =
 
 # ------------------------------------------------------------ the client --
 
-proc scrub(s: string): string =
+func scrub(s: string): string =
   ## `Date` names the second the test ran in, so it cannot be in the
   ## expected output. Everything else about the line is checked — that it is
   ## present, and where — by replacing only what varies.
@@ -189,16 +197,52 @@ proc case9() {.passive.} =
   log.add "[9] 5 requests on one connection -> " & $n & " responses\n"
   atomicStore(clientDone, 1, moRelease)
 
+proc case10() {.passive.} =
+  # A `Transfer-Encoding` that is not exactly `chunked` must not be read as
+  # "no body", or the chunk-framed bytes are parsed as a second request.
+  log.add "[10] " & scrub(exchange("POST /echo HTTP/1.1\r\nHost: x\r\n" &
+    "Transfer-Encoding: foo\r\n\r\n5\r\nhello\r\n0\r\n\r\n")) & "\n"
+  atomicStore(clientDone, 1, moRelease)
+
+proc case11() {.passive.} =
+  # A body that ends before its `Content-Length`: the request half-closes
+  # after 10 of 100 bytes, and must not be answered as if it were whole.
+  var r = ""
+  try:
+    var (rd, w) = streamio.connect("127.0.0.1:" & $gPort,
+      "POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\n0123456789",
+      dl = afterMs(5000))
+    w.close()
+    r = rd.readAll()
+  except ErrorCode as e:
+    r.add "CLIENT " & $e
+  log.add "[11] short body -> '" & scrub(r) & "'\n"
+  atomicStore(clientDone, 1, moRelease)
+
+proc case12() {.passive.} =
+  # The response that uses up `maxRequests` must say the connection closes.
+  var req = ""
+  for i in 0..4: req.add "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+  let r = exchange(req)
+  log.add "[12] " & $r.count("HTTP/") & " responses, the last closes: " &
+    $(r.find("connection: close") > r.rfind("HTTP/")) & "\n"
+  atomicStore(clientDone, 1, moRelease)
+
 # ---------------------------------------------------------------- driver --
 
 proc main =
   initIoRing()
-  gServer = 14        # 8 single-connection cases + 6 targets in case7
+  gServer = 17        # 11 single-connection cases + 6 targets in case7
   submit(delay(serverChain()), 0)
   let start = monoNow()
   while atomicLoad(listening, moAcquire) == 0:
     if millisUntil(monoNow(), start) > 5000: break
   assert atomicLoad(listening, moAcquire) == 1, "the listener never came up"
+  try:   # a port already in use raises; it used to be an assert (llms#93)
+    discard listenHttp(uint16(gPort), tags)
+    log.add "[0] busy port: listened\n"
+  except ErrorCode as e:
+    log.add "[0] busy port: " & $e & "\n"
 
   submit(delay(case1()), 1); awaitFlag(clientDone)
   submit(delay(case2()), 1); awaitFlag(clientDone)
@@ -209,6 +253,9 @@ proc main =
   submit(delay(case7()), 1); awaitFlag(clientDone)
   submit(delay(case8()), 1); awaitFlag(clientDone)
   submit(delay(case9()), 1); awaitFlag(clientDone)
+  submit(delay(case10()), 1); awaitFlag(clientDone)
+  submit(delay(case11()), 1); awaitFlag(clientDone)
+  submit(delay(case12()), 1); awaitFlag(clientDone)
   awaitFlag(serverDone)
   stdout.write log
 

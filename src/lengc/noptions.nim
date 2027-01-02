@@ -36,10 +36,12 @@ type
   State* = object
     config*: ConfigRef
     bits*: int
+    facts*: seq[string]   ## platform facts (`--os`/`--cpu`/`--plat`) for
+                          ## Leng's `(defined "a" ...)`
 
   ActionTable* = OrderedTable[Action, seq[string]]
 
-proc initActionTable*(): ActionTable {.inline.} =
+func initActionTable*(): ActionTable {.inline.} =
   result = initOrderedTable[Action, seq[string]]()
 
 template getoptimizeLevelFlag*(config: ConfigRef): string =

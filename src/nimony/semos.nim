@@ -6,15 +6,15 @@
 
 ## Path handling and `exec` like features as `sem.nim` needs it.
 
-from std / strutils import multiReplace, startsWith
+from std / strutils import multiReplace, replace, startsWith, split, strip
 from std / algorithm import sort
-import std / [tables, sets, os, envvars, syncio, formatfloat, assertions, dirs, paths, times]
-from std / osproc import execCmdEx, startProcess, waitForExit, close,
+import std / [tables, sets, os, envvars, syncio, formatfloat, assertions, dirs, files, paths, times]
+from std / osproc import execCmd, execCmdEx, startProcess, waitForExit, close,
   poParentStreams
 
 include ".." / lib / nifprelude
 include ".." / lib / compat2
-import ".." / lib / [nifchecksums, nifindexes, tooldirs, argsfinder, symparser, vfs]
+import ".." / lib / [nifchecksums, nifindexes, platform, tooldirs, argsfinder, symparser, vfs]
 import ".." / lib / nifreader as rd
 from ".." / lib / nifcoreparse import parse
 # qualified-only: the private-pool plugin-input copy must not fight the
@@ -33,21 +33,105 @@ proc nimonyDir(): string =
   ## matched so the boot bootstrap can stage toolchains under sibling
   ## directories like `bin0`, `bin1`, `bin2` and still find `lib/` next to
   ## them.
-  let appDir = getAppDir()
+  var appDir = getAppDir()
+  # `getAppDir` follows the executable on Linux and is absolute there, but it
+  # can stay relative on macOS and Windows. Normalize it before comparing
+  # directories: `resolvedImports` compares absolute import paths against
+  # `pluginLibDir`, and a relative plugin dir makes the plugin API look like a
+  # regular program import.
+  if not appDir.isAbsolute:
+    try:
+      appDir = normalizedPath(os.getCurrentDir() / appDir)
+    except:
+      discard
+  appDir = normalizedPath(appDir)
   let (head, tail) = splitPath(appDir)
   if tail.startsWith("bin"):
     result = head
   else:
     result = appDir
 
+proc pluginLibDir(): string =
+  ## Where the plugin API (`plugins.nim`) lives.
+  nimonyDir() / "src" / "nimony" / "lib"
+
 proc stdlibDir*(): string =
   result = nimonyDir() / "lib"
+
+proc isToolchainFile*(f: string): bool =
+  ## `f` belongs to the toolchain, the stdlib or the compiler, whose modules
+  ## the stdlib imports (`std/macros` pulls in the parser, `{.plugin.}`s the
+  ## plugin API): in a build graph it is a stdlib module, whose artifacts live
+  ## in the stdlib cache that builds with the same options share
+  ## (`deps.stdCacheDir`).
+  var a = f
+  try:
+    a = normalizedPath(absolutePath(f))
+  except:
+    discard
+  template under(d: string): bool =
+    a.len > d.len and a.startsWith(d) and a[d.len] in {DirSep, AltSep}
+  let lib = stdlibDir()
+  let src = nimonyDir() / "src"
+  result = under(lib) or under(src)
+
+proc moduleSuffix*(f: string; config: NifConfig): string =
+  ## The module name of the source file `f`. A toolchain file's is the same in
+  ## every build, whatever its current directory and search paths: every
+  ## build with the same options shares its artifacts (`inStdcache`), and the
+  ## `.s.nif` of a stdlib module refers to the modules it imports by name.
+  ## It is named relative to `lib/`, `src/lib/` or else `src/`, never
+  ## relative to the current directory: a build started inside `src/` named
+  ## the parser modules `std/macros` imports otherwise, and the next build
+  ## started elsewhere could not compile a macro.
+  if isToolchainFile(f):
+    let src = nimonyDir() / "src"
+    result = modnames.moduleSuffix(f, [stdlibDir(), src / "lib", src])
+  else:
+    result = modnames.moduleSuffix(f, config.paths)
+
+proc inStdcache*(config: NifConfig; f: string): bool =
+  ## `f`'s artifacts are in the stdlib cache (`deps.FilePair.std` but for the
+  ## root module, which is never there). Builds started from any directory
+  ## share them, so every path they store is absolute: one relative to the
+  ## current directory names another file, or none, in a build started
+  ## elsewhere.
+  result = config.stdcachePath.len > 0 and isToolchainFile(f)
+
+func parserFlags*(shared: bool): seq[string] =
+  ## How nimony runs the parser: a file whose parse builds started from any
+  ## directory share (`inStdcache`) gets its absolute path, any other one its
+  ## path relative to the current directory, as the build's own nimcache
+  ## always had. That is a stdlib module, and the root of a stdlib plugin's
+  ## sub-compile, whose nimcache is in the stdlib cache too
+  ## (`buildPluginInto`).
+  result = if shared: @["--deps"] else: @["--portablePaths", "--deps"]
+
+proc parsedPath*(dir, modname: string; shared: bool; ext = ".p.nif"): string =
+  ## Where the parse of the module `modname` is. Any but a shared parse names
+  ## its file relative to the current directory (`parserFlags`), so its name
+  ## carries that directory: a build started elsewhere makes a parse of its
+  ## own. A module's name ends at the first dot (`splitModulePath`), so both
+  ## make the same `.s.nif`.
+  result = dir / modname
+  if not shared: result.add "." & uhashBase36(onRaiseQuit(os.getCurrentDir()))
+  result.add ext
+
+proc pluginExePath*(config: NifConfig; src: string): string =
+  ## Where the `{.plugin.}` built from `src` lives: a stdlib plugin in the
+  ## stdlib cache, which every build with the same frontend key shares, any
+  ## other one in this build's nimcache. `deps.pluginExe` decides the same.
+  ## Named after the module, not the file name: two plugins `a/p.nim` and
+  ## `b/p.nim` are two executables.
+  let dir = if inStdcache(config, src): config.stdcachePath
+            else: config.nifcachePath
+  result = dir / moduleSuffix(src, config).addFileExt(ExeExt)
 
 proc setupPaths*(config: var NifConfig) =
   config.paths.add stdlibDir()
   # Keep the compiler-internal `src/lib` modules (nifbuilder/nifreader, pulled
   # in by `std/macros`) on the search path unconditionally. Macro-plugin and
-  # CTFE sub-compiles always inject `--path:<repo>/src/lib`; the OUTER build did
+  # CTFE sub-compiles always inject `--path:<repo>/src/lib`; the outer build did
   # not (unless a per-directory `nimony.paths` supplied it), so the two disagreed
   # on module suffixes and a macro used outside the repo failed to compile its
   # plugin (`cannot open <mod>.s.deps.nif`). Adding it here makes the suffixes
@@ -89,7 +173,7 @@ proc toAbsolutePath*(f: string): string =
   except:
     quit "FAILURE: cannot resolve absolute path for " & f
 
-proc toAbsolutePath*(f: string, dir: string): string =
+func toAbsolutePath*(f: string, dir: string): string =
   if f.isAbsolute: return f
   result = normalizedPath(dir / f)
 
@@ -101,24 +185,87 @@ proc toRelativePath*(f: string, dir: string): string =
   except:
     quit "FAILURE: cannot compute relative path " & f & " against " & dir
 
-proc joinPath*(head, tail: string): string = head / tail
+func joinPath*(head, tail: string): string = head / tail
 
 proc exec*(cmd: string) =
-  if execShellCmd(cmd) != 0: quit("FAILURE: " & cmd)
+  when defined(windows):
+    # Without cmd.exe, which strips the quotes of a command that starts with
+    # one, so a tool in a directory with a space was not found, and which gets
+    # the command in the ANSI code page.
+    var code = -1
+    try:
+      code = execCmd(cmd)
+    except:
+      discard "not started"
+  else:
+    let code = execShellCmd(cmd)
+  if code != 0: quit("FAILURE: " & cmd)
 
-proc renderCmd(exe: string; args: openArray[string]): string =
-  ## Diagnostics only. `execArgs` never hands this string to a shell.
-  result = quoteShell(exe)
-  for i in 0 ..< args.len:
+func stdcacheArg*(root: string): string =
+  ## `--stdcache` for a sub-compile, so that it builds its stdlib under the
+  ## same root (`deps.stdCacheDir`).
+  if root.len > 0: " --stdcache:" & quoteShell(root) else: ""
+
+func shellArgs*(args: openArray[string]): string =
+  ## `args` as shell words, each one quoted and with a leading space. The
+  ## values are the user's (`-d:name=value`) and must reach the sub-compile
+  ## verbatim.
+  result = ""
+  for arg in args:
     result.add ' '
-    result.add quoteShell(args[i])
+    result.add quoteShell(arg)
+
+## Whether a macro-plugin host program can be built by arkham + nifasm. Kept
+## to the targets arkham implements; other hosts fall back to the C backend
+## rather than failing to find the native toolchain. Arkham has no Android
+## target, and Android's loader does not run what it builds for Linux
+## (nim-lang/nimony#3237), so an Android host takes the C backend too.
+const HostNativeBackend =
+  when defined(android):
+    false
+  elif defined(linux):
+    defined(amd64) or defined(arm64)
+  elif defined(windows):
+    defined(amd64)
+  elif defined(macosx):
+    defined(arm64)
+  elif defined(freebsd):
+    defined(amd64)
+  else:
+    false
+
+func hostExeName*(path: string): string =
+  ## The file of a program built for and run on the host -- a macro plugin, a
+  ## compile-time evaluator -- whatever the target is. The `.exe` is appended,
+  ## not substituted, so a stem with dots (`x.p`) keeps them; nifasm's PE
+  ## writer, which forces `.exe`, then writes the same file.
+  when defined(windows): path & ".exe" else: path
+
+const HostBuildArg = " --noargsfile"
+  ## Every build of a host program -- a compile-time evaluator, a macro
+  ## plugin, a `{.plugin.}` -- passes this: the nested `nimony` must not read
+  ## the project's `nimony.args` again, which names the target
+  ## (nim-lang/nimony#3481). What it needs from that file is on its command
+  ## line already, minus the target.
+
+func hostBuildArgs*(): string =
+  ## The extra `nimony` flags for a macro-plugin host compile: `HostBuildArg`,
+  ## and the native backend where the host has one. Plugins are host programs
+  ## and do not need libc even when the outer target uses the C backend.
+  result = HostBuildArg
+  when HostNativeBackend:
+    result.add " --native"
+
+func renderCmd(exe: string; args: openArray[string]): string =
+  ## Diagnostics only. `execArgs` never hands this string to a shell.
+  result = quoteShell(exe) & shellArgs(args)
 
 proc execArgs*(exe: string; args: openArray[string]) =
   ## `exec` without a shell in between: `execShellCmd` runs the command
   ## through `cmd.exe /c` on Windows (`/bin/sh -c` elsewhere), an extra
   ## process per call that buys nothing here — no redirection, no globbing,
   ## and the quoting it forces on the caller is a bug surface of its own.
-  ## Arguments travel as an argv array, so callers pass them RAW: no
+  ## Arguments travel as an argv array, so callers pass them raw: no
   ## `quoteShell`, the spawner does its own quoting.
   var code = -1
   try:
@@ -174,14 +321,21 @@ proc resolveFile*(paths: openArray[string]; origin: string; toResolve: string): 
       result = paths[i] / nimFile
       inc i
 
+proc resolveImport*(paths: openArray[string]; origin: string; toResolve: string): string =
+  ## `resolveFile` for an imported module: `std/x` falls back to `x`.
+  result = resolveFile(paths, origin, toResolve)
+  if not os.fileExists(result) and toResolve.startsWith("std/"):
+    result = resolveFile(paths, origin, toResolve.substr(4))
+
 type
   ImportedFilename* = object
     path*: string ## stringified path from AST that has to be resolved
     name*: string ## extracted module name to define a sym for in `import`
     plugin*: string ## plugin name if any (usually empty)
     isSystem*: bool
+    isCyclic*: bool ## `import m {.cyclic.}`
 
-proc moduleNameFromPath*(path: string): string =
+func moduleNameFromPath*(path: string): string =
   result = splitFile(path).name
 
 proc filenameVal*(n: var Cursor; res: var seq[ImportedFilename]; hasError: var bool; allowAs: bool) =
@@ -326,6 +480,29 @@ proc filenameVal*(n: var Cursor; res: var seq[ImportedFilename]; hasError: var b
     hasError = true
     skip n
 
+proc isCyclicImport*(n: Cursor): bool =
+  ## `m {.cyclic.}` in an import list.
+  result = false
+  if n.isTagLit and n.exprKind == PragmaxX:
+    var y = n
+    inc y
+    skip y # the filename
+    if y.substructureKind == PragmasU:
+      inc y
+      result = y.isIdent and pool.strings[y.strId] == "cyclic"
+
+proc importedFilename*(n: var Cursor; res: var seq[ImportedFilename]; hasError: var bool) =
+  ## One entry of an `import` list: `m`, `m as x`, `m {.plugin: "p".}` or
+  ## `m {.cyclic.}`.
+  if isCyclicImport(n):
+    let start = res.len
+    n.into PragmaxX:
+      filenameVal(n, res, hasError, allowAs = false)
+      while n.hasMore: skip n # (pragmas cyclic)
+    for i in start ..< res.len: res[i].isCyclic = true
+  else:
+    filenameVal(n, res, hasError, allowAs = true)
+
 proc replaceSubs*(fmt, currentFile: string; config: NifConfig): string =
   # Unpack Current File to Absolute
   let nifcache = config.nifcachePath
@@ -342,7 +519,7 @@ proc replaceSubs*(fmt, currentFile: string; config: NifConfig): string =
     ("${nifcache}", nifcache)])
   result = path.normalizedPath()
 
-proc globMatch(pat, s: string; pi = 0; si = 0): bool =
+func globMatch(pat, s: string; pi = 0; si = 0): bool =
   ## `*` matches any run of characters, `?` exactly one.
   var pi = pi
   var si = si
@@ -389,11 +566,41 @@ proc lastModTimeOrStale(path: string): int64 =
   except:
     result = -1'i64
 
-proc parseFile*(nimFile: string; paths: openArray[string], nifcachePath: string): TokenBuf =
+proc publishShared*(src, dst: string) =
+  ## Move `src` into place as `dst`, a file concurrent builds publish with the
+  ## same content. Windows refuses to replace a file that is open: then
+  ## another build published this very file, which is as good as ours.
+  if not vfsMoveInto(src, dst):
+    vfsRemove src
+    if not vfsExists(dst): quit "FAILURE: cannot move " & src & " to " & dst
+
+proc runParser*(nifler: string; flags: openArray[string]; nimFile, output: string) =
+  ## `nifler <flags> parse nimFile output`, which also writes the `.deps.nif`
+  ## next to `output`. Both appear by rename (`publishShared`), whatever the
+  ## parser does: builds that share the stdlib cache parse a stale file in it
+  ## without a lock, and the parser may be an older binary (the bootstrap's)
+  ## that writes in place, where a concurrent reader can catch the file still
+  ## empty.
+  let tmp = atomicTempPath(output) & ".nif"
+  var args: seq[string] = @[]
+  for f in flags: args.add f
+  args.add "parse"
+  args.add nimFile
+  args.add tmp
+  execArgs nifler, args
+  publishShared tmp, output
+  publishShared tmp.changeFileExt(".deps.nif"), output.changeFileExt(".deps.nif")
+
+proc ensureParsed(nimFile: string; config: NifConfig): string =
+  ## Runs nifler on `nimFile` unless its `.p.nif` (the result) and
+  ## `.p.deps.nif` are fresh. A toolchain file's are in the stdlib cache, as
+  ## `deps.FilePair.std` puts them.
   let nifler = parserTool()
-  let name = moduleSuffix(nimFile, paths)
-  let src = nifcachePath / name & ".p.nif"
-  let depsFile = nifcachePath / name & ".p.deps.nif"
+  let name = moduleSuffix(nimFile, config)
+  let std = inStdcache(config, nimFile)
+  let dir = if std: config.stdcachePath else: config.nifcachePath
+  let src = parsedPath(dir, name, std)
+  let depsFile = src.changeFileExt(".deps.nif")
   # `include`d files are part of the dependency graph, so the driver's own
   # dep scan (`deps.execNifler`) has already parsed this file into the very
   # same `.p.nif` — with the identical command line — before it ever spawned
@@ -407,12 +614,84 @@ proc parseFile*(nimFile: string; paths: openArray[string], nifcachePath: string)
       fileExists(depsFile) and lastModTimeOrStale(depsFile) > srcTime:
     discard "already parsed by the dep scan"
   else:
-    execArgs nifler, ["--portablePaths", "--deps", "parse", nimFile, src]
+    runParser nifler, parserFlags(std), nimFile, src
+  result = src
 
-  var r = rd.open(src)
+proc loadDepsFile*(depsFile: string): TokenBuf =
+  var r = rd.open(depsFile)
+  result = createTokenBuf()
+  parse(r, result)
+  rd.close(r)
+
+proc parseFile*(nimFile: string; config: NifConfig): TokenBuf =
+  var r = rd.open(ensureParsed(nimFile, config))
   result = createTokenBuf()
   parse(r, result, denseLineInfo = true)
   rd.close(r)
+
+proc resolvedImports(nimFile: string; config: NifConfig;
+                     allResolve: var bool): seq[string] =
+  ## The modules `nimFile` imports plainly (no `{.plugin.}`, no `{.cyclic.}`),
+  ## read off its nifler deps file like `deps.processImport` does. `when`
+  ## conditions are not evaluated. `allResolve` tells whether every import
+  ## resolves on `paths` to a module outside of the plugin API (`src/nimony/lib`).
+  ## A file of the toolchain does not see the user's `paths`: they can lead to
+  ## the `plugins` of another toolchain.
+  let paths = if isToolchainFile(nimFile): @[stdlibDir()] else: config.paths
+  result = @[]
+  allResolve = true
+  var buf = loadDepsFile(ensureParsed(nimFile, config).changeFileExt(".deps.nif"))
+  var files: seq[ImportedFilename] = @[]
+  var n = beginRead(buf)
+  n.into:  # (stmts …)
+    while n.hasMore:
+      let kind = n.stmtKind
+      if kind in {ImportS, FromimportS, ImportexceptS}:
+        var x = n
+        x.into:
+          if x.stmtKind == WhenS: skip x, SkipCond
+          while x.hasMore:
+            var entry: seq[ImportedFilename] = @[]
+            var hasError = false
+            importedFilename(x, entry, hasError)
+            if not hasError:
+              for f in entry:
+                if not f.isCyclic and f.plugin.len == 0: files.add f
+            if kind != ImportS:
+              while x.hasMore: skip x # the imported/excluded names
+      skip n
+  let pluginDir = normalizedPath(pluginLibDir())
+  for f in files:
+    let path = toAbsolutePath(resolveImport(paths, nimFile, f.path))
+    if fileExists(path) and cmpPaths(path.parentDir, pluginDir) != 0:
+      result.add path
+    else:
+      allResolve = false
+
+proc pluginProgramImports*(plugin: string; config: NifConfig): seq[string] =
+  ## The modules the plugin source `plugin` imports that join the program of
+  ## the plugin's user, like a Nim macro module's imports: the plugin's
+  ## `bindSym`s refer to their symbols (#2639). Left out are imports that do
+  ## not resolve on the program's search path (`plugins`) and plugin code: a
+  ## module with such an import.
+  result = @[]
+  var allResolve = true
+  for path in resolvedImports(plugin, config, allResolve):
+    discard resolvedImports(path, config, allResolve)
+    if allResolve: result.add path
+
+proc programModules*(plugin: string; config: NifConfig): HashSet[string] =
+  ## The module suffixes of everything `plugin`'s program imports bring into
+  ## its user's program: those imports and, transitively, theirs. `when`
+  ## conditions are not evaluated, so this may say too much, never too little.
+  result = initHashSet[string]()
+  var todo = pluginProgramImports(plugin, config)
+  while todo.len > 0:
+    let f = todo.pop()
+    if not result.containsOrIncl(moduleSuffix(f, config)):
+      var allResolve = true
+      for g in resolvedImports(f, config, allResolve): todo.add g
+
 proc getFile*(info: NifLineInfo): string =
   let fid = info.file
   if fid.isValid:
@@ -422,7 +701,7 @@ proc getFile*(info: NifLineInfo): string =
 
 proc selfExec*(c: var SemContext; file: string; moreArgs: string) =
   let nimonyExe = findTool("nimony")
-  exec quoteShell(nimonyExe) & c.commandLineArgs & moreArgs & " --ischild m " & quoteShell(file)
+  exec quoteShell(nimonyExe) & shellArgs(c.commandLineArgs) & moreArgs & " --ischild m " & quoteShell(file)
   #exec os.getAppFilename() & c.commandLineArgs & moreArgs & " --ischild m " & quoteShell(file)
 
 # ------------------ plugin handling --------------------------
@@ -449,18 +728,29 @@ proc pluginCompileCmd(config: NifConfig; cacheDir: string): string =
   # same module identities for user modules. Internal Nimony library paths are
   # supplied below and deliberately not forwarded from the caller's path file.
   # Do not forward the raw command line: it can contain `--base`, which would
-  # make plugin child compiles read caller-local nimony.paths files.
+  # make plugin child compiles read caller-local nimony.paths files. For the
+  # same reason the child reads no `nimony.args` (`HostBuildArg`): one found
+  # above the plugin's source names the project's target.
   #
-  # `-d:nimonyPlugin` marks the sub-compile as the build OF a plugin. The
+  # `--silentmake`: the sub-compile shares the outer build's terminal, and its
+  # own progress bar would be drawn over the outer one.
+  #
+  # `-d:nimonyPlugin` marks the sub-compile as the build of a plugin. The
   # dependency scanner then schedules no plugin builds of its own: a plugin is
   # a leaf of the build graph. Without this, a plugin whose source imports the
   # module declaring it (`lib/std/deps/smartcli.nim` imports `std/smartcli`)
   # would need itself built first, and the nested builds never bottom out.
+  #
+  # `hostBuildArgs`: a plugin is a host program, built with the native backend
+  # where the host has one, as a macro plugin is. Every plugin build generates
+  # code for the stdlib modules it uses again; the C backend's `cc` made that
+  # 3-4s of CPU a plugin, arkham makes it under one.
   let nimonyExe = findTool("nimony")
-  let pluginDir = nimonyDir() / "src/nimony/lib"
+  let pluginDir = pluginLibDir()
   let srcLibPath = nimonyDir() / "src" / "lib"
-  result = quoteShell(nimonyExe) &
+  result = quoteShell(nimonyExe) & hostBuildArgs() &
     " --nimcache:" & quoteShell(cacheDir) &
+    " --silentmake" &
     " -d:nimonyPlugin" &
     " --path:" & quoteShell(srcLibPath) &
     " --path:" & quoteShell(pluginDir)
@@ -472,12 +762,13 @@ proc pluginCompileCmd(config: NifConfig; cacheDir: string): string =
   # the same stdlib variant as the module that uses it (nim-lang/nimony#2155's
   # follow-up: `-d:useLibc` did not reach plugins). An explicit allow-list, not
   # raw command-line forwarding, for the same reason `--base` is not forwarded
-  # above. The derived defines (`nimNativeAlloc`/`nimNativeIo`) are NOT
-  # forwarded: the child re-derives them from these opt-outs.
-  for d in ["useLibc", "useLibcIo", "useMimalloc"]:
+  # above. The derived define (`nimNativeAlloc`) is not forwarded: the child
+  # re-derives it from these opt-outs.
+  for d in ["useLibc", "useMimalloc"]:
     if config.isDefined(d):
       result.add " -d:"
       result.add d
+  result.add stdcacheArg(config.stdcacheRoot)
   # A job cap chosen for a small machine must hold inside the sub-compile too.
   if config.parallelBuild > 0:
     result.add " --parallelBuild:"
@@ -515,11 +806,17 @@ proc runValidatorOnPlugin(config: NifConfig; nf, checkCache: string) =
   if checkCode != 0: return
   exec quoteShell(v) & " --nimcache:" & quoteShell(checkCache) & " " & quoteShell(nf)
 
-proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string) =
+func pluginDepFile*(exefile: string): string =
+  ## The source files the last build of the plugin `exefile` read: inputs of
+  ## the next build's `pluginbuild` node (#2785), the depfile pattern.
+  exefile & ".deps.nif"
+
+proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string; depFile = "") =
   ## Build a plugin's `.nim` source `nf` as the executable `exefile`. Plugins
   ## import `lib/plugins.nim` and are compiled by Nimony itself. The
   ## sub-compiles work in `<scratch>_d` (the build) and `<scratch>_v` (the
-  ## validator's sem-only run); the caller owns these directories.
+  ## validator's sem-only run); the caller owns these directories. A non-empty
+  ## `depFile` receives the plugin's source files (`--depfile`).
   ##
   ## The link target is a temporary sibling, never `exefile` itself, and it is
   ## moved into place as one operation once it is complete. Nothing ever opens
@@ -528,8 +825,15 @@ proc buildPluginInto(config: NifConfig; nf, exefile, scratch: string) =
   runValidatorOnPlugin(config, nf, scratch & "_v")
   let cacheDir = scratch & "_d"
   makePluginCache cacheDir
-  let staging = atomicTempPath(exefile)
+  # The temp suffix goes before the extension, never after it: nifasm's PE
+  # writer gives its output the `.exe` extension whatever `-o:` says
+  # (`nifconfig.executableName`).
+  let (exeDir, exeName, exeExt) = splitFile(exefile)
+  let staging = atomicTempPath(exeDir / exeName) & exeExt
   var cmd = pluginCompileCmd(config, cacheDir)
+  if depFile.len > 0:
+    cmd.add " --depfile:"
+    cmd.add quoteShell(depFile)
   cmd.add " -o:"
   cmd.add quoteShell(staging)
   cmd.add " c "
@@ -545,7 +849,7 @@ proc buildPlugin*(config: NifConfig; nf, exefile: string) =
   ## nifmake builds the executable once, as a node of its own, before any of
   ## the nimsem runs that may execute it. Being the only builder by
   ## construction, this path may keep incremental caches next to the exe.
-  buildPluginInto(config, nf, exefile, exefile)
+  buildPluginInto(config, nf, exefile, exefile, pluginDepFile(exefile))
 
 proc ensurePlugin(config: NifConfig; nf, exefile: string) =
   ## The lazy fallback for a plugin the build graph did not provide: a
@@ -560,7 +864,7 @@ proc ensurePlugin(config: NifConfig; nf, exefile: string) =
   vfsRemoveTree scratch & "_d"
   vfsRemoveTree scratch & "_v"
 
-proc writeFileIfChanged(file, content: string) {.canRaise.} =
+proc writeFileIfChanged*(file, content: string) {.canRaise.} =
   if os.fileExists(file) and readFile(file) == content:
     # do not touch the timestamp
     discard "nothing to do here"
@@ -595,8 +899,8 @@ proc registerGeneratedSymbols(c: var SemContext; firstDisamb: int;
 
   var nextBase = ""
   var nextDisamb = 0
-  assert splitLocalSymName(nextName, nextBase, nextDisamb) and
-    nextBase == pluginTempBase and nextDisamb >= firstDisamb,
+  let isLocal = splitLocalSymName(nextName, nextBase, nextDisamb)
+  assert isLocal and nextBase == pluginTempBase and nextDisamb >= firstDisamb,
     "invalid .unusedname returned by plugin"
 
   for disamb in firstDisamb ..< nextDisamb:
@@ -624,7 +928,7 @@ type
     nextName: string    ## the gensym hint, or ""
     deps: seq[string]   ## the `(dependency …)` paths
 
-proc isSidecar(o: PluginOutput; n: Cursor): bool =
+func isSidecar(o: PluginOutput; n: Cursor): bool =
   n.kind == TagLit and
     tagName(o.buf.tags, n.cursorTagId) in [UnusedNameTag, DependencyTag]
 
@@ -652,7 +956,7 @@ proc loadPluginOutput(outputFile: string; info: NifLineInfo): PluginOutput =
     result.buf = move m.buf
   else:
     # Text output (hand-written or third-party plugins): the gensym hint is
-    # the `.unusedname` directive. `parse` reads ONE tree per call, so each
+    # the `.unusedname` directive. `parse` reads a single tree per call, so each
     # sidecar costs a call of its own before the output proper is reached.
     result.buf = createTokenBuf(30)
     var r = rd.open(outputFile)
@@ -675,7 +979,7 @@ const GlobalLayoutDecls = {TypeY, ProcY, FuncY, ConverterY, MethodY,
 proc collectGlobalDecls(c: var SemContext; n: Cursor;
                         renames: var Table[SymId, SymId]) =
   ## `genSym()` hands out local names (`tmp.N`), but a type, a routine or a
-  ## const gets a GLOBAL name wherever it is written: the backends lift it to module
+  ## const gets a global name wherever it is written: the backends lift it to module
   ## scope, where a local name is neither indexed (#2644) nor unique (#2645).
   var n = n
   if n.kind == TagLit:
@@ -779,21 +1083,20 @@ proc runPlugin*(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
     if additionalInput.len > 0: bifPluginInput(additionalInput, firstName)
     else: ""
 
-  let p = splitFile(pluginName)
+  let nf = resolveFile(c.g.config.paths, getFile(info), pluginName)
+  let pluginExe = pluginExePath(c.g.config, nf)
+  ensurePlugin(c.g.config, nf, pluginExe)
+  if nf notin c.pluginSources: c.pluginSources.add nf
   let checksumA =
     if pluginAdditionalInput.len > 0:
       "_" & computeChecksum(pluginAdditionalInput)
     else:
       ""
-  let basename = c.g.config.nifcachePath / p.name & "_" &
+  let basename = c.g.config.nifcachePath / splitFile(pluginExe).name & "_" &
     computeChecksum(pluginInput) & checksumA
   let inputFile = basename & ".in.nif"
   let outputFile = basename & ".out.nif"
   let inputFileB = basename & ".types.nif"
-  let pluginExe = c.g.config.nifcachePath / p.name.addFileExt(ExeExt)
-
-  let nf = resolveFile(c.g.config.paths, getFile(info), pluginName)
-  ensurePlugin(c.g.config, nf, pluginExe)
 
   try:
     writeFileIfChanged(inputFile, pluginInput)
@@ -821,33 +1124,44 @@ proc runPlugin*(c: var SemContext; dest: var TokenBuf; info: NifLineInfo;
   var noAdditional = nifcore.createTokenBuf(1)
   runPlugin(c, dest, info, pluginName, input, noAdditional)
 
-proc runProgram(file: string; nimcachePath: string; usedModules: HashSet[string];
-                commandLineArgs: string;
+proc runProgram(file: string; nimcachePath, stdcachePath, stdcacheRoot: string; usedModules: HashSet[string];
+                commandLineArgs: seq[string]; native: bool; exeName: string;
                 sourceDir = ""): tuple[output: string, exitCode: int] =
   # Compile the .p.nif through the full pipeline, then run the resulting
   # binary. Compilation must keep the outer cwd (nimcache paths are relative
   # to the invoking compile). Only the execution step uses `workingDir` so
   # relative paths like `doc/version.md` resolve next to the caller module.
+  #
+  # Helper binaries always live under nimcache, never under the user's
+  # `--outdir`. Nested `nimony` reads `nimony.args` and would otherwise link
+  # here (same fix as `buildPluginInto`'s `-o:` and macro plugins). It reads
+  # no `nimony.args` at all (`HostBuildArg`): `commandLineArgs` carries what
+  # the file said, and for a cross-OS target the file's target would win.
+  let modname = extractModuleSuffix(file)
+  let backendDir = if native: BackendDirNative else: BackendDirC
+  let exe = nimcachePath / backendDir / modname / exeName
+  var exeAbs = ""
+  try:
+    exeAbs = os.absolutePath(exe)
+  except:
+    return (output: "failed to resolve exe path: " & exe, exitCode: -1)
   let nimonyExe = findTool("nimony")
-  let compileCmd = quoteShell(nimonyExe) & commandLineArgs &
-    " --nimcache:" & quoteShell(nimcachePath) &
-    " s " & quoteShell(file)
+  var compileCmd = quoteShell(nimonyExe) & HostBuildArg & shellArgs(commandLineArgs) &
+    " --nimcache:" & quoteShell(nimcachePath)
+  if stdcachePath.len > 0:
+    compileCmd.add " --stdcachedir:" & quoteShell(stdcachePath)
+  compileCmd.add stdcacheArg(stdcacheRoot)
+  compileCmd.add " -o:"
+  compileCmd.add quoteShell(exeAbs)
+  compileCmd.add " s " & quoteShell(file)
   try:
     result = execCmdEx(compileCmd)
   except:
     result = (output: "failed to run: " & compileCmd, exitCode: -1)
   if result.exitCode != 0: return
 
-  let modname = extractModuleSuffix(file)
-  let exe = nimcachePath / BackendDirC / modname / splitFile(file).name.addFileExt(ExeExt)
-  # The child may start in `sourceDir`; keep the exe path absolute so it
-  # still resolves against the outer compile's cwd, not the module dir.
-  var exeToRun = exe
-  if sourceDir.len > 0:
-    try:
-      exeToRun = os.absolutePath(exe)
-    except:
-      return (output: "failed to resolve exe path: " & exe, exitCode: -1)
+  # The child may start in `sourceDir`; the exe path is already absolute.
+  let exeToRun = exeAbs
   let runCmd = quoteShell(exeToRun)
   try:
     result = execCmdEx(runCmd, workingDir = sourceDir)
@@ -857,75 +1171,153 @@ proc runProgram(file: string; nimcachePath: string; usedModules: HashSet[string]
 const
   writeNifModuleSuffix* = "wriwhv7qv"
 
-proc buildWriteNifModule(c: var SemContext): string =
-  # Forward the outer compile's CLI args (notably `--cc`) so the inner nimony
-  # emits a build file whose `nimsem` cmd-line MATCHES what the outer build
-  # file uses. Otherwise nifmake's per-cmd staleness check sees a different
-  # argv for `nimsem ... m sysvq0asl.p.nif`, decides the existing
-  # `sysvq0asl.s.nif` is stale, and tries to overwrite it — which on Windows
-  # fails because the outer nimsem (currently paused waiting on this exec)
-  # still has it mmap'd. The outer's args live on `c.commandLineArgs`.
-  let nimonyExe = findTool("nimony")
-  let cmd = quoteShell(nimonyExe) & c.commandLineArgs &
-    " --nimcache:" & quoteShell(c.g.config.nifcachePath) &
-    " c " & quoteShell(stdlibFile("std/writenif.nim"))
-  try:
-    let (output, exitCode) = execCmdEx(cmd)
-    result = if exitCode != 0: output else: ""
-  except:
-    result = "failed to run: " & cmd
+func evalCacheDir(nimcache, module: string): string =
+  nimcache / module & ".eval"
 
-const StaleLockNs = 120'i64 * 1_000_000_000'i64
-  ## A writenif build takes seconds; a lock this old lost its holder.
+func evalCacheDir*(c: SemContext): string =
+  ## The nimcache of the builds that compile-time evaluation in this module
+  ## runs, one per module, beside its other artifacts (as a macro plugin's
+  ## `<stem>.host`). Such a build runs while the build of this module goes on
+  ## around it, and in the build's own nimcache it built what that build was
+  ## building too: two modules evaluating at once both hexed a module they
+  ## import, into the same `.x.nif`. Here only this module's nimsem writes,
+  ## and it evaluates one expression at a time.
+  evalCacheDir(c.g.config.nifcachePath, c.thisModuleSuffix)
 
-proc prepareEval*(c: var SemContext): string =
-  ## Precompile `std/writenif` into this nimcache, once. Every module of a
-  ## parallel build that evaluates something at compile time gets here, all
-  ## sharing the nimcache, so the build is done under a lock: two concurrent
-  ## builds of it race on the same outputs, and on Windows the loser cannot
-  ## replace a file the winner's C compiler still has open.
+func evalOutputFile*(evalCache, srcName: string): string =
+  ## Where the program `srcName`, built in `evalCache`, writes its result.
+  evalCache / srcName.addFileExt(".out.nif")
+
+proc evalOutputLit(evalCache, srcName: string): string =
+  ## The string literal by which a program names its output file, as its
+  ## `.p.nif` spells it.
+  var b = createTokenBuf(2)
+  b.addStrLit toAbsolutePath(evalOutputFile(evalCache, srcName))
+  result = toString(b, false).strip
+
+proc reuseEval(c: SemContext; evalCache, srcName, prog: string): string =
+  ## The result file of the same evaluation in a build that waits for this
+  ## one, "" if there is none. This build is then the build of an evaluation's
+  ## program, which imports this module, and it checks the module again, in its
+  ## own nimcache. The build around it finished the module before it began to
+  ## check the one that evaluates. Without this, every module of an import
+  ## chain evaluated the constants of all modules below it again, and each of
+  ## these evaluations did so too (nim-lang/nimony#3810).
+  ##
+  ## The program must be the same but for the name of its output file. The
+  ## modules it imports are then the same too: both builds have the same
+  ## sources and options.
   result = ""
-  if not c.checkedForWriteNifModule:
-    c.checkedForWriteNifModule = true
-    let target = c.g.config.nifcachePath / writeNifModuleSuffix & ".s.nif"
-    let lock = c.g.config.nifcachePath / writeNifModuleSuffix & ".lock"
-    while not os.fileExists(target):
-      if vfsTryLock(lock):
-        if not os.fileExists(target):   # built while we waited
-          result = buildWriteNifModule(c)
-        vfsUnlock(lock)
-        break
-      if vfsNow() - vfsMtime(lock) > StaleLockNs:
-        vfsUnlock(lock)
-      else:
-        vfsSleepMs(20)
+  let ownLit = evalOutputLit(evalCache, srcName)
+  for i in 0 ..< c.g.config.evaluated.len:
+    if result.len == 0:
+      let outerCache = evalCacheDir(c.g.config.evaluated[i], c.thisModuleSuffix)
+      let outerProg = outerCache / srcName.addFileExt(".p.nif")
+      let outerResult = evalOutputFile(outerCache, srcName)
+      try:
+        if os.fileExists(outerResult) and os.fileExists(outerProg) and
+            readFile(outerProg) == prog.replace(ownLit, evalOutputLit(outerCache, srcName)):
+          result = outerResult
+      except:
+        discard "not readable: evaluate it here"
+
+proc loadEvalResult(dest: var TokenBuf; outfile: string) =
+  var r = rd.open(outfile)
+  parse(r, dest)
+  rd.close(r)
 
 proc runEval*(c: var SemContext; dest: var TokenBuf; srcName: string; src: TokenBuf;
                usedModules: HashSet[string]; sourceDir = ""): string =
   ## Returns an error message if the evaluation failed, "" on success.
-  let progfile = c.g.config.nifcachePath / srcName.addFileExt(".p.nif")
+  if c.thisModuleSuffix in c.g.config.evaluating:
+    # This build is the program's build of an evaluation in this very module:
+    # the program imports it, `std/writenif` or `system` say, and checking it
+    # here would evaluate the same expression again, in a build one level
+    # deeper, without end (nim-lang/nimony#3094). The caller says what could
+    # not be evaluated, this says why.
+    return "the evaluator program's build checks this module again, " &
+      "which evaluates the same expression again"
+  let evalCache = evalCacheDir(c)
+  # A stdlib module is semchecked in the stdlib cache, by a build that goes
+  # on semchecking other stdlib modules around this evaluation. The
+  # program's stdlib is this module's own, like the rest of it, so the
+  # program's build never reaches into the shared cache from inside one of
+  # that build's nodes.
+  let isStd = c.g.config.stdcachePath.len > 0 and
+              c.g.config.nifcachePath == c.g.config.stdcachePath
+  let progfile = evalCache / srcName.addFileExt(".p.nif")
+  let outfile = evalOutputFile(evalCache, srcName)
+  let prog = toString(src, true)
   try:
-    writeFileAndIndex(progfile, src)
+    let known = reuseEval(c, evalCache, srcName, prog)
+    if known.len > 0:
+      loadEvalResult dest, known
+      return ""
+    createDir(path(evalCache))
+    # The program is the input of its build's nimsem node, and that node
+    # writes its `.s.idx.nif`; an index written here would be an output newer
+    # than this input, and the edited program would never be checked again.
+    # Unchanged, it keeps its mtime, so its build has nothing to redo.
+    writeFileIfChanged(progfile, prog)
 
-    # Write the .p.deps.nif file so that `nimony s` can find the imports.
-    # Always write — `nimony s` opens this unconditionally, so an empty
-    # `(stmts)` is needed when the original module has no imports.
-    var deps = createTokenBuf(c.importSnippets.len + 4)
+    # Write the .p.deps.nif file so that `nimony s` can find the imports:
+    # the module's own and `std/writenif`, which the program reports its
+    # result through. Being an import is what puts writenif into the
+    # program's build graph, so a stale one is rebuilt like any other module.
+    var deps = createTokenBuf(c.importSnippets.len + 8)
     deps.addParLe StmtsS, NoLineInfo
+    deps.copyIntoKind ImportS, NoLineInfo:
+      deps.copyIntoKind InfixX, NoLineInfo:
+        deps.addIdent "/", NoLineInfo
+        deps.addIdent "std", NoLineInfo
+        deps.addIdent "writenif", NoLineInfo
     if c.importSnippets.len > 0:
       deps.add c.importSnippets
     deps.addParRi()
-    let depsFile = c.g.config.nifcachePath / srcName & ".p.deps.nif"
+    let depsFile = evalCache / srcName & ".p.deps.nif"
     writeFile(depsFile, toString(deps, true))
-    let (output, exitCode) = runProgram(progfile, c.g.config.nifcachePath, usedModules,
-                                        c.commandLineArgs, sourceDir)
+    # A native target's evaluator is a host program too: build it with the
+    # native backend so it is libc-free like the target. Ordinarily the
+    # evaluator keeps the target command line, so constant evaluation
+    # follows the target's word size and CPU semantics. The host can
+    # neither link nor run a program for another OS or CPU, though, so for
+    # a cross-OS or cross-CPU target the evaluator is built like a macro
+    # plugin, for the host OS and CPU with the host's toolchain: constant
+    # evaluation then sees the host's OS (`defined(windows)`, `DirSep`),
+    # unlike the run time, and -- when the word sizes differ (arm32 on
+    # x86_64) -- evaluating `int`-dependent consts fails rather than
+    # silently using the host's word size. Pinning `--bits:` to the
+    # target on the host CPU does not work either (32-bit-truncated
+    # pointers in LP64 C do not compile).
+    let crossOS = c.g.config.targetOS != hostOSKind()
+    let crossCPU = c.g.config.targetCPU != hostCPUKind()
+    var evalArgs = if crossOS or crossCPU: c.hostCommandLineArgs
+                   else: c.commandLineArgs
+    # the modules waiting for this build, ours included (`c.commandLineArgs`
+    # forwards the ones further out)
+    evalArgs.add "--evaluating:" & c.thisModuleSuffix
+    if not isStd and c.cycleGroup.len == 0:
+      # Every module this one imports is finished in this build's nimcache,
+      # and so are its evaluations. Not so for the other members of a
+      # `{.cyclic.}` group, nor for `std/writenif`'s imports in the stdlib
+      # cache, which the build around this one may be checking right now.
+      evalArgs.add "--evaluated:" & c.g.config.nifcachePath
+    let nativeEval = c.g.config.isDefined("nimNativeBackend")
+    if nativeEval:
+      evalArgs.add "--native"
+    let exeName = hostExeName(splitFile(progfile).name)
+    let (output, exitCode) = runProgram(progfile, evalCache,
+                                        (if isStd: evalCache else: ""),
+                                        c.g.config.stdcacheRoot, usedModules,
+                                        evalArgs, nativeEval, exeName, sourceDir)
     if exitCode != 0:
-      result = ensureMove(output)
+      # `execCmdEx` ends every line it read with a newline, the last one too
+      result = output.strip(leading = false)
+      # A program that raised leaves a part of a result, one that did not
+      # compile an older program's: neither is one for `reuseEval`.
+      if os.fileExists(outfile): removeFile(path(outfile))
     else:
-      let outfile = c.g.config.nifcachePath / srcName.addFileExt(".out.nif")
-      var r = rd.open(outfile)
-      parse(r, dest)
-      rd.close(r)
+      loadEvalResult dest, outfile
       result = ""  # success: caller interprets "" as no error
   except:
     result = "I/O error while evaluating " & srcName

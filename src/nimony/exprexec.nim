@@ -13,11 +13,14 @@ from std / os import `/`
 import std / [assertions, sets, tables, hashes, syncio]
 import ".." / models / tags
 import nimony_model, decls, programs, xints, semdata, renderer, builtintypes, typeprops,
-  typenav, typekeys, expreval, semos, derefs
+  typenav, typekeys, expreval, semos, derefs, sembasics
 import ".." / lib / symparser
 
 const
-  ParamSymName = "dest.0"
+  ParamSymName = "`dest.0" # unspellable: the program is re-checked from
+                           # idents beside the user's declarations
+  WriteNifAlias = "`writenif" # unspellable alias of `std/writenif`; the
+                              # program calls its routines through it
 
 when false:
   proc addSubtreeAndSyms(result: var TokenBuf; c: Cursor; stack: var seq[SymId]) =
@@ -54,20 +57,38 @@ type
     requests: seq[GenProcRequest]
     usedModules: HashSet[string]
     errorMsg: string
+    indexVars: int           # counter for `newIndexVar`
     semCtx: ptr SemContext   # used to resolve `InvokeT` types via sem's
                              # `instantiateType` (kept as a ptr so this
                              # struct stays trivially-copyable; the SemContext
                              # outlives `executeExpr`'s whole call).
 
+proc skipFieldSym(n: var Cursor) =
+  ## Skips the field a `dot` or a constructor's `kv` names. A field is numbered
+  ## within its type (`makeFieldSym`), so its symbol can also be the one of an
+  ## unrelated local: it must not be looked up.
+  if n.isSymbol and pool.symIsLocal(n.symId): inc n
+
 proc collectSyms(n: var Cursor; stack: var seq[SymId]) =
-  ## Collects every `Symbol` in the subtree at `n`, advancing `n` past it.
+  ## Collects every `Symbol` in the subtree at `n` but the field names,
+  ## advancing `n` past it.
   if not n.isTagLit:
     # atom:
     if n.isSymbol: stack.add n.symId
     inc n
   else:
-    n.loopInto:
-      collectSyms(n, stack)
+    let ek = n.exprKind
+    n.into:
+      if ek in {DotX, DdotX}:
+        collectSyms(n, stack)
+        skipFieldSym n
+      while n.hasMore:
+        if ek in {OconstrX, NewobjX} and n.substructureKind == KvU:
+          n.into:
+            skipFieldSym n
+            while n.hasMore: collectSyms(n, stack)
+        else:
+          collectSyms(n, stack)
 
 proc instantiationTypevars(sym: SymId): Cursor =
   ## Returns the instantiated proc/type decl's `typevars` slot if `sym`
@@ -123,6 +144,19 @@ proc emitSymAsIdent(buf: var TokenBuf; sym: SymId; info: NifLineInfo;
   ## generated serializer reference private types from other modules
   ## (e.g. `HashEntry` in `std/tables`) without those libraries needing
   ## to re-export them just for the const-eval machinery.
+  ##
+  ## `std/writenif`'s symbols are the program's own calls into its reporting
+  ## routines, plain non-generic procs: they become idents without a look at
+  ## their declarations, as the program's build is what builds that module
+  ## (it is an import, see `semos.runEval`) and it may not exist yet. They
+  ## are qualified with the module's unspellable alias, so a routine of the
+  ## user's with the same name cannot take the call.
+  if pool.symModule(sym) == writeNifModuleSuffix:
+    buf.addParLe(DotX, info)
+    buf.addIdent(WriteNifAlias, info)
+    buf.addIdent(pool.strings.getOrIncl(pool.symBasename(sym)), info)
+    buf.addParRi()
+    return
   let typevars = instantiationTypevars(sym)
   if not cursorIsNil(typevars):
     buf.addParLe(AtX, info)
@@ -138,7 +172,6 @@ proc emitSymAsIdent(buf: var TokenBuf; sym: SymId; info: NifLineInfo;
         skip tv
     buf.addParRi()
     return
-  let symStr = pool.symString(sym)
   let owner = pool.symModule(sym)
   if owner.len > 0 and owner != thisMod:
     let res = tryLoadSym(sym)
@@ -172,9 +205,11 @@ proc rewriteTreeToIdents(newDest: var TokenBuf; n: var Cursor; thisMod: string) 
       # The sub-compile runs under a synthesized module suffix, so a private
       # field's access token can no longer name a module the check would
       # recognise. Replace it with `AlreadyChecked`: this access was validated
-      # before serialization and must stay accepted.
+      # before serialization and must stay accepted. The token follows the
+      # object and the field, so a string literal object (`"ab".f`) stays.
       newDest.addParLe(n.cursorTagId, n.info)
       n.into:
+        rewriteTreeToIdents(newDest, n, thisMod)
         while n.hasMore:
           if n.isStringLit:
             newDest.addStrLit(AlreadyChecked, n.info)
@@ -253,6 +288,12 @@ proc genStringCall(c: var SynthesizeSerializerCtx; name, arg: string) =
     c.dest.addSymUse pool.symId(name & ".0." & writeNifModuleSuffix), c.info
     c.dest.addStrLit arg, c.info
 
+proc genTypeCall(c: var SynthesizeSerializerCtx; t: TypeCursor) =
+  ## Emits `t` as a raw atom. Like every atom it needs a leading space: a
+  ## type that is just a symbol (`Dur.0.m`) would otherwise fuse with the
+  ## tag in front of it, `(convDur.0.m …` (#2926).
+  genStringCall(c, "writeNifRaw", " " & toString(t, false))
+
 proc genParRiCall(c: var SynthesizeSerializerCtx) =
   c.dest.copyIntoKind CallS, c.info:
     c.dest.addSymUse pool.symId("writeNifParRi.0." & writeNifModuleSuffix), c.info
@@ -306,6 +347,8 @@ proc unravelObjField(c: var SynthesizeSerializerCtx; n: var Cursor; param: Token
   else:
     let a = accessObjField(c, param, r.name, needsDeref, depth = depth)
     entryPoint(c, fieldType, readonlyCursorAt(a, 0))
+  if depth > 0:
+    genStringCall(c, "writeNifRaw", " " & $depth)
   genParRiCall c
 
 proc unravelObjFields(c: var SynthesizeSerializerCtx; n: var Cursor; param: TokenBuf; needsDeref: bool; depth: int) =
@@ -320,6 +363,15 @@ proc unravelObjFields(c: var SynthesizeSerializerCtx; n: var Cursor; param: Toke
         var selectorField = takeLocal(n, SkipFinalParRi)
         let sel = accessObjField(c, param, selectorField.name, needsDeref)
 
+        # A sum type's branch fields are guarded; the `case` on the
+        # discriminator above already guards each access:
+        # `{.cast(uncheckedAccess).}: case ...`
+        c.dest.addParLe PragmaxS, info
+        c.dest.copyIntoKind PragmasU, info:
+          c.dest.copyIntoKind CastP, info:
+            c.dest.addDotToken()
+            c.dest.addIdent "uncheckedAccess", info
+        c.dest.addParLe StmtsS, info
         c.dest.addParLe CaseU, info
         c.dest.add sel
 
@@ -340,6 +392,8 @@ proc unravelObjFields(c: var SynthesizeSerializerCtx; n: var Cursor; param: Toke
             error "expected `of` or `else` inside `case`"
 
       c.dest.addParRi() # end of case
+      c.dest.addParRi() # stmts
+      c.dest.addParRi() # pragmax
 
     of FldU, GfldU:
       unravelObjField c, n, param, needsDeref, depth
@@ -349,25 +403,29 @@ proc unravelObjFields(c: var SynthesizeSerializerCtx; n: var Cursor; param: Toke
       error "illformed AST inside object: ", n
 
 
-proc unravelObj(c: var SynthesizeSerializerCtx; orig: Cursor; param: TokenBuf; depth: int) =
+proc unravelObjAndParents(c: var SynthesizeSerializerCtx; obj: Cursor; param: TokenBuf; needsDeref: bool; depth: int) =
+  ## The fields of `obj`, after those of its ancestors. They stay flat, an
+  ## inherited field's `kv` carrying its depth, as in sem's object constructors.
+  var n = sub(obj) # bound the field walk; `n` is a copy
+  if not n.isDotToken:
+    var parent = n
+    if parent.typeKind in {RefT, PtrT}:
+      inc parent
+    unravelObjAndParents c, toTypeImpl(parent), param, needsDeref, depth+1
+  skip n # inheritance is gone
+  unravelObjFields c, n, param, needsDeref, depth
+
+proc unravelObj(c: var SynthesizeSerializerCtx; orig: Cursor; param: TokenBuf) =
   genStringCall(c, "writeNifParLe", "oconstr")
   # we simply generate the type as a raw string:
-  genStringCall(c, "writeNifRaw", toString(orig, false))
+  genTypeCall(c, orig)
 
   var n = orig
   let needsDeref = n.typeKind in {RefT, PtrT}
   if n.typeKind in {RefT, PtrT}:
     inc n
   assert n.typeKind == ObjectT
-  n = sub(n) # bound the field walk; `n` is a copy
-  # recurse for the inherited object type, if any:
-  if not n.isDotToken:
-    var parent = n
-    if parent.typeKind in {RefT, PtrT}:
-      inc parent
-    unravelObj c, toTypeImpl(parent), param, depth+1
-  skip n # inheritance is gone
-  unravelObjFields c, n, param, needsDeref, depth
+  unravelObjAndParents c, n, param, needsDeref, 0
   genParRiCall c
 
 proc unravelTuple(c: var SynthesizeSerializerCtx;
@@ -375,7 +433,7 @@ proc unravelTuple(c: var SynthesizeSerializerCtx;
   assert orig.typeKind == TupleT
   genStringCall(c, "writeNifParLe", "tupconstr")
   # we simply generate the type as a raw string:
-  genStringCall(c, "writeNifRaw", toString(orig, false))
+  genTypeCall(c, orig)
 
   var n = orig
   var idx = 0
@@ -390,11 +448,20 @@ proc unravelTuple(c: var SynthesizeSerializerCtx;
   genParRiCall c
 
 
-proc accessArrayAt(c: var SynthesizeSerializerCtx; arr: TokenBuf; indexVar: SymId): TokenBuf =
+proc accessArrayAt(c: var SynthesizeSerializerCtx; arr: TokenBuf; indexVar: SymId;
+                   first: xint): TokenBuf =
+  ## `indexVar` counts from 0, the array's index type from `first`.
   result = createTokenBuf(4)
   copyIntoKind result, ArratX, c.info:
     copyTree result, arr
-    copyIntoSymUse result, indexVar, c.info
+    var err = false
+    let f = asSigned(first, err)
+    if err: c.errorMsg = "unsupported array index type for compile-time evaluation"
+    copyIntoKind result, AddX, c.info:
+      copyIntoKind result, IntT, c.info:
+        result.addIntLit(c.bits, c.info)
+      copyIntoSymUse result, indexVar, c.info
+      result.addIntLit(f, c.info)
 
 proc indexVarLowerThanArrayLen(c: var SynthesizeSerializerCtx; indexVar: SymId; arrayLen: xint) =
   copyIntoKind c.dest, LtX, c.info:
@@ -403,13 +470,9 @@ proc indexVarLowerThanArrayLen(c: var SynthesizeSerializerCtx; indexVar: SymId; 
     copyIntoSymUse c.dest, indexVar, c.info
     var err = false
     let alen = asSigned(arrayLen, err)
-    if not err:
-      c.dest.addIntLit(alen, c.info)
-    else:
-      err = false
-      let ualen = asUnsigned(arrayLen, err)
-      assert(not err)
-      c.dest.addUIntLit(ualen, c.info)
+    # the index is an `int`: no `int` holds the bound of a set of `int64`, say
+    if err: c.errorMsg = "unsupported type for compile-time evaluation"
+    c.dest.addIntLit(alen, c.info)
 
 proc addIntType(c: var SynthesizeSerializerCtx) =
   copyIntoKind c.dest, IntT, c.info:
@@ -423,12 +486,20 @@ proc incIndexVar(c: var SynthesizeSerializerCtx; indexVar: SymId) =
       copyIntoSymUse c.dest, indexVar, c.info
       c.dest.addIntLit(+1, c.info)
 
-proc declareIndexVar(c: var SynthesizeSerializerCtx; indexVar: SymId) =
+proc newIndexVar(c: var SynthesizeSerializerCtx): SymId =
+  ## A fresh index variable for one serializer loop. The program is
+  ## re-checked from idents (`rewriteSymsToIdents`), so the loops of one
+  ## routine, nested (an array of arrays) or in sequence (a tuple of
+  ## arrays), must differ by basename, not only by symbol.
+  result = pool.symId("`idx" & $c.indexVars & ".0")
+  inc c.indexVars
+
+proc declareIndexVar(c: var SynthesizeSerializerCtx; indexVar: SymId; start = 0'i64) =
   copyIntoKind c.dest, VarY, c.info:
     addSymDef c.dest, indexVar, c.info
     c.dest.addEmpty2 c.info # not exported, no pragmas
     addIntType c
-    c.dest.addIntLit(0, c.info)
+    c.dest.addIntLit(start, c.info)
 
 proc unravelArray(c: var SynthesizeSerializerCtx;
                   orig: Cursor; param: TokenBuf) =
@@ -437,18 +508,20 @@ proc unravelArray(c: var SynthesizeSerializerCtx;
   var n = orig
   inc n
   let baseType = n
+  skip n
+  let first = firstOrd(c.semCtx[], n)
 
-  let indexVar = pool.symId("idx.0")
+  let indexVar = newIndexVar(c)
   declareIndexVar c, indexVar
 
   genStringCall(c, "writeNifParLe", "aconstr")
   # we simply generate the type as a raw string:
-  genStringCall(c, "writeNifRaw", toString(orig, false))
+  genTypeCall(c, orig)
 
   copyIntoKind c.dest, WhileS, c.info:
     indexVarLowerThanArrayLen c, indexVar, arrayLen
     copyIntoKind c.dest, StmtsS, c.info:
-      let a = accessArrayAt(c, param, indexVar)
+      let a = accessArrayAt(c, param, indexVar, first)
       unravel c, baseType, a
 
       incIndexVar c, indexVar
@@ -471,12 +544,12 @@ proc unravelPtrUarrayField(c: var SynthesizeSerializerCtx;
   inc ft # past uarray tag
   let baseType = ft
 
-  let indexVar = pool.symId("idx.0")
+  let indexVar = newIndexVar(c)
   declareIndexVar c, indexVar
 
   genStringCall(c, "writeNifParLe", "addr")
   genStringCall(c, "writeNifParLe", "aconstr")
-  genStringCall(c, "writeNifRaw", toString(uarrayType, false))
+  genTypeCall(c, uarrayType)
 
   copyIntoKind c.dest, WhileS, c.info:
     # while idx < len(param):
@@ -505,14 +578,21 @@ proc unravelPtrUarrayField(c: var SynthesizeSerializerCtx;
 proc unravelSet(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBuf) =
   assert orig.typeKind == SetT
   let baseType = orig.childCursor
-  let maxValue = bitsetSizeInBytes(orig) * createXint(8'i64)
+  # the base type's values `first .. last`: the bitset's other bits are
+  # never set and are no values of the base type
+  let first = firstOrd(c.semCtx[], baseType)
+  let maxValue = lastOrd(c.semCtx[], baseType) + createXint(1'i64)
   genStringCall(c, "writeNifParLe", "setconstr")
-  genStringCall(c, "writeNifRaw", toString(orig, false))
+  genTypeCall(c, orig)
 
-  let indexVar = pool.symId("idx.0")
-  declareIndexVar c, indexVar
-  var indexVarAsBuf = createTokenBuf(1)
-  indexVarAsBuf.addSymUse indexVar, c.info
+  let indexVar = newIndexVar(c)
+  var err = false
+  declareIndexVar c, indexVar, asSigned(first, err)
+  # the element is our int indexVar, converted back to the set's base type
+  var indexVarAsBuf = createTokenBuf(4)
+  copyIntoKind indexVarAsBuf, ConvX, c.info:
+    indexVarAsBuf.addSubtree baseType
+    indexVarAsBuf.addSymUse indexVar, c.info
 
   copyIntoKind c.dest, WhileS, c.info:
     indexVarLowerThanArrayLen c, indexVar, maxValue
@@ -522,8 +602,7 @@ proc unravelSet(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBu
           copyIntoKind c.dest, InsetX, c.info:
             c.dest.addSubtree orig
             c.dest.add param # param is the set, so it comes first
-            # the element is our indexVar
-            c.dest.addSymUse indexVar, c.info
+            c.dest.add indexVarAsBuf
           copyIntoKind c.dest, StmtsS, c.info:
            unravel c, baseType, indexVarAsBuf
 
@@ -536,6 +615,8 @@ proc unravelEnum(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenB
   var enumDecl = orig
   enumDecl.into:  # (enum baseType field1 field2 …)
     skip enumDecl, SkipType  # base type
+    if orig.typeKind == AnumT:
+      skip enumDecl  # owner object type sym (or dot)
     while enumDecl.hasMore:
       let enumDeclInfo = enumDecl.info
       c.dest.copyIntoKind OfU, enumDeclInfo:
@@ -557,10 +638,7 @@ proc entryPoint(c: var SynthesizeSerializerCtx; orig: TypeCursor; arg: Cursor) =
     primitiveCall(c, "writeNifStr", arg)
     return
   elif orig.typeKind == CstringT:
-    genStringCall(c, "writeNifParLe", "conv")
-    genStringCall(c, "writeNifRaw", toString(orig, false))
-    primitiveCall(c, "writeNifStr", arg)
-    genParRiCall c
+    primitiveCall(c, "writeNifCstr", arg)
     return
 
   let typ = toTypeImpl orig
@@ -569,8 +647,19 @@ proc entryPoint(c: var SynthesizeSerializerCtx; orig: TypeCursor; arg: Cursor) =
     # do not lose the type:
     genStringCall(c, "writeNifParLe", "conv")
     # we simply generate the type as a raw string:
-    genStringCall(c, "writeNifRaw", toString(orig, false))
-    entryPoint(c, typ.childCursor, arg)
+    genTypeCall(c, orig)
+    let baseType = typ.childCursor
+    if typ.typeKind == DistinctT:
+      # the serializers only accept the base type and a distinct type does
+      # not convert to it implicitly, so unwrap `arg` (#2926):
+      var baseArg = createTokenBuf(8)
+      copyIntoKind baseArg, ConvX, c.info:
+        baseArg.addSubtree baseType
+        baseArg.addSubtree arg
+      entryPoint(c, baseType, readonlyCursorAt(baseArg, 0))
+    else:
+      # a range converts to its base type implicitly
+      entryPoint(c, baseType, arg)
     genParRiCall c
   of IT:
     primitiveCall(c, "writeNifInt", arg)
@@ -615,7 +704,7 @@ proc unravel(c: var SynthesizeSerializerCtx; orig: TypeCursor; param: TokenBuf) 
   of ObjectT:
     if orig.isSymbol and hasRtti(orig.symId):
       c.routineKind = MethodY
-    unravelObj c, typ, param, 0
+    unravelObj c, typ, param
   of TupleT:
     unravelTuple c, typ, param
   of ArrayT:
@@ -670,8 +759,10 @@ proc genMissingProcs*(c: var SynthesizeSerializerCtx) =
 
 proc collectSymDefsAux(n: var Cursor; defs: var HashSet[SymId]) =
   if n.isTagLit:
-    n.loopInto:
-      collectSymDefsAux(n, defs)
+    let isField = n.symKind in {FldY, GfldY}
+    n.into:
+      if isField: skip n # no local, though it can share a local's symbol
+      while n.hasMore: collectSymDefsAux(n, defs)
   else:
     if n.isSymbolDef: defs.incl n.symId
     inc n
@@ -683,6 +774,72 @@ proc collectSymDefs(n: Cursor; defs: var HashSet[SymId]) =
   ## (local `var`s, nested procs, etc.).
   var n = n
   collectSymDefsAux(n, defs)
+
+proc collectTopLevelIdents(s: var SemContext; n: var Cursor; stack: var seq[SymId]) =
+  ## A same-module routine whose body is still unchecked (consts are
+  ## evaluated during the signature phase) refers to its callees by
+  ## `Ident`. Resolve those against the module's top-level scope.
+  if not n.isTagLit:
+    if n.isIdent:
+      for sym in topLevelSyms(s, n.strId): stack.add sym
+    inc n
+  else:
+    n.loopInto:
+      collectTopLevelIdents(s, n, stack)
+
+proc emitUsedDecls(c: var SynthesizeSerializerCtx; s: var SemContext; stack: var seq[SymId];
+                   handledSyms, inlineDefs: var HashSet[SymId]) =
+  ## Emits the decls of the symbols in `stack` in dependency order: a decl's
+  ## own dependencies are emitted before it, because the sub-compile
+  ## semchecks the decls top-down (`newCamera` must follow `normalize`).
+  while stack.len > 0:
+    let sym = stack.pop()
+    if sym in inlineDefs: continue
+    if not handledSyms.containsOrIncl(sym):
+      let typevars = instantiationTypevars(sym)
+      if not cursorIsNil(typevars):
+        # Re-instantiation needs the generic origin and its type arguments
+        var deps = newSeq[SymId]()
+        var tv = typevars
+        collectSyms(tv, deps)
+        emitUsedDecls(c, s, deps, handledSyms, inlineDefs)
+        continue
+      if pool.symIsInstantiation(sym):
+        # Instantiated generic procs/types don't cross sub-compile
+        # boundaries — they're stored header-only here. After
+        # `rewriteSymsToIdents` the call becomes an ident lookup; the
+        # sub-compile finds the generic original in its imported scopes
+        # and re-instantiates on its own. Inlining the header-only stub
+        # would miscompile (e.g. an instantiated `@` with empty body
+        # returns garbage and the loop iterates billions of times).
+        continue
+      let res = tryLoadSym(sym)
+      if res.status == LacksNothing and s.inGenericDefinition == 0 and res.decl.symKind in
+          {GvarY, GletY, TvarY, TletY, VarY, LetY, CursorY, ParamY, ResultY}:
+        c.errorMsg = "cannot evaluate at compile time: " & pool.symBasename(sym) # run-time value only
+        continue
+      let owner = pool.symModule(sym)
+      if owner == c.thisModuleSuffix:
+        # A field / enum field resolves to a symbol of its own, but its decl
+        # is a part of the type's, which travels with the type. An enum field
+        # can be used without its type (`(block: eb)`): push the enum, which
+        # it names as its own type.
+        if res.status == LacksNothing and res.decl.symKind == EfldY:
+          let typ = asLocal(res.decl).typ
+          if typ.kind == Symbol: stack.add typ.symId
+        # A module is imported by the sub-compile, never declared (an ident
+        # `system` also finds the module).
+        elif res.status == LacksNothing and res.decl.symKind notin {FldY, ModuleY}:
+          var deps = newSeq[SymId]()
+          collectSymDefs(res.decl, inlineDefs)
+          var d = res.decl
+          collectSyms(d, deps)
+          d = res.decl
+          collectTopLevelIdents(s, d, deps)
+          emitUsedDecls(c, s, deps, handledSyms, inlineDefs)
+          c.dest.addSubtree res.decl
+      elif owner.len > 0:
+        c.usedModules.incl(s.g.config.nifcachePath / owner)
 
 proc collectUsedSymsFromExpr(c: var SynthesizeSerializerCtx; s: var SemContext; expr: Cursor) =
   ## Like `collectUsedSyms` but seeded from the symbols referenced *in the
@@ -698,29 +855,7 @@ proc collectUsedSymsFromExpr(c: var SynthesizeSerializerCtx; s: var SemContext; 
   var e = expr
   collectSyms(e, stack)
   c.usedModules.incl(s.g.config.nifcachePath / SystemModuleSuffix)
-  while stack.len > 0:
-    let sym = stack.pop()
-    if sym in inlineDefs: continue
-    if not handledSyms.containsOrIncl(sym):
-      if pool.symIsInstantiation(sym):
-        # Instantiated generic procs/types don't cross sub-compile
-        # boundaries — they're stored header-only here. After
-        # `rewriteSymsToIdents` the call becomes an ident lookup; the
-        # sub-compile finds the generic original in its imported scopes
-        # and re-instantiates on its own. Inlining the header-only stub
-        # would miscompile (e.g. an instantiated `@` with empty body
-        # returns garbage and the loop iterates billions of times).
-        continue
-      let owner = pool.symModule(sym)
-      if owner == c.thisModuleSuffix:
-        let res = tryLoadSym(sym)
-        if res.status == LacksNothing:
-          let before = c.dest.len
-          c.dest.addSubtree res.decl
-          var d = cursorAt(c.dest, before)
-          collectSyms(d, stack)
-      elif owner.len > 0:
-        c.usedModules.incl(s.g.config.nifcachePath / owner)
+  emitUsedDecls(c, s, stack, handledSyms, inlineDefs)
 
 proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
                   dest: var TokenBuf; info: NifLineInfo): string {.nimcall.} =
@@ -728,9 +863,6 @@ proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
   ## body is too complex for `expreval.eval` — local `var`s, nested procs,
   ## `for` loops, etc.). The result is serialised to NIF in `dest` using the
   ## same `entryPoint` machinery that `executeCall` uses.
-  let prepResult = semos.prepareEval(s)
-  if prepResult.len > 0: return prepResult
-
   var c = SynthesizeSerializerCtx(dest: createTokenBuf(150), info: info,
     routineKind: ProcY, bits: s.g.config.bits, errorMsg: "",
     thisModuleSuffix: s.thisModuleSuffix,
@@ -741,10 +873,13 @@ proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
   c.dest.addParLe StmtsS, info
 
   c.dest.copyIntoKind ImportS, info:
-    c.dest.copyIntoKind InfixX, info:
-      c.dest.addIdent "/", info
-      c.dest.addIdent "std", info
-      c.dest.addIdent "writenif", info
+    c.dest.copyIntoKind InfixX, info: # std/writenif as `writenif
+      c.dest.addIdent "as", info
+      c.dest.copyIntoKind InfixX, info:
+        c.dest.addIdent "/", info
+        c.dest.addIdent "std", info
+        c.dest.addIdent "writenif", info
+      c.dest.addIdent WriteNifAlias, info
 
   if s.importSnippets.len > 0:
     # buffer-level `add` keeps the seals intact; a token-by-token `add`
@@ -753,7 +888,7 @@ proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
 
   c.dest.copyIntoKind CallS, info:
     c.dest.addSymUse pool.symId("setup.0." & writeNifModuleSuffix), info
-    c.dest.addStrLit toAbsolutePath(s.g.config.nifcachePath / c.newModuleSuffix & ".out.nif"), info
+    c.dest.addStrLit toAbsolutePath(evalOutputFile(evalCacheDir(s), c.newModuleSuffix)), info
 
   var retTypeBuf = createTokenBuf(4)
   if cursorIsNil(expectedType):
@@ -768,14 +903,16 @@ proc executeExpr*(s: var SemContext; expr: Cursor; expectedType: TypeCursor;
       c.dest.addSubtree expr
     else:
       # Const-eval snippets may call `.raises` stdlib (e.g. `readFile`). A
-      # catch-all `except` arm gives the body `CanRaise` in NJVL/derefs.
+      # catch-all `except` arm gives the body `CanRaise` in NJVL/derefs; it
+      # fails the program, which has written no result.
       c.dest.copyIntoKind TryS, info:
         c.dest.copyIntoKind StmtsS, info:
           entryPoint(c, retType, expr)
         c.dest.copyIntoKind ExceptU, info:
           c.dest.addDotToken()
           c.dest.copyIntoKind StmtsS, info:
-            discard
+            c.dest.copyIntoKind CallS, info:
+              c.dest.addSymUse pool.symId("raised.0." & writeNifModuleSuffix), info
 
   c.dest.copyIntoKind CallS, info:
     c.dest.addSymUse pool.symId("teardown.0." & writeNifModuleSuffix), info

@@ -342,6 +342,8 @@ proc addOpcode(dest: var NifBuilder; o: RegexOpcode) =
   ## have named `opcRet`.
   case o
   of opcRet: dest.bindSym "opcRet"
+  of opcRetAccept: dest.bindSym "opcRetAccept"
+  of opcAccept: dest.bindSym "opcAccept"
   of opcTestSet: dest.bindSym "opcTestSet"
   of opcTestChar: dest.bindSym "opcTestChar"
   of opcTJmp: dest.bindSym "opcTJmp"
@@ -403,6 +405,29 @@ proc addRegexLit(dest: var NifBuilder; r: Regex; info: LineInfo) =
     dest.withTree KvX, info:
       dest.addIdent "capStartAt"
       dest.addIntLit r.capStartAt
+    dest.withTree KvX, info:
+      dest.addIdent "firstBytes"
+      dest.addCharSetLit r.firstBytes, info
+    dest.withTree KvX, info:
+      dest.addIdent "firstByte"
+      dest.addIntLit r.firstByte
+    dest.withTree KvX, info:
+      dest.addIdent "backrefs"
+      dest.addIntLit r.backrefs
+    dest.withTree KvX, info:
+      dest.addIdent "lit"
+      dest.addStrLit r.lit
+    dest.withTree KvX, info:
+      dest.addIdent "litMin"
+      dest.addIntLit r.litMin
+    dest.withTree KvX, info:
+      dest.addIdent "litBack"
+      dest.withSeqLit info:
+        for x in r.litBack: dest.addIntLit x
+    dest.withTree KvX, info:
+      dest.addIdent "litBackSets"
+      dest.withSeqLit info:
+        for x in r.litBackSets: dest.addCharSetLit x, info
 
 proc flagsOf(n: NifCursor; flags: var set[RegexFlag]; err: var string) =
   ## Reads a `{reExtended, …}` set constructor. The argument arrives
@@ -424,6 +449,7 @@ proc flagsOf(n: NifCursor; flags: var set[RegexFlag]; err: var string) =
       of "reExtended": flags.incl reExtended
       of "reNoBackrefs": flags.incl reNoBackrefs
       of "reNoCaptures": flags.incl reNoCaptures
+      of "reAllowEvil": flags.incl reAllowEvil
       else: discard # the type operand of the set constructor
     skip m
 

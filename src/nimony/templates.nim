@@ -26,6 +26,7 @@ type
     newVars: Table[SymId, SymId]
     formalParams, typevars: Table[SymId, Cursor]
     firstVarargMatch: Cursor
+    varargsCount: int ## the arguments in the varargs slot, from `firstVarargMatch` on
     inferred: ptr Table[SymId, Cursor]
 
 proc expandTemplateImpl(c: var SemContext; dest: var TokenBuf;
@@ -33,15 +34,15 @@ proc expandTemplateImpl(c: var SemContext; dest: var TokenBuf;
                         atToplevel: bool) =
   ## Expands a single tree/token of the template body into `dest`.
   ##
-  ## `atToplevel` says that what lands here lands at MODULE scope: the call site
+  ## `atToplevel` says that what lands here lands at module scope: the call site
   ## is toplevel and nothing between the body root and this node opened a scope.
   ## It decides the layout of a name the body declares. A template's own body is
   ## semchecked in the template's scope, so everything it declares that is not
-  ## routine-like got a LOCAL name there (`identToSym`), and `newSymId` keeps
+  ## routine-like got a local name there (`identToSym`), and `newSymId` keeps
   ## whatever layout it copies — so `template t() = (let x = 1)` expanded at
   ## module scope produced `x.1`, a local-layout name on a module-level `gvar`.
   ## Such a decl is not indexed (`nifcoreparse.toModuleString` indexes by the
-  ## name's shape), so the module compiles and cannot be IMPORTED: nifasm reads
+  ## name's shape), so the module compiles and cannot be imported: nifasm reads
   ## a foreign module's decls through that index and fails with "Unknown symbol"
   ## on the module init that reads it.
   var body = body
@@ -86,10 +87,10 @@ proc expandTemplateImpl(c: var SemContext; dest: var TokenBuf;
       inc fv
       inc fv
       let vid = fv.symId
-      if arg.hasMore and not arg.isDotToken:
+      if e.varargsCount > 0 and not arg.isDotToken:
         # every copy of the body declares its locals afresh
         let outerVars = e.newVars
-        while arg.hasMore:
+        for _ in 0 ..< e.varargsCount:
           e.newVars = outerVars
           e.formalParams[vid] = arg
           expandTemplateImpl c, dest, e, forStmt.body, atToplevel
@@ -100,26 +101,30 @@ proc expandTemplateImpl(c: var SemContext; dest: var TokenBuf;
       var arg = e.firstVarargMatch
       if not un.hasMore:
         # `unpack()` variant:
-        while arg.hasMore:
+        for _ in 0 ..< e.varargsCount:
           dest.takeTree arg
       else:
         # `unpack(fn)` variant:
-        while arg.hasMore:
+        for _ in 0 ..< e.varargsCount:
           dest.addParLe CallX, arg.info
           dest.copyTree un # fn
           dest.takeTree arg
           dest.addParRi()
     else:
       dest.addParLe(body.cursorTagId, body.info)
-      # Module scope survives exactly two steps: a `(stmts …)` list, and the NAME
-      # of a declaration sitting in one. Everything else — a routine body, a
+      # Module scope survives a `(stmts …)` list, the branches of a `when` (only
+      # one survives, and it declares into the enclosing scope), and the name of
+      # a declaration sitting in one. Everything else — a routine body, a
       # `block`, the branches of an `if` — is a scope of its own in `identToSym`'s
       # eyes, so a name declared under it keeps the local layout it already has.
-      let listy = body.stmtKind == StmtsS
+      # An `elif`/`else` passes module scope on only when its parent did, which
+      # of the three constructs owning them is `when` alone.
+      let listy = body.stmtKind in {StmtsS, WhenS} or
+                  body.substructureKind in {ElifU, ElseU}
       # A local declared in the body may have been typed `untyped` when the
       # template's own body was checked — `let n = call` can be nothing else
       # there. That type must not travel into the expansion: here the
-      # initializer IS typed, and a local claiming `untyped` over a real value
+      # initializer is typed, and a local claiming `untyped` over a real value
       # makes the next thing to read it (`return n`, an assignment, a call that
       # has to pick an overload) report a mismatch nobody can act on. Blanking
       # the slot is what the source said, and the expansion is semchecked
@@ -289,7 +294,7 @@ proc readRequestedSyms(dest: var TokenBuf; outputStart: int; syms: var seq[SymId
   endRead o
 
 proc expandPlugin(c: var SemContext; dest: var TokenBuf; temp: Routine, args: Cursor;
-                  errMsg: var string): PluginOutcome =
+                  callInfo: NifLineInfo; errMsg: var string): PluginOutcome =
   result = NoPluginRan
   var p = temp.pragmas
   if not p.isTagLit:
@@ -317,21 +322,24 @@ proc expandPlugin(c: var SemContext; dest: var TokenBuf; temp: Routine, args: Cu
   var provided = initHashSet[SymId]()
   var rounds = 0
 
+  # A zero-argument call's `args` sits at a scope's end and has no valid info
+  # of its own: anchor the plugin's input at the call site instead.
+  let inputInfo = if args.endInfo.isValid: args.endInfo else: callInfo
   while true:
     inc rounds
     var b = createTokenBuf(30)
-    b.addParLe StmtsS, args.endInfo # zero-arg calls: args sits at a scope's end
+    b.addParLe StmtsS, inputInfo
     # Pass the invoked template's name as the first child of the input
     # so a single shared plugin can dispatch on which template was
     # called. The plugin reads it with `pluginName` and skips to
     # the real call-site arguments with `callArgs`.
-    b.addIdent(symToIdent(temp.name.symId), args.endInfo)
+    b.addIdent(symToIdent(temp.name.symId), inputInfo)
     var a = args
     while a.hasMore:
       b.takeTree a
     b.addParRi()
 
-    var types = buildTypeDefsInput(decls, args.endInfo)
+    var types = buildTypeDefsInput(decls, inputInfo)
     let outputStart = dest.len
     runPlugin(c, dest, pathInfo, pool.strings[path], b, types)
 
@@ -390,9 +398,9 @@ proc pluginCallToCall*(n: var Cursor; info: NifLineInfo): TokenBuf =
 
 proc pluginReturnsType*(fnId: SymId): bool =
   ## True when the routine `fnId` declares a `typedesc` result. A plugin
-  ## template that stands for a TYPE has to say so -- `std/typetraits` spells
+  ## template that stands for a type has to say so -- `std/typetraits` spells
   ## `distinctBase` as `[T](t: typedesc[T]): typedesc`. Anything else, `untyped`
-  ## included, stands for a VALUE: `untyped` is the result category a template
+  ## included, stands for a value: `untyped` is the result category a template
   ## body would have resolved on expansion, and a plugin may not quietly widen
   ## it to "maybe a typedesc".
   let res = tryLoadSym(fnId)
@@ -405,12 +413,12 @@ proc pluginReturnsType*(fnId: SymId): bool =
     result = rt.typeKind == TypedescT
 
 proc addTemplFormalsToScope(c: var SemContext; buf: TokenBuf; at: int) =
-  ## Put a promoted template's OWN typevars and params on the parameter scope.
+  ## Put a promoted template's own typevars and params on the parameter scope.
   ##
   ## `semTemplBody` resolves a body `Ident` through `getIdentReplaceParams`,
   ## which asks `buildSymChoice` (`InnerMost`) for a symbol and substitutes it
-  ## only when that SymId is a formal of THIS template (`isTemplParam`, i.e.
-  ## `ctx.params`). Lazy promotion runs inside the CALLER's live scope, so
+  ## only when that SymId is a formal of this template (`isTemplParam`, i.e.
+  ## `ctx.params`). Lazy promotion runs inside the caller's live scope, so
   ## without this the innermost `T` is the caller's homonymous typevar — not one
   ## of our formals, so the ident stays an `Ident`, is re-sem'd at the expansion
   ## site against yet another `T`, and yields the bogus `got: T but wanted: T`
@@ -517,26 +525,80 @@ proc tryPromoteTemplateBody*(c: var SemContext; sym: SymId): bool =
   prog.mem[sym].phase = SemcheckBodies
   result = true
 
+proc tryTypeObjectEarly(c: var SemContext; sym: SymId; target: SemPhase): bool =
+  ## An object type of this module is checked when a phase reaches its
+  ## declaration. A use before that point needs it now: run that phase's visit
+  ## of the declaration early, at the module's top scope; the in-order visit
+  ## later produces the same tree. Bodies: a construction (in a `const`, a
+  ## parameter default, an earlier proc body, a generic instance) needs the
+  ## typed field defaults (`semFieldDefaults`). Signatures: `object of Base`
+  ## before `Base` in a type section needs `Base`'s checked declaration, and
+  ## so does `concept of Parent` before `Parent`.
+  result = false
+  let before = if target == SemcheckBodies: SemcheckSignatures else: SemcheckTopLevelSyms
+  let earlyKinds = if target == SemcheckBodies: {ObjectT} else: {ObjectT, ConceptT}
+  if prog.mem.hasKey(sym) and prog.mem[sym].phase == before and
+      pool.symModule(sym) == c.thisModuleSuffix and
+      readonlyCursorAt(prog.mem[sym].buffer, 0).stmtKind == TypeS and
+      asTypeDecl(readonlyCursorAt(prog.mem[sym].buffer, 0)).body.typeKind in earlyKinds:
+    # copied: publishing the typed declaration replaces this buffer
+    var decl = createTokenBuf(prog.mem[sym].buffer.len)
+    decl.add prog.mem[sym].buffer
+    let oldScope = c.currentScope
+    var routine = createSemRoutine(NoSym, nil)
+    var inGenericDefinition = 0
+    var typesInProgress: seq[SymId] = @[]
+    var phase = target
+    while c.currentScope.up != nil:
+      c.currentScope = c.currentScope.up
+    swap c.routine, routine
+    swap c.inGenericDefinition, inGenericDefinition
+    swap c.typesInProgress, typesInProgress
+    swap c.phase, phase
+    try:
+      var typed = createTokenBuf(decl.len)
+      var n = beginRead(decl)
+      c.semStmtCB(c, typed, n, false)
+      # The in-order visit copies the published declaration, not `typed`:
+      # the `anum` of a sum type that precedes it is emitted at module end.
+      var extra = beginRead(typed)
+      while extra.hasMore:
+        if extra.stmtKind == TypeS and asTypeDecl(extra).body.typeKind == AnumT:
+          c.pendingSumtypes.takeTree extra
+        else:
+          skip extra
+      result = true
+    finally:
+      swap c.phase, phase
+      swap c.typesInProgress, typesInProgress
+      swap c.inGenericDefinition, inGenericDefinition
+      swap c.routine, routine
+      c.currentScope = oldScope
+
 proc loadSymWithPhase*(c: var SemContext; symId: SymId; targetPhase: SemPhase): LoadResult =
   ## Drive `symId` toward `targetPhase` on demand, then load it. This is the
-  ## single entry point for cross-phase symbol resolution: today the only
-  ## registered driver is template-body promotion (Signatures -> Bodies, see
-  ## `tryPromoteTemplateBody`); as more of the phased passes become on-demand,
-  ## additional drivers hang off here rather than being invoked ad hoc at each
-  ## consumption site (toward nim-lang/nimony#2064's phase de-rigidification).
+  ## single entry point for cross-phase symbol resolution: today the
+  ## registered drivers are template-body promotion (Signatures -> Bodies, see
+  ## `tryPromoteTemplateBody`) and the early check of an object or concept
+  ## type (to Signatures or Bodies, `tryTypeObjectEarly`); as more of the
+  ## phased passes become on-demand, additional drivers hang off here rather
+  ## than being invoked ad hoc at each consumption site (toward
+  ## nim-lang/nimony#2064's phase de-rigidification).
   if targetPhase >= SemcheckBodies:
     discard tryPromoteTemplateBody(c, symId)
+  if targetPhase >= SemcheckSignatures:
+    discard tryTypeObjectEarly(c, symId, min(targetPhase, SemcheckBodies))
   if ensurePhase(symId, targetPhase) == PhaseCycle:
     return LoadResult(status: LacksOffset)  # cycle detected
   result = tryLoadSym(symId)
 
 proc expandTemplate*(c: var SemContext; dest: var TokenBuf;
-                     templateDecl, args, firstVarargMatch: Cursor;
+                     templateDecl, args, firstVarargMatch: Cursor; varargsCount: int;
                      inferred: ptr Table[SymId, Cursor];
                      info: NifLineInfo; errMsg: var string): PluginOutcome =
   var templ = asRoutine(templateDecl, SkipInclBody)
 
-  result = expandPlugin(c, dest, templ, args, errMsg)
+  result = expandPlugin(c, dest, templ, args, info, errMsg)
   if result != NoPluginRan:
     return
 
@@ -544,6 +606,7 @@ proc expandTemplate*(c: var SemContext; dest: var TokenBuf;
     newVars: initTable[SymId, SymId](),
     formalParams: initTable[SymId, Cursor](),
     firstVarargMatch: firstVarargMatch,
+    varargsCount: varargsCount,
     inferred: inferred)
 
   var a = args
@@ -556,7 +619,10 @@ proc expandTemplate*(c: var SemContext; dest: var TokenBuf;
         inc param
         assert param.isSymbolDef
         e.formalParams[param.symId] = a
-        skip a
+        if asLocal(f).typ.typeKind == VarargsT:
+          for _ in 0 ..< varargsCount: skip a # the slot's arguments
+        else:
+          skip a
         skip f
       while f.hasMore: skip f  # mop-up if a ran out first
 

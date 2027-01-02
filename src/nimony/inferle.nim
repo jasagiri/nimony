@@ -22,13 +22,17 @@ type
     c*: xint
 
   JOp = enum jAdd, jMod, jDel
+  FactList = enum flX, flNils, flNe
   JEntry = object
     op: JOp
+    list: FactList      ## which list of `Facts` the entry is about
     idx: int            ## slot index (jMod/jDel)
     val: LeXplusC       ## previous value at `idx` (jMod) / removed value (jDel)
 
   Facts* = object
     x: seq[LeXplusC]
+    nils: seq[LeXplusC]    ## nilability, apart from the integers: `isNotNil`/`isNil`
+    ne: seq[LeXplusC]      ## disequalities: each `a == b + c` is known false
     journal: seq[JEntry]   ## append-only undo log; populated only when `journaling`
     journaling: bool       ## opt-in: enables O(writes) checkpoint/rollback
 
@@ -37,6 +41,11 @@ type
 
 const
   InvalidVarId* = VarId(-1)
+  NilVarId* = VarId(high(int32))
+    ## `nil` as a comparison operand. A fact that mentions it is about
+    ## nilability and is kept in `Facts.nils`, never among the integer facts:
+    ## there a not-nil fact landing on a number (`x = 0'i32`) contradicted its
+    ## range facts and "proved" every index.
 
 # --- Journaled checkpoint / rollback (an undo log, not a whole-state copy) ---
 #
@@ -45,83 +54,97 @@ const
 # instead of copying the whole fact set. This is what keeps a deeply-nested
 # `if/elif` chain from costing O(depth * facts) memory.
 
-proc enableJournaling*(f: var Facts) {.inline.} =
+func enableJournaling*(f: var Facts) {.inline.} =
   f.journaling = true
 
-proc checkpoint*(f: Facts): int {.inline.} =
+func checkpoint*(f: Facts): int {.inline.} =
   ## A token for `rollbackTo`. Cheap (just the log length).
   f.journal.len
 
-proc snapshotFacts*(f: Facts): Facts =
+func snapshotFacts*(f: Facts): Facts =
   ## A plain (non-journaling) copy of the fact set — used only where two branch
   ## states must coexist (the `merge` at a real confluence), never per frame.
-  Facts(x: f.x)
+  Facts(x: f.x, nils: f.nils, ne: f.ne)
 
-proc isValid*(x: LeXplusC): bool {.inline.} =
+func isValid*(x: LeXplusC): bool {.inline.} =
   result = x.a != InvalidVarId and x.b != InvalidVarId and not isNaN(x.c)
 
-proc len*(f: Facts): int {.inline.} = f.x.len
-proc `[]`*(f: Facts; i: int): lent LeXplusC {.inline.} = f.x[i]
+func len*(f: Facts): int {.inline.} = f.x.len
+func `[]`*(f: Facts; i: int): lent LeXplusC {.inline.} = f.x[i]
 
-proc `$`*(f: LeXplusC): string =
+func `$`*(f: LeXplusC): string =
   let a = if f.a == VarId(0): "0" else: "v" & $f.a.int
   let b = if f.b == VarId(0): "0" else: "v" & $f.b.int
   result = a & " <= " & b & " + " & $f.c
 
-proc shrink*(f: var Facts; newLen: int) {.inline.} =
+func shrink*(f: var Facts; newLen: int) {.inline.} =
   f.x.shrink newLen
 
-#[
+func jAppend(f: var Facts; v: LeXplusC; list = flX) {.inline.} =
+  if f.journaling: f.journal.add JEntry(op: jAdd, list: list)
+  case list
+  of flX: f.x.add v
+  of flNils: f.nils.add v
+  of flNe: f.ne.add v
 
-We use the same inference engine for not-nil checking. We map nil to 0 and then
-x != 0 is x > 0 which is x >= 1 which becomes 0 <= x - 1. This is convoluted
-but it works.
-
-]#
-
-proc jAppend(f: var Facts; v: LeXplusC) {.inline.} =
-  if f.journaling: f.journal.add JEntry(op: jAdd)
-  f.x.add v
-
-proc jSet(f: var Facts; i: int; v: LeXplusC) {.inline.} =
+func jSet(f: var Facts; i: int; v: LeXplusC) {.inline.} =
   if f.journaling: f.journal.add JEntry(op: jMod, idx: i, val: f.x[i])
   f.x[i] = v
 
-proc jSwapRemove(f: var Facts; i: int) =
+func swapRemove(s: var seq[LeXplusC]; i: int) =
+  let last = s.len - 1
+  if i != last:
+    let lastVal = s[last]   # copy out before the in-place overwrite (borrow-clean)
+    s[i] = lastVal
+  s.setLen last
+
+func unremove(s: var seq[LeXplusC]; i: int; v: LeXplusC) =
+  if i < s.len:
+    let swapped = s[i] # copy out before growing `s` (borrow-clean)
+    s.add swapped      # move the swapped-in element back to the end
+    s[i] = v           # ... and restore the removed value
+  else:
+    s.add v            # idx had been the last slot; nothing was moved
+
+func jSwapRemove(f: var Facts; i: int; list = flX) =
   ## Order-independent removal (facts are a set): move the last element into
   ## the hole. Reversible from the logged `(idx, removed)` alone.
-  let removed = f.x[i]
-  if f.journaling: f.journal.add JEntry(op: jDel, idx: i, val: removed)
-  let last = f.x.len - 1
-  if i != last:
-    let lastVal = f.x[last]   # copy out before the in-place overwrite (borrow-clean)
-    f.x[i] = lastVal
-  f.x.setLen last
+  let removed = case list
+                of flX: f.x[i]
+                of flNils: f.nils[i]
+                of flNe: f.ne[i]
+  if f.journaling: f.journal.add JEntry(op: jDel, idx: i, val: removed, list: list)
+  case list
+  of flX: swapRemove(f.x, i)
+  of flNils: swapRemove(f.nils, i)
+  of flNe: swapRemove(f.ne, i)
 
-proc rollbackTo*(f: var Facts; cp: int) =
+func rollbackTo*(f: var Facts; cp: int) =
   ## Undo every mutation logged since `cp` (a `checkpoint`). O(writes-since).
   var i = f.journal.len - 1
   while i >= cp:
     let e = f.journal[i]
     case e.op
-    of jAdd: f.x.setLen(f.x.len - 1)
+    of jAdd:
+      case e.list
+      of flX: f.x.setLen(f.x.len - 1)
+      of flNils: f.nils.setLen(f.nils.len - 1)
+      of flNe: f.ne.setLen(f.ne.len - 1)
     of jMod: f.x[e.idx] = e.val
     of jDel:
-      if e.idx < f.x.len:
-        let swapped = f.x[e.idx] # copy out before growing `f.x` (borrow-clean)
-        f.x.add swapped          # move the swapped-in element back to the end
-        f.x[e.idx] = e.val       # ... and restore the removed value
-      else:
-        f.x.add e.val           # idx had been the last slot; nothing was moved
+      case e.list
+      of flX: unremove(f.x, e.idx, e.val)
+      of flNils: unremove(f.nils, e.idx, e.val)
+      of flNe: unremove(f.ne, e.idx, e.val)
     dec i
   f.journal.setLen cp
 
-proc removeFactAt*(f: var Facts; i: int) {.inline.} =
+func removeFactAt*(f: var Facts; i: int) {.inline.} =
   ## Journaled, order-independent removal of slot `i` (the element swapped into
   ## `i` must be re-examined by the caller).
   f.jSwapRemove i
 
-proc clearJournaled*(f: var Facts) =
+func clearJournaled*(f: var Facts) =
   ## Drop all facts except the `v0 <= v0` anchor — "know nothing" — journaled,
   ## so it is undoable inside an enclosing branch.
   var i = 0
@@ -131,41 +154,99 @@ proc clearJournaled*(f: var Facts) =
     else:
       f.jSwapRemove(i)          # element swapped into `i` still needs checking
 
-proc add*(f: var Facts; elem: LeXplusC) =
-  f.jAppend elem
+func isNotNil*(a: VarId): LeXplusC =
+  LeXplusC(a: NilVarId, b: a, c: createXint(-1'i64)) # nil < a
 
-proc isNotNil*(a: VarId): LeXplusC =
-  LeXplusC(a: VarId(0), b: a, c: createXint(-1'i64))
+func isNil*(a: VarId): LeXplusC =
+  LeXplusC(a: a, b: NilVarId, c: createXint(0'i64)) # a <= nil
 
-proc isNil*(a: VarId): LeXplusC =
-  LeXplusC(a: a, b: VarId(0), c: createXint(0'i64)) # a <= 0
+func nilFact(v: LeXplusC): LeXplusC =
+  ## `v`, a comparison with `nil`, as `isNotNil`/`isNil`, or invalid when it
+  ## says neither.
+  result = LeXplusC(a: InvalidVarId, b: InvalidVarId, c: createXint(0'i64))
+  if v.a == NilVarId and v.b notin [NilVarId, VarId(0)] and v.c < createXint(0'i64):
+    result = isNotNil(v.b)
+  elif v.b == NilVarId and v.a notin [NilVarId, VarId(0)] and v.c == createXint(0'i64):
+    result = isNil(v.a)
 
-proc save*(f: Facts): RestorePoint = RestorePoint(snapshot: f.x)
+func nilFactAt(f: Facts; v: LeXplusC): int =
+  result = f.nils.len - 1
+  while result >= 0 and not (f.nils[result].a == v.a and f.nils[result].b == v.b):
+    dec result
 
-proc restore*(f: var Facts; r: RestorePoint) =
+func add*(f: var Facts; elem: LeXplusC) =
+  if elem.a != NilVarId and elem.b != NilVarId:
+    f.jAppend elem
+  else:
+    let n = nilFact(elem)
+    if n.isValid and nilFactAt(f, n) < 0: f.jAppend(n, flNils)
+
+func dropNilFact*(f: var Facts; v: LeXplusC) =
+  let i = nilFactAt(f, v)
+  if i >= 0: f.jSwapRemove(i, flNils)
+
+iterator nilFacts*(f: Facts): LeXplusC =
+  for n in f.nils: yield n
+
+iterator neFacts*(f: Facts): LeXplusC =
+  for n in f.ne: yield n
+
+func impliesNe*(f: Facts; eq: LeXplusC): bool =
+  ## Is the equality `eq` (`a == b + c`, also read as `b == a - c`) known false?
+  result = false
+  for n in f.ne:
+    if (n.a == eq.a and n.b == eq.b and n.c == eq.c) or
+        (n.a == eq.b and n.b == eq.a and n.c == -eq.c): return true
+
+func addNe*(f: var Facts; eq: LeXplusC) =
+  ## Record that the equality `eq` is false.
+  if not impliesNe(f, eq): f.jAppend(eq, flNe)
+
+func dropNeAbout*(f: var Facts; x: VarId) =
+  var i = 0
+  while i < f.ne.len:
+    if f.ne[i].a == x or f.ne[i].b == x: f.jSwapRemove(i, flNe)
+    else: inc i
+
+proc setNilsTo*(f: var Facts; target: Facts) =
+  ## Journaled `f.nils := target.nils`, and the same for `f.ne`.
+  var i = 0
+  while i < f.nils.len:
+    if nilFactAt(target, f.nils[i]) < 0: f.jSwapRemove(i, flNils)
+    else: inc i
+  for n in target.nils: f.add n
+  i = 0
+  while i < f.ne.len:
+    if impliesNe(target, f.ne[i]): inc i
+    else: f.jSwapRemove(i, flNe)
+  for n in target.ne: f.addNe n
+
+func save*(f: Facts): RestorePoint = RestorePoint(snapshot: f.x)
+
+func restore*(f: var Facts; r: RestorePoint) =
   f.x = r.snapshot
 
-proc addLeFact*(f: var Facts; a, b: VarId; c: xint = createXint(0'i64)) =
+func addLeFact*(f: var Facts; a, b: VarId; c: xint = createXint(0'i64)) =
   # add to the knowledge base that `a <= b + c`.
   f.jAppend LeXplusC(a: a, b: b, c: c)
 
-proc query*(a, b: VarId; c: xint = createXint(0'i64)): LeXplusC =
+func query*(a, b: VarId; c: xint = createXint(0'i64)): LeXplusC =
   result = LeXplusC(a: a, b: b, c: c)
 
-proc createFacts*(): Facts =
+func createFacts*(): Facts =
   result = Facts()
   # VarId(0) is always mapped to zero so we know that `v0 <= v0 + 0`:
   result.x.add LeXplusC(a: VarId(0), b: VarId(0), c: createXint(0'i64))
 
-proc geXplusC*(f: LeXplusC): LeXplusC =
+func geXplusC*(f: LeXplusC): LeXplusC =
   # a >= b + c  --> b + c <= a  --> b <= a - c
   result = LeXplusC(a: f.b, b: f.a, c: -f.c)
 
-proc ltXplusC*(f: LeXplusC): LeXplusC =
+func ltXplusC*(f: LeXplusC): LeXplusC =
   # a < b + c  --> a <= b + c - 1
   result = LeXplusC(a: f.a, b: f.b, c: f.c - createXint(1'i64))
 
-proc negateFact*(f: var LeXplusC) =
+func negateFact*(f: var LeXplusC) =
   # not (a <= b + c)
   # -->
   # a > b + c
@@ -175,13 +256,13 @@ proc negateFact*(f: var LeXplusC) =
   f.c = -f.c - createXint(1'i64)
   swap f.a, f.b
 
-proc negateFacts*(f: var Facts; start: int) =
+func negateFacts*(f: var Facts; start: int) =
   for i in start ..< f.x.len:
     var v = f.x[i]
     negateFact(v)
     f.jSet i, v
 
-proc variableChangedByDiff*(f: var Facts; x: VarId; diff: xint) =
+func variableChangedByDiff*(f: var Facts; x: VarId; diff: xint) =
   ## After `x += diff` (a known constant) every bound on `x` shifts by it:
   ## `x <= b + c` becomes `x <= b + c + diff`, `a <= x + c` becomes
   ## `a <= x + c - diff`. A shift that overflows `xint` (NaN) bounds
@@ -190,6 +271,7 @@ proc variableChangedByDiff*(f: var Facts; x: VarId; diff: xint) =
   ## `join`/`implies` would assert on it. Seen with `result = by - ay;
   ## result = result - 1` after a guard: the subtraction leaves a vacuous
   ## `0 <= result + high(xint)`, and `high + 1` is NaN (#2535).
+  dropNeAbout(f, x)
   var i = 0
   while i < f.x.len:
     let v = f.x[i]
@@ -205,11 +287,12 @@ proc variableChangedByDiff*(f: var Facts; x: VarId; diff: xint) =
     else:
       inc i
 
-proc variableMovedWithin*(f: var Facts; x: VarId; lo, hi: xint) =
+func variableMovedWithin*(f: var Facts; x: VarId; lo, hi: xint) =
   ## After `x += d` with `lo <= d <= hi` (either end may be unknown, NaN):
   ## an upper bound on `x` loosens by `hi`, a lower bound by `lo`, and a bound
   ## whose end is unknown is gone. So is one whose shifted constant overflows
   ## `xint` (NaN), as in `variableChangedByDiff` (#2672).
+  dropNeAbout(f, x)
   var i = 0
   while i < f.x.len:
     let v = f.x[i]
@@ -225,13 +308,21 @@ proc variableMovedWithin*(f: var Facts; x: VarId; lo, hi: xint) =
     else:
       inc i
 
+proc spreadNils*(f: var Facts; about = InvalidVarId)
+
 proc invalidateFactsAbout*(f: var Facts; x: VarId) =
+  spreadNils(f, x)  # what was known about `x`'s value stays true of its equals
+  dropNeAbout(f, x)
   var i = 0
   while i < f.x.len:
     if f.x[i].a == x or f.x[i].b == x:
       f.jSwapRemove i        # order-independent; element swapped into i rechecked
     else:
       inc i
+  i = 0
+  while i < f.nils.len:
+    if f.nils[i].a == x or f.nils[i].b == x: f.jSwapRemove(i, flNils)
+    else: inc i
 
 proc simpleImplies(facts: Facts; v: LeXplusC): bool =
   for f in facts.x:
@@ -254,13 +345,21 @@ proc boundsFrom*(facts: Facts; v: VarId; reverse = false): Table[VarId, xint] =
   result = initTable[VarId, xint]()
   result[v] = createXint(0'i64)
   let maxIter = max(facts.x.len, 1) * 2  # enough for longest path
-  for _ in 0 ..< maxIter:
+  for i in 0 ..< maxIter:
+    # A tightest chain visits nothing twice, so after one round for each location
+    # reached only contradictory facts still improve a bound.
+    if i > result.len: break
     var changed = false
     for f in facts.x:
       let src = if reverse: f.b else: f.a
       let dst = if reverse: f.a else: f.b
       if src in result:
         let newDist = result.getOrDefault(src) + f.c
+        # A sum past `xint`'s range bounds nothing. Recording it anyway would
+        # be worse than useless: NaN compares false against everything, so a
+        # real, tighter chain found later could never replace it — and which
+        # chain is found first depends on the order of the facts.
+        if newDist.isNaN: continue
         if dst notin result or newDist < result.getOrDefault(dst):
           result[dst] = newDist
           changed = true
@@ -270,9 +369,50 @@ proc complexImplies(facts: Facts; v: LeXplusC): bool =
   let dist = boundsFrom(facts, v.a)
   result = v.b in dist and dist.getOrDefault(v.b) <= v.c
 
+proc intImplies(facts: Facts; v: LeXplusC): bool =
+  simpleImplies(facts, v) or complexImplies(facts, v)
+
+func nilLoc(n: LeXplusC): VarId = (if n.a == NilVarId: n.b else: n.a)
+func nilOn(n: LeXplusC; y: VarId): LeXplusC = (if n.a == NilVarId: isNotNil(y) else: isNil(y))
+
+proc equated(f: Facts; x: VarId): seq[VarId] =
+  ## The locations the integer facts prove equal to `x`.
+  result = @[]
+  let up = boundsFrom(f, x)
+  let down = boundsFrom(f, x, reverse = true)
+  for y, c in up:
+    if y notin [x, VarId(0)] and c <= createXint(0'i64) and y in down and
+        down.getOrDefault(y) <= createXint(0'i64):
+      result.add y
+
+proc spreadNils*(f: var Facts; about = InvalidVarId) =
+  ## Files each nil fact (about `about` only, if given) for every location the
+  ## integer facts equate with its own: after `var q = p; if q == nil: return`
+  ## that is `p`, which keeps it when `q` moves on. Integer facts are never
+  ## derived from nil facts.
+  var spread: seq[LeXplusC] = @[]
+  for n in f.nils:
+    if about == InvalidVarId or nilLoc(n) == about:
+      for y in equated(f, nilLoc(n)): spread.add nilOn(n, y)
+  for n in spread: f.add n
+
 proc implies*(facts: Facts; v: LeXplusC): bool =
   assert v.isValid
-  result = simpleImplies(facts, v) or complexImplies(facts, v)
+  if v.a == NilVarId or v.b == NilVarId:
+    # held for `v` itself or for a location the integer facts equate with it,
+    # or read off its integer bounds (`b == true`)
+    let n = nilFact(v)
+    result = n.isValid and nilFactAt(facts, n) >= 0
+    if n.isValid and not result:
+      let x = nilLoc(n)
+      let eq = equated(facts, x)
+      for m in facts.nils:
+        if (m.a == NilVarId) == (n.a == NilVarId) and nilLoc(m) in eq: result = true
+      if not result:
+        result = if n.a == NilVarId: intImplies(facts, query(VarId(0), x, createXint(-1'i64)))
+                 else: intImplies(facts, query(x, VarId(0)))
+  else:
+    result = intImplies(facts, v)
 
 proc chainsThrough*(f: Facts; x: VarId): seq[LeXplusC] =
   ## The one-step chains `a <= x + c1`, `x <= b + c2` give past `x`:
@@ -299,7 +439,7 @@ proc projectOut*(f: var Facts; x: VarId) =
   for ch in chained:
     if not simpleImplies(f, ch): f.jAppend ch
 
-proc consider(best: var Table[(VarId, VarId), xint]; a, b: VarId; c: xint) =
+func consider(best: var Table[(VarId, VarId), xint]; a, b: VarId; c: xint) =
   let key = (a, b)
   # Keep the *weakest* bound seen for a given (a,b): a larger `c` in `a <= b + c`
   # is the weaker constraint, and a join can only assert what holds on every
@@ -308,7 +448,7 @@ proc consider(best: var Table[(VarId, VarId), xint]; a, b: VarId; c: xint) =
     best[key] = c
 
 proc merge*(x: Facts; xstart: int; y: Facts; negate: bool): Facts =
-  # At a join we know facts that hold in BOTH branches. For `a <= b + c` a
+  # At a join we know facts that hold in both branches. For `a <= b + c` a
   # branch that guarantees `a <= b + c1` and one that guarantees `a <= b + c2`
   # jointly guarantee only the *weaker* `a <= b + max(c1,c2)` (each branch's own,
   # tighter bound implies the weaker one, so it holds on both). Using min would
@@ -336,6 +476,13 @@ proc merge*(x: Facts; xstart: int; y: Facts; negate: bool): Facts =
   result = Facts()
   for key, c in best:
     result.x.add LeXplusC(a: key[0], b: key[1], c: c)
+  if not negate:
+    var cx = x
+    var cy = y
+    spreadNils(cx)
+    spreadNils(cy)
+    for n in cx.nils:
+      if nilFactAt(cy, n) >= 0: result.nils.add n
 
 proc tightest(f: Facts): Table[(VarId, VarId), xint] =
   result = initTable[(VarId, VarId), xint]()
@@ -344,23 +491,48 @@ proc tightest(f: Facts): Table[(VarId, VarId), xint] =
     if key notin result or x.c < result.getOrDefault(key):
       result[key] = x.c
 
+proc derivedBound(f: Facts; chains: var Table[VarId, Table[VarId, xint]];
+                  a, b: VarId): xint =
+  ## The tightest `c` a chain of `f` gives for `a <= b + c`, NaN if none does.
+  ## `chains` caches `boundsFrom` per start: a join asks about the same `a`
+  ## (the constant 0 above all) many times.
+  if a notin chains: chains[a] = boundsFrom(f, a)
+  let dist = chains.getOrDefault(a)
+  result = if b in dist: dist.getOrDefault(b) else: createNaN()
+
 proc join*(x, y: Facts): Facts =
   ## The facts that hold after a confluence of `x` and `y`: every bound one side
   ## states that the other implies, at the weaker of the two constants. Each
   ## side contributes its *tightest* bound per pair — a redundant weaker fact
   ## next to a tighter one must not weaken the result — and a bound only one
-  ## side states outright survives when the other derives it through a chain.
+  ## side states outright survives when the other derives it through a chain,
+  ## at the weaker of the stated and the derived constant: `r = 0` in one arm
+  ## and `r = x` under `x <= 2` in the other still leave `r <= 2`.
   result = Facts()
+  var cx = x
+  var cy = y
+  spreadNils(cx) # each side's nil facts as its integer equalities spread them
+  spreadNils(cy)
+  for n in cx.nils:
+    if nilFactAt(cy, n) >= 0: result.nils.add n
+  for n in x.ne:
+    if impliesNe(y, n): result.ne.add n
   let bx = tightest(x)
   let by = tightest(y)
+  var chainsX = initTable[VarId, Table[VarId, xint]]()
+  var chainsY = initTable[VarId, Table[VarId, xint]]()
   for key, c in bx:
     if key in by:
       result.x.add LeXplusC(a: key[0], b: key[1], c: max(c, by.getOrDefault(key)))
-    elif implies(y, LeXplusC(a: key[0], b: key[1], c: c)):
-      result.x.add LeXplusC(a: key[0], b: key[1], c: c)
+    else:
+      let d = derivedBound(y, chainsY, key[0], key[1])
+      if not d.isNaN:
+        result.x.add LeXplusC(a: key[0], b: key[1], c: max(c, d))
   for key, c in by:
-    if key notin bx and implies(x, LeXplusC(a: key[0], b: key[1], c: c)):
-      result.x.add LeXplusC(a: key[0], b: key[1], c: c)
+    if key notin bx:
+      let d = derivedBound(x, chainsX, key[0], key[1])
+      if not d.isNaN:
+        result.x.add LeXplusC(a: key[0], b: key[1], c: max(c, d))
 
 when isMainModule:
   import std/syncio

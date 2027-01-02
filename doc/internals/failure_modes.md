@@ -16,7 +16,7 @@ out-of-memory.
 Implementation points:
 
 - `lib/std/system/panics.nim` — `panic`, `raiseIndexError3`, `nimIcheckAB`,
-  `nimInvalidObjConv`: the fatal class.
+  `nimCheckDiv`, `nimInvalidObjConv`: the fatal class.
 - `lib/std/system/memory.nim` — `missingBytes`, `continueAfterOutOfMem`,
   `threadOutOfMem`: the recoverable class as it exists today.
 - `lib/std/system.nim` — `localErr` (the *in-flight* error of the `.raises`
@@ -67,10 +67,11 @@ lie about — see the range-check case below.
 | failure | continuation | class | status |
 |---|---|---|---|
 | `+` `-` `*` on signed ints | wrap | recoverable | **[dsgn]** unchecked today: `AddI` → `(add …)` → C `+` |
-| `div`/`mod` by zero | `0` | recoverable | **[impl]** `cprelude.nim`, flag already returned |
+| signed `div`/`mod` by zero | none | **fatal** | **[impl]** a contract obligation (`contracts_fir.analyseDivMod`); undecided: `panic "division by zero"` from `hexer/desugar` `trDivMod`, under `RangeCheck` |
+| unsigned `div`/`mod` by zero (also `/%`, `%%`) | none | **fatal** | **[impl]** as signed |
 | `low(int) div -1` | `low(int)` | recoverable | **[impl]** same helpers |
 | `succ`/`pred`/`inc`/`dec` | wrap | recoverable | **[dsgn]** |
-| narrowing conversion to a machine-range type | truncate | recoverable | **[dsgn]** `RangeCheck` is in `CheckMode` and in `DefaultSettings`, but nothing reads it |
+| narrowing conversion to a machine-range type | truncate | recoverable | **[dsgn]** `RangeCheck` is in `CheckMode` and in `DefaultSettings`, but it gates only the division-by-zero check |
 | assignment into `range[a..b]` | **clamp**, not truncate | recoverable | **[dsgn]** see below |
 | `alloc` out of memory | `nil: pointer` | recoverable | **[impl]** `missingBytes`; `-d:nimMaxHeap=N` injects it |
 | `new` out of memory | none: `ref T` is not-nil | **fatal**, unless reported or asked for | **[impl]** panics; `.raises` raises, a `nil T` destination is handed the `nil`. See below |
@@ -132,7 +133,7 @@ lands.
 
 ### Three lowerings, one IR node
 
-The operation is one node in the Nimony IR and the Final IR; only the backend
+The operation is one node in the Nimony IR and the Shoggoth IR; only the backend
 lowering differs, selected per module by `CheckMode`:
 
 | mode | lowering |
@@ -154,10 +155,9 @@ already emits (`lengc/genstmts.nim`); on LLVM, `add` without `nsw` or
 
 ### Do not route default arithmetic through `keepovf`
 
-`(keepovf …)` is a *statement* with a sticky flag that must be reset
+`(keepovf …)` is a *statement* whose flag reports only the latest `keepovf`
 (`leng-spec.md`). Making it the lowering for all arithmetic would flatten every
-arithmetic expression into statements with temporaries through `xelim` and cse,
-and it already defeats the inliner (`tests/nimony/opt/topt_keepoverflow_inlined.nim`).
+arithmetic expression into statements with temporaries through `xelim` and cse.
 The trapping/flag-setting form stays an *expression* in the compiler's IR;
 temporaries appear only in the C backend, where they appear anyway.
 
@@ -226,13 +226,18 @@ condition 1 asks for, and both are hardened so that a failed allocation leaves a
 usable object behind.
 
 **A string becomes the OOM cookie.** `strOom` installs `"\nD^OOM\0"` packed
-inline -- an ordinary 7-byte short string -- and `isOom` detects it. Every
+inline -- an ordinary 7-byte short string (`"\nD\0"`, 3 bytes, on a 32-bit
+target) -- and `isOom` detects it. Every
 allocation site in `stringimpl.nim` is guarded, and the site that grows an
 existing heap string releases the old block through `arcDec` before installing
 the cookie: dropping the pointer would leak a block at the one moment memory is
 known to be scarce. The cookie is a normal value, so appending to it simply
 grows a new string out of it; code that wants to *notice* the failure has to
-ask `isOom` (or `threadOutOfMem()`) at the point of the operation.
+ask `isOom` (or `threadOutOfMem()`) at the point of the operation. Whatever
+writes after asking for storage must test for the refusal first: `beginStore`
+returns `nil` (its callers, `addInt` among them, skip the write or raise
+`OutOfMemError`), and `[]=` and `shrink` write nothing once the private copy
+they need was refused.
 
 **A seq keeps what it had.** A failed `realloc` leaves the original block
 allocated and untouched, so `resize` and `=copy` keep it: the growth did not
@@ -242,31 +247,36 @@ truncated the caller's elements -- an out-of-memory during `s.add` destroyed the
 whole sequence. Because failure is now invisible in `data`, callers read the
 refusal off the **length**: `grow` and `setLen` test `s.len < newLen`, not
 `s.data == nil`, or they would fill `newLen` slots into storage that never grew.
+A seq made fresh and then filled (`=dup`, slicing, `@`) is empty when its
+allocation is refused, so the fill loops are bounded by the new seq's length,
+not by the length that was asked for.
 
 The asymmetry with `new` is condition 1 again: `seq` and `string` have a valid
 empty-ish representation, a not-nil `ref` does not.
 
-**A Table refuses the insert.** A `Table` grows two seqs -- `data` for the pairs
-and `hashes` for the open-addressing index -- and the probe loops in
+**A Table refuses the insert.** A `Table` grows two seqs -- `data` for the
+pairs and `hashes` for the open-addressing index -- and the probe loops in
 `tables.nim` (`rawGet`, `emptySlot`) walk until they find a free slot, which is
-sound only while the index has one. `mustRehash` guarantees that in normal
-operation; an index that cannot be *resized* breaks it, and `data` growing on
-past it used to fill the index completely, at which point a lookup for an absent
-key never terminated. So `rawPut` refuses the insert when the index cannot
-absorb it: an allocation failure like any other, leaving a table that is short of
-what was asked for but wholly consistent. Two related rules fall out:
+sound only while the index has one. `indexNeedsGrowth` keeps at least four
+slots free in normal operation; an index that cannot be *resized* breaks that,
+and `data` growing on past it used to fill the index completely, at which point
+a lookup for an absent key never terminated. So `rawPut` refuses the insert
+when the index cannot absorb it: an allocation failure like any other, leaving
+a table that is short of what was asked for but wholly consistent. Two related
+rules fall out:
 
 - `fillHashPart` is the only thing that builds an index from `data`, and it
-  sizes for what `data` already holds. `resize` only grows an existing index, so
-  using it to create one would leave an index that is non-empty and yet missing
-  every key already stored -- which `rawGet` would trust.
+  sizes for what `data` already holds. `resize` only grows an existing
+  index, so using it to create one would leave an index that is non-empty and
+  yet missing every key already stored -- which `rawGet` would trust.
 - `rawGet` falls back to a linear scan when there is no index at all. Slow, but
   answering "absent" for a key that is present would make `[]=` store a second
   copy of it.
 
-`mgetOrPut` has to notice the refusal too: it takes `data.len-1` as the index of
-what it just inserted, which on a refusal names the *previous* pair and would
-hand back a `var V` into someone else's value.
+Callers must notice the refusal. `[]=` leaves the table unchanged. `mgetOrPut`
+checks whether `data` actually grew and terminates with an out-of-memory
+assertion instead of taking `data.len-1` as the index of the value it meant to
+insert and handing back a `var` into someone else's slot.
 
 ## The fatal class
 
@@ -504,12 +514,13 @@ signed-wrapping rule and the sticky slot need a paragraph in
 
 ## Open questions
 
-1. Where exactly the slot lives for a thread-affine continuation versus one
-   produced by `delay` — one field in `CoroutineBase`, or a save/restore at each
+1. Where exactly the slot of a coroutine lives, as any suspension can move it to
+   another thread — one field in `CoroutineBase`, or a save/restore at each
    suspension point.
 2. Whether the `.raises` auto-merge is a module feature, a routine pragma, or
    neither.
-3. Whether `RangeCheck` (already in `CheckMode`, read by nothing) is implemented
+3. Whether `RangeCheck` (already in `CheckMode`, so far gating only the
+   division-by-zero check) is implemented for narrowing conversions
    as clamp-and-record from the start, or first as a panic and relaxed later.
 4. Whether `Table.[]` is demoted in this work or on its own schedule — it is a
    breaking stdlib change and an independently worthwhile one.

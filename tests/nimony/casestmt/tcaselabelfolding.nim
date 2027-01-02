@@ -10,26 +10,26 @@ type E = enum
 
 const K = 3
 
-proc fchar(c: char): int =
+func fchar(c: char): int =
   case c
   of 'A'..pred('Q'): 1
   of succ('Q')..'Z': 2
   of 'Q': 3
   else: 0
 
-proc fint(x: int): int =
+func fint(x: int): int =
   case x
   of 1+1: 10
   of 5..K+7: 20
   of 100: 30
   else: 0
 
-proc fenum(e: E): int =
+func fenum(e: E): int =
   case e
   of eA..pred(eC): 1
   of eC, succ(eC): 2
 
-proc fstr(s: string): int =
+func fstr(s: string): int =
   case s
   of "a" & "b": 1
   of "c": 2
@@ -57,3 +57,45 @@ assert fenum(eD) == 2
 assert fstr("ab") == 1
 assert fstr("c") == 2
 assert fstr("zz") == 0
+
+# A call evaluates to an enum value, or to a value of a range or distinct type.
+type
+  Dist = distinct int
+  Rec = object
+    num: Natural
+    en: E
+
+func same(e: E): E = e
+func nat(x: Natural): Natural = x
+func dist(x: int): Dist = Dist(x)
+func rec(): Rec = Rec(num: 9, en: eD)
+func someE(): set[E] = {eA, eB}
+
+func fcallenum(e: E): int =
+  case e
+  of someE(): 1
+  of same(eC): 2
+  of rec().en: 3
+
+func fcallint(x: int): int =
+  case x
+  of nat(3): 1
+  of int(dist(4)): 2
+  of nat(5)..nat(7): 3
+  of rec().num: 4
+  else: 0
+
+assert fcallenum(eB) == 1
+assert fcallenum(eC) == 2
+assert fcallenum(eD) == 3
+
+assert fcallint(3) == 1
+assert fcallint(4) == 2
+assert fcallint(6) == 3
+assert fcallint(9) == 4
+assert fcallint(8) == 0
+
+var perE: array[eA..same(eC), int]
+assert perE.len == 3
+when not (same(eB) == eB and nat(3) == 3):
+  {.error: "a call in a `when` condition is not folded".}
