@@ -1,0 +1,1 @@
+tests/nimony/borrows/tpointer_lastread_errors.nim(8, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
