@@ -5362,6 +5362,52 @@ proc checkHoistedArgs(c: var FirContext; args: Cursor; copiesViews = false) =
         buildErr c, w.info, "'" & asNimCode(locRootSym(c, w)) &
           "' is borrowed and cannot be mutated"
 
+proc indexedSwap(c: var FirContext; decl, args: Cursor): bool =
+  ## system.swap exchanges bits without hooks. System seq, array and view
+  ## indices designate disjoint elements or exactly the same element (a
+  ## no-op), including Table.del swapping the last element with itself.
+  if not isSystemSwap(decl): return false
+  var n = args
+  for i in 0 .. 1:
+    if not n.hasMore or not n.isSymbol or n.symId notin c.p.inlineVars: return false
+    let init = c.p.inlineVars.getOrQuit(n.symId)
+    if init.exprKind notin CallKinds: return false
+    var source = init.childCursor
+    if not systemInstance(getType(c.typeCache, source), "[]"): return false
+    skip source
+    if not source.hasMore: return false
+    let storage = skipModifier(getType(c.typeCache, source))
+    if storage.typeKind != ArrayT and not isSeqContainer(storage) and
+        not isMutOpenArray(storage): return false
+    skip n
+  result = true
+
+proc indexedArg(c: var FirContext; value: Cursor; owner: var SymId; index: var int64): bool =
+  ## Hoisted results of the system indexer still designate their element.
+  ## Only compare indices relative to the very same descriptor.
+  var call = value
+  if call.exprKind == HderefX: call = call.childCursor
+  if call.isSymbol and call.symId in c.p.inlineVars:
+    call = c.p.inlineVars.getOrQuit(call.symId)
+  if call.exprKind notin CallKinds: return false
+  var n = call.childCursor
+  if not systemInstance(getType(c.typeCache, n), "[]"): return false
+  skip n
+  if not n.hasMore: return false
+  let storage = if n.exprKind == HderefX: n.childCursor else: n
+  if not storage.isSymbol: return false
+  owner = storage.symId
+  skip n
+  if not n.hasMore or not n.isIntLit: return false
+  index = n.intVal
+  result = true
+
+proc argumentsOverlap(c: var FirContext; a, b: Cursor; follow: bool): bool =
+  if not overlaps(c, a, true, b, follow): return false
+  var x, y = NoSymId
+  var i, j = 0'i64
+  result = not (indexedArg(c, a, x, i) and indexedArg(c, b, y, j) and x == y and i != j)
+
 proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
                         captured: openArray[Cursor]; info: NifLineInfo) =
   ## `modes[i]` is how argument `i` is passed. A forwarded `var` parameter is
@@ -5413,13 +5459,13 @@ proc borrowCheckForCall(c: var FirContext; args: Cursor; modes: seq[ArgMode];
   # Check aliasing: a mutable argument must not overlap with any other argument:
   for i in 0 ..< muts.len:
     for arg in imms:
-      if overlaps(c, muts[i], true, arg.loc, arg.follow):
+      if argumentsOverlap(c, muts[i], arg.loc, arg.follow):
         buildErr c, muts[i].info, "mutable argument aliases with immutable parameter"
         break
   # Mutable argument must not overlap with any other mutable argument:
   for i in 0 ..< muts.len:
     for j in 0 ..< muts.len:
-      if i != j and overlaps(c, muts[i], true, muts[j], true):
+      if i != j and argumentsOverlap(c, muts[i], muts[j], true):
         buildErr c, muts[i].info, "mutable argument aliases with mutable parameter"
         break
 
@@ -6170,13 +6216,11 @@ proc analyseCallArgs(c: var FirContext; n: var Cursor; call: var CallContext;
         let tracked = borrowMode(c, n).isTracked
         if tracked:
           checkBorrowConflict(c, n, n.info, justBorrowed = call.borrower)
-        # ... and against the other arguments of this call. Only a forwarded
-        # parameter: an inline temp holding a `var T` call result (`s[i]`)
-        # was never judged as a location for a local either.
-        if n.kind == Symbol and
-            isParamLike(getLocalInfo(c.typeCache, n.symId).kind) and tracked:
-          needsBorrowCheck = true
-          modes[modes.len-1] = amForwardedMut
+      # The ABI passes a var result or mutable view without a fresh haddr.
+      # Compare the location behind it with the other actual arguments.
+      if not isMut and borrowMode(c, n).isTracked and not indexedSwap(c, tt, args):
+        needsBorrowCheck = true
+        modes[modes.len-1] = amForwardedMut
       if firstArg and isLinear:
         # A `system.linear` mutator (such as `seq`/`openArray` `[]=`) writes
         # only element storage: container `len` and enclosing sibling fields
@@ -8699,7 +8743,10 @@ proc borrowIteration(c: var FirContext; name: SymId; argument: Cursor;
   let arg = if argument.exprKind == HaddrX: argument.childCursor else: argument
   let typ = skipModifier(getType(c.typeCache, arg))
   let view = carriesViews(typ)
-  if (loopOnly and not view) or borrowMode(c, argument) == HasAddr: return
+  # String iterators can yield characters by value but keep reading the
+  # same string storage on their subsequent iterations.
+  if (loopOnly and not view and not isStringType(typ)) or
+      borrowMode(c, argument) == HasAddr: return
   var sources = @[BorrowInfo(loc: argument)]
   if view:
     borrowsCarriedBy(c, arg, sources)
