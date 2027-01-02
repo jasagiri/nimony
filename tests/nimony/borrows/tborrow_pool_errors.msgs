@@ -1,0 +1,4 @@
+tests/nimony/borrows/tborrow_pool_errors.nim(8, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_pool_errors.nim(13, 12) Error: borrow of 'data' escapes the proc; it does not live long enough [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_pool_errors.nim(19, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]
+tests/nimony/borrows/tborrow_pool_errors.nim(25, 3) Error: 'data' is borrowed and cannot be mutated [pass --verbose for the Final IR]

@@ -25,6 +25,7 @@ import std/asyncio
 import std/base64
 import std/bitops
 import std/borrowregions
+import std/borrowtasks
 import std/broadcast
 import std/channels
 import std/cmdline

@@ -1,0 +1,2 @@
+tests/nimony/borrows/tborrow_pool_copy_errors.nim(7, 15) Error: '=dup' is not available for type <BorrowPool>
+tests/nimony/borrows/tborrow_pool_copy_errors.nim(14, 11) Error: '=dup' is not available for type <ReadTask[int32,int32,seq[int32]]>
