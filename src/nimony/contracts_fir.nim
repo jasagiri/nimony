@@ -237,8 +237,8 @@ type
     resultSym: SymId                   # symId of the `result` local for the current proc, or NoSymId
     yieldType: Cursor                  # an iterator's return type, which each
                                        # `yield` stores into; nil otherwise
-    laterParams: HashSet[SymId]        # the current proc's params after the first;
-                                       # see `checkResultBorrow`
+    nonSources: HashSet[SymId]         # parameters excluded from a result borrow
+    explicitSources: bool
     currentProcStart: Cursor           # cursor at the start of the proc whose
                                        # body we are currently analysing (used
                                        # for the --verbose dump)
@@ -551,14 +551,16 @@ proc locInner(c: var FirContext; n: Cursor; follow: bool): Cursor =
       skip result # type
       skip result # intlit
     of CallKinds:
-      # A `var`/`lent`/view result is derived from the first argument (the
+      # A `var`/`lent`/view result is derived from the declared source (the
       # `var T` borrowing rule), and so is an `.establishesBorrow.` one. Any
       # other result is a fresh value the caller owns: `for e in
       # g.rules.getOrDefault(k)` iterates a temporary and borrows nothing of
       # `g`.
       if not isFreshCall(c, n) or seqViewsBorrowFirst(c, n):
         result = n.childCursor
+        let params = skipProcTypeToParams(getType(c.typeCache, result))
         skip result # fn
+        result = primarySource(params, result)
     else:
       if n.finalIrKind in {EtupatV, VV}:
         result = n.childCursor
@@ -1126,7 +1128,25 @@ proc borrowsCarriedBy(c: var FirContext; value: Cursor;
   elif derivesView(c, value):
     let first = dest.len
     var arg = value.childCursor
+    let params = skipProcTypeToParams(getType(c.typeCache, arg))
+    let sources = resultSources(params)
     skip arg # fn
+    if not cursorIsNil(sources) and isArrayView(callValueType(c, value)):
+      # Each argument is a descriptor. Keep the storage it carries, even
+      # when the descriptor itself lives only for the duration of the call.
+      var position = 0
+      while arg.hasMore:
+        if isResultSource(sources, position):
+          let start = dest.len
+          borrowsCarriedBy(c, arg, dest)
+          for i in start ..< dest.len:
+            dest[i].info = value.info
+            dest[i].slots.setLen 0
+        skip arg
+        inc position
+      mergeViewSources(dest, first)
+      return
+    arg = primarySource(params, arg)
     if arg.hasMore and arg.exprKind == HaddrX: arg = arg.childCursor
     let root = if arg.hasMore: locRoot(c, arg, true) else: arg
     var descriptor = false
@@ -1300,20 +1320,19 @@ proc checkBorrowOutlivesProc(c: var FirContext; value: Cursor;
 
 proc checkResultBorrow(c: var FirContext; value: Cursor;
                        carried: openArray[BorrowInfo]) =
-  ## A view the routine returns may only borrow from its first parameter — the
-  ## rule `var T` results follow, and the one parameter the calling convention
-  ## guarantees to be the caller's own storage (`firstParamPassedByRef`). Any
-  ## other parameter can be a copy that dies with the call: a short `string`
-  ## keeps its characters inline (#2837).
+  ## A view can only reference declared input storage. By default this is
+  ## the first parameter (the by-reference convention in firstParamPassedByRef).
+  ## Explicit view sources pass existing openArray descriptors, not owners.
   for b in carried:
     let root = locRootSym(c, b.loc)
     let mode = borrowMode(c, b.loc)
     # A mutable global outlives this proc, but the caller cannot tell
     # that reassigning it would invalidate a returned view.
     if mode == IsBorrowableFromGlobal or
-        (root in c.p.laterParams and mode == IsBorrowable):
+        (root in c.p.nonSources and mode == IsBorrowable):
+      let reason = if c.p.explicitSources: "the declared sources" else: "the first parameter"
       buildErr c, value.info, "borrow of " & borrowedName(c, root) &
-        " escapes the proc; a returned view can only borrow from the first parameter"
+        " escapes the proc; a returned view can only borrow from " & reason
       break
 
 func endBorrow(c: var FirContext; sym: SymId) =
@@ -2707,10 +2726,11 @@ proc containersOf(c: var FirContext; loc: Cursor): seq[Container] =
       # Only the innermost call counts: whatever is written inside of `s[i]`,
       # it is an element of `s`.
       elementsOnly = isView or hasLinearPragma(sig)
-      var formal = params.childCursor
+      var formal = primarySource(params, params.childCursor)
       if not formal.hasMore: break
       if takeLocal(formal, SkipFinalParRi).typ.typeKind in {PtrT, RefT, PointerT}: break
       skip n # the callee
+      n = primarySource(params, n)
       if not n.hasMore: break
       through = true
     else:
@@ -2745,13 +2765,14 @@ proc varResultRoot(c: var FirContext; dest: Cursor; isLinear: var bool): SymId =
     if d.exprKind in CallKinds:
       var arg = d
       arg = sub(arg)
-      if arg.isSymbol:
-        var fnType = skipProcTypeToParams(getType(c.typeCache, arg))
-        if fnType.isParamsTag:
-          skip fnType # params
-          skip fnType # return type
-          isLinear = hasLinearPragma(fnType)
+      let params = skipProcTypeToParams(getType(c.typeCache, arg))
+      if arg.isSymbol and params.isParamsTag:
+        var pragmas = params
+        skip pragmas # params
+        skip pragmas # return type
+        isLinear = hasLinearPragma(pragmas)
       skip arg # the callee
+      arg = primarySource(params, arg)
       if arg.hasMore:
         result = writtenRoot(c, arg)
 
@@ -9503,11 +9524,13 @@ proc traverseProc(c: var FirContext; n: var Cursor; nested: bool) =
       if n.isTagLit:
         var p = n
         p = sub(p) # peek only, never left
-        var isFirst = true
+        let sources = resultSources(n)
+        c.p.explicitSources = not cursorIsNil(sources)
+        var position = 0
         while p.hasMore:
           let r = takeLocal(p, SkipFinalParRi)
-          if not isFirst: c.p.laterParams.incl r.name.symId
-          isFirst = false
+          if not isResultSource(sources, position): c.p.nonSources.incl r.name.symId
+          inc position
           # a parameter that names the caller's storage is shared; a view
           # (`var openArray`) is the routine's own value, whose length is all
           # a fact can be about

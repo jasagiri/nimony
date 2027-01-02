@@ -1,0 +1,6 @@
+tests/nimony/borrows/tresult_source_callback_errors.nim(8, 21) Error: type mismatch: got: proc (a: var int64, b: var int64): var int64 but wanted: proc (a: var int64, b: var int64): var int64 from b
+tests/nimony/borrows/tresult_source_callback_errors.nim(9, 31) Error: type mismatch: got: proc (tag: int64, a: var int64, b: var int64): var int64 from a but wanted: proc (tag: int64, left: var int64, right: var int64): var int64 from right
+tests/nimony/borrows/tresult_source_callback_errors.nim(10, 11) Error: cannot cast a proc with explicit result borrow sources
+tests/nimony/borrows/tresult_source_callback_errors.nim(13, 5) Error: Type mismatch at [position]
+drop(window)
+[1] result borrow sources do not match (declared in tests/nimony/borrows/tresult_source_callback_errors.nim(12, 1))

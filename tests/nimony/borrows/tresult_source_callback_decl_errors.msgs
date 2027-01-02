@@ -1,0 +1,5 @@
+tests/nimony/borrows/tresult_source_callback_decl_errors.nim(2, 42) Error: unknown parameter in result borrow source
+tests/nimony/borrows/tresult_source_callback_decl_errors.nim(3, 19) Error: a var or lent result requires exactly one borrow source
+tests/nimony/borrows/tresult_source_callback_decl_errors.nim(4, 17) Error: a location result requires a var source or a lent source for lent
+tests/nimony/borrows/tresult_source_callback_decl_errors.nim(5, 17) Error: result sources require a proc or func with a checked body
+tests/nimony/borrows/tresult_source_callback_decl_errors.nim(6, 72) Error: duplicate result borrow contract

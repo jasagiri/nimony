@@ -36,6 +36,7 @@ type
     ClosureMismatch
     NotARoutineToClosure
     PassiveMismatch
+    ResultSourcesMismatch
     CallbackEffectMismatch
     UnavailableSubtypeRelation
     ImplicitConversionNotMutable
@@ -295,6 +296,8 @@ proc getErrorMsg*(m: Match): string =
       "; wrap the value in a proc literal that calls it"
   of CallbackEffectMismatch:
     "`.noSideEffect` mismatch"
+  of ResultSourcesMismatch:
+    "result borrow sources do not match"
   of PassiveMismatch:
     "`.passive` mismatch"
   of UnavailableSubtypeRelation:
@@ -1848,6 +1851,8 @@ proc procTypeMatch(m: var Match; f, a: var Cursor) =
     m.error PassiveMismatch, f, a
   elif fKind notin {ItertypeT, IteratorT} and formalPure != actualPure and (formalPure or invariant):
     m.error CallbackEffectMismatch, fStart, aStart
+  elif fHasParamsList and aHasParamsList and not sameResultSources(fps, aps):
+    m.error ResultSourcesMismatch, fStart, aps
   if not m.err and fcc.usesClosure and not acc.usesClosure and
       not isRoutineValue(arg):
     m.error NotARoutineToClosure, fStart, a

@@ -1,0 +1,1 @@
+tests/nimony/macros/tborrow_source_default_errors.nim(2, 12) Error: cannot borrow from b
