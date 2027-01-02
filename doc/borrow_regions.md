@@ -61,3 +61,54 @@ Run the cases with `bin/hastur --no-build test tests/nimony/borrows`.
 The `tregion_*` examples cover child scope, sibling independence, nonzero
 array bounds, all 45 split positions for lengths 0 through 8, invalid
 intervals and split positions, illegal copying and overlapping writes.
+
+## Checking a group at run time
+
+Use `tryBorrowDisjoint` when the ordering of the endpoints is unknown.
+Pass a mutable sequence, fixed array, or `MutRegion` and an array of
+`(first, past)` pairs. Each interval is half open. Positions start at
+zero relative to the source, including a subregion or an array with a
+different lower bound. The number of intervals is fixed at compilation.
+Their endpoints may be calculated at run time.
+
+```nim
+import std/borrowregions
+
+proc update(data: var seq[int]; a, b: int): RegionStatus =
+  var group = data.tryBorrowDisjoint([(b, data.len), (0, a)])
+  if group.status == regionsReady:
+    for i in 0 ..< group.parts[0].len: group.parts[0][i] = 7
+    for i in 0 ..< group.parts[1].len: group.parts[1][i] = 8
+  result = group.status
+```
+
+The implementation first checks every endpoint against the length. An
+invalid or reversed interval produces `invalidBounds`. Two nonempty
+intervals sharing at least one element produce `overlappingRegions`.
+Empty intervals anywhere within the source are valid, including at
+the end. On either failure the entire group consists of empty regions.
+No out-of-bounds endpoint is converted to an inclusive index. The checks
+run in release and danger builds.
+
+On success the parts appear in request order, indexed from zero. The
+descriptors record the intervals at construction. Later changes to the
+bounds array have no effect. The comparison takes quadratic time in the
+number of intervals and uses no heap allocation. For a preliminary check
+without taking a loan use `regionStatus(length, bounds)`. The borrowing
+operation always checks again against the actual length.
+
+Keep the group in a block. Even a failed attempt keeps the source loan
+until the group goes out of scope. The compiler checks the group like
+`splitAtMut`, so two different constant part indices can be passed to
+separate mutable parameters. Use `borrowMut` and `reborrow` for nested
+regions. A freely copied `MutOpenArray` descriptor cannot serve as the
+exclusive parent of a group. The ordinary static rules still apply to
+separately constructed slices.
+
+See `tregion_checked` for the element-by-element oracle and
+`tregion_checked_errors`, `tregion_checked_copy_errors` for diagnostics.
+
+Use `group.parts[0].readView()` to lend the first part as an
+`openArray` to a reader. The group protects that part until the reader
+releases its loan. A different part, such as `group.parts[1]`, can still
+be updated. See `tborrow_stage4` for a pooled read.
